@@ -4399,6 +4399,11 @@ fn Comper.call(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
     if j.nats[k].0 != NONE && !j.plain { return j.call_native(p, ip, a, b, c) }
     if j.bounds[k] != 0 && !j.plain { return j.call_bound(p, ip, a, b, c, j.bounds[k] - 1) }
     let fun = notes_fun(j.notes[k])
+    if j.notes[k] == NONE && !j.plain {
+        // Never run before. The interpreter does it the first time and writes down what was called: else nobody would ever know.
+        j.s.is32(ICS, (j.real(ip) + 1) * 16 + l.cshape, NONE)
+        j.out_if(CC_E)
+    }
     j.call_of(p, ip, a, b, c, fun, if j.plain { NONE } else { j.callees[k] }, j.direct[k])
 }
 

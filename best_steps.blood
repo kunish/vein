@@ -372,11 +372,29 @@ fn Best.enter(mut b: Best, j: Comper, p: Prog) {
 /// The registers as they were before the step through a list at `k`.
 fn Best.step_back(mut b: Best, j: Comper, k: u32) { b.cur[b.rid[(j.code[k.to_u64()].b + 1).to_u64()].to_u64()] = b.uc[(k - b.lo).to_u64()] }
 
-/// Why it leaves for an instruction, see ODD_.
-fn Best.why_out(b: Best, j: Comper, k: u32) -> u32 {
-    if !b.within(k) || !b.flat && !b.comes_back(j, k) { return 0 }
-    let learns = j.code[k.to_u64()].op is .Get | .Set | .Def | .GetIdx | .SetIdx | .Call | .CallArr | .CopyProps | .New | .GetGlobal | .Make | .IterInit | .IterNext | .Keys
-    if learns && j.notes[k.to_u64()] == NONE && j.flaws[k.to_u64()] >> 7 == 0 { ODD_NEW } else if b.flat { 0 } else { ODD_GONE }
+/// Leaves for an instruction. What is to blame for that may stand further on.
+fn Best.leave_for(mut b: Best, j: Comper, k: u32) -> u32 {
+    let (odd, by) = b.why_out(j, k)
+    let s = b.shot(k, odd)
+    b.snaps[s.to_u64()].by = by
+    s
+}
+
+/// Why it leaves for an instruction, see ODD_, and which one is to blame.
+fn Best.why_out(b: Best, j: Comper, k: u32) -> (u32, u32) {
+    if !b.within(k) || !b.flat && !b.comes_back(j, k) { return (0, k) }
+    // The first on that way that had something to learn, if it was never run: then nobody had gone there yet.
+    let m = k
+    while b.within(m) {
+        let op = j.code[m.to_u64()].op
+        if op is .Get | .Set | .Def | .GetIdx | .SetIdx | .Call | .CallArr | .CopyProps | .New | .GetGlobal | .Make | .IterInit | .IterNext | .Keys {
+            if j.notes[m.to_u64()] == NONE && j.flaws[m.to_u64()] >> 7 == 0 { return (ODD_NEW, m) }
+            break
+        }
+        if jumps(op) || op is .Ret | .RetUndef | .Throw || m != k && j.label[m.to_u64()] { break }
+        m += 1
+    }
+    (if b.flat { 0 } else { ODD_GONE }, k)
 }
 
 /// Whether the program may still go round from an instruction on, or that is already what is done last, as before a `break`.
@@ -422,12 +440,12 @@ fn Best.finish(mut b: Best, j: Comper) {
         }
     }
     let (yes, no) = (b.blks[x].yes, b.blks[x].no)
-    if yes != NONE && yes & OUT != 0 { b.blks[x].yes_out = b.shot(yes & ~OUT, b.why_out(j, yes & ~OUT)) }
+    if yes != NONE && yes & OUT != 0 { b.blks[x].yes_out = b.leave_for(j, yes & ~OUT) }
     if no != NONE && no & OUT != 0 && b.blks[x].jump != NONE && j.code[b.blks[x].jump.to_u64()].op is .IterNext {
         // It is done once more there.
         b.step_back(j, b.blks[x].jump)
         b.blks[x].no_out = b.shot(b.blks[x].jump, ODD_GONE)
-    } else if no != NONE && no & OUT != 0 { b.blks[x].no_out = b.shot(no & ~OUT, b.why_out(j, no & ~OUT)) }
+    } else if no != NONE && no & OUT != 0 { b.blks[x].no_out = b.leave_for(j, no & ~OUT) }
 }
 
 /// What ways bring along to where they meet, in the form that is expected there.
