@@ -68,6 +68,7 @@ ArrayIterator.prototype.next 0
 %sortNumbers 2
 %fast 1
 %long 1
+%cut 3
 %obj 1
 %isError 1
 %prevent 1

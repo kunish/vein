@@ -974,14 +974,35 @@ fn n_Array_prototype_slice(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Ho
     vm.by_steps(mut p, a, "slice")?
 }
 
+/// Part of an ordinary array, from a place in it to another.
+fn n_X_cut(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.arg(a, 1) is .Num(x) && vm.arg(a, 2) is .Num(y) {
+        let i = o.to_u64()
+        let (from, to) = (x.to_u64(), std.num.min(y.to_u64(), vm.h.rest[i].elems.len()))
+        let out: Vec<Value> = vm.h.room(if to > from { to - from } else { 0 })
+        if to > from { append_part(mut out, vm.h.rest[i].elems[from..to]) }
+        return vm.array(move out)
+    }
+    .Undef
+}
+
 fn n_Array_prototype_concat(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
-    let out: Vec<Value> = []
+    let most = 0u64
+    for k in 0..a.n + 1 {
+        let v: Value = if k == 0 { a.this } else { vm.arg(a, k - 1) }
+        most += if v is .Obj(o) { vm.h.rest[o.to_u64()].elems.len() } else { 1 }
+    }
+    let out: Vec<Value> = vm.h.room(most)
     for k in 0..a.n + 1 {
         let v: Value = if k == 0 { a.this } else { vm.arg(a, k - 1) }
         if v is .Obj(o) {
             // Plain rows are joined here; anything that could answer back is not.
-            if !vm.fast(o) || !(vm.lookup(mut p, v, SYM_IS_CONCAT_SPREADABLE)?.1 is .None) { return vm.by_steps(mut p, a, "concat")? }
-            out.append_copy(vm.h.rest[o.to_u64()].elems)
+            if !vm.fast(o) { return vm.by_steps(mut p, a, "concat")? }
+            if vm.h.slot_len(o.to_u64()) != 0 || vm.join_epoch != vm.h.epoch {
+                if !(vm.lookup(mut p, v, SYM_IS_CONCAT_SPREADABLE)?.1 is .None) { return vm.by_steps(mut p, a, "concat")? }
+                if vm.h.slot_len(o.to_u64()) == 0 { vm.join_epoch = vm.h.epoch }
+            }
+            append_part(mut out, vm.h.rest[o.to_u64()].elems.view_of())
         } else if k == 0 {
             return vm.by_steps(mut p, a, "concat")?
         } else {

@@ -189,7 +189,19 @@ const copyOf = (a: any, n = %%long(a)) => { const out = rowOf(n); for (let i = 0
 // Of what is no ordinary array. Apart from the rest, which is small enough to be put in place then.
 const mapOdd = (a: any, n: number, fn: any, t: any) => { const out = create(a, n); for (let i = 0; i < n; i++) if (i in a) put(out, i, fn.call(t, a[i], i, a)); return out }
 const filterOdd = (a: any, n: number, fn: any, t: any) => { const out = create(a, 0); let k = 0; for (let i = 0; i < n; i++) if (i in a) { const v = a[i]; if (fn.call(t, v, i, a)) put(out, k++, v) } return out }
+const cutOf = Array.prototype.slice
 %%def(Array.prototype, {
+  slice(start, end) {
+    const a = this
+    if (!%%fast(a)) return cutOf.call(a, start, end)
+    const n = %%long(a); let i = 0, to = n
+    if (start !== U) { if (typeof start !== "number" || (i = start | 0) !== start) return cutOf.call(a, start, end); if (i < 0 && (i += n) < 0) i = 0 }
+    if (end !== U) { if (typeof end !== "number" || (to = end | 0) !== end) return cutOf.call(a, start, end); if (to < 0) to += n; else if (to > n) to = n }
+    if (to - i > 12) return %%cut(a, i, to)
+    const out: any[] = []
+    for (; i < to; i++) { const v = a[i]; if (v === U && !(i in a)) return cutOf.call(a, start, end); out.push(v) }
+    return out
+  },
   map(f, t = U) {
     const a = %%obj(this), n = %%long(a), fn = callable(f)
     if (!%%fast(a)) return mapOdd(a, n, fn, t)
