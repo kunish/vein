@@ -25,8 +25,8 @@ return {
   getConverter(name, flags) { const c = open(name); if (!c) return undefined; if (flags & 2) uc('ucnv_setToUCallBack')(c, N.sym('UCNV_TO_U_CALLBACK_STOP_78', 'libicu.so.78'), 0, 0, 0, reset()); const x = new Converter(c, flags); uc('ucnv_setSubstChars')(c, '?'.repeat(x._.min), x._.min, reset()); return x },
   decode(x, input, flags, name) {
     if (!(ArrayBuffer.isView(input) || /ArrayBuffer$/.test(%%kind(input) ?? '') || input instanceof ArrayBuffer || input instanceof SharedArrayBuffer)) throw N.codeError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "input" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.');
-    const s = x._, b = N.bytes(input), flush = flags & 1, pending = uc('ucnv_toUCountPending')(s.c, reset()), limit = 2 * s.min * (flush ? Math.max(b.length, pending) : b.length), o = new Uint8Array(limit * 2 + 2), from = b.length ? b : new Uint8Array(1), tp = slot(N.addr(o)), sp = slot(N.addr(from));
-    uc('ucnv_toUnicode')(s.c, tp, N.addr(o) + limit * 2, sp, N.addr(from) + b.length, 0, flush ? 1 : 0, reset()); const n = got(tp) - N.addr(o), ok = st() <= 0; let at = 0;
+    const s = x._, b = N.bytes(input), flush = flags & 1, pending = uc('ucnv_toUCountPending')(s.c, reset()), limit = 2 * s.min * (flush ? Math.max(b.length, pending) : b.length), o = new Uint8Array(limit * 2 + 2), from = N.lent = b.length ? b : new Uint8Array(1), tp = slot(N.addr(o)), sp = slot(N.addr(from));
+    uc('ucnv_toUnicode')(s.c, tp, N.addr(o) + limit * 2, sp, N.addr(from) + b.length, 0, flush ? 1 : 0, reset()); const n = got(tp) - N.addr(o), ok = st() <= 0; let at = 0; N.lent = null;
     if (ok && n > 0 && s.unicode && !(s.flags & 4) && !s.bom) { if (o[0] === 0xff && o[1] === 0xfe) at = 2; s.bom = true } if (flush) { s.bom = false; uc('ucnv_reset')(s.c) }
     if (!ok) throw N.codeError(TypeError, 'ERR_ENCODING_INVALID_ENCODED_DATA', `The encoded data was not valid for encoding ${name}`); return N.text(o, at, n, 3);
   },

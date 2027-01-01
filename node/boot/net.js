@@ -105,7 +105,7 @@ class UDP extends N.HandleWrap {
     if (!this._queue.length && !N.option('--test-udp-no-try-send')) { const r = this._put(m); if (r !== -11) return r < 0 ? r : m.n + 1 }
     N.arm(req, this); this._queue.push(m); N.requests.add(req); this._want(); return 0;
   }
-  _put(m) { const v = new BigUint64Array(m.list.length * 2 || 1), h = N.view(56); m.list.forEach((b, i) => { v[i * 2] = BigInt(N.addr(b)); v[i * 2 + 1] = BigInt(b.length) }); if (m.addr) { h.dv.setBigUint64(0, BigInt(N.addr(m.addr)), true); h.dv.setUint32(8, m.addr.length, true) } h.dv.setBigUint64(16, BigInt(N.addr(v)), true); h.dv.setBigUint64(24, BigInt(m.list.length), true); return sendmsg(this._fd, h, 0) }
+  _put(m) { const v = N.lent = new BigUint64Array(m.list.length * 2 || 1), h = N.view(56); m.list.forEach((b, i) => { v[i * 2] = BigInt(N.addr(b)); v[i * 2 + 1] = BigInt(b.length) }); if (m.addr) { h.dv.setBigUint64(0, BigInt(N.addr(m.addr)), true); h.dv.setUint32(8, m.addr.length, true) } h.dv.setBigUint64(16, BigInt(N.addr(v)), true); h.dv.setBigUint64(24, BigInt(m.list.length), true); return sendmsg(this._fd, h, 0) }
   _flush() { while (this._queue.length) { const m = this._queue[0], r = this._put(m); if (r === -11) break; this._queue.shift(); this._done(m, r < 0 ? r : 0) } if (this._fd >= 0) this._want() }
   _done(m, status) { N.requests.delete(m.req); if (m.cb) N.callback(m.req, 'oncomplete', status, m.n); N.gone(m.req) }
   send(req, ...a) { return this._send(4, req, ...a) } send6(req, ...a) { return this._send(6, req, ...a) }

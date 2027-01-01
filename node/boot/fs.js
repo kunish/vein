@@ -66,7 +66,7 @@ const big = (v) => typeof v === 'bigint' && v <= 9007199254740991n ? Number(v) :
 const slow = (fd) => { const s = N.fstat(fd); return s && (s[1] & 0o170000) !== 0o100000 };
 const pfd = N.view(8), poll = C('poll');
 N.ready = (fd, events) => { pfd.dv.setInt32(0, fd, true); pfd.dv.setInt16(4, events, true); pfd.dv.setInt16(6, 0, true); return poll(pfd, 1, 0) > 0 };
-const readAt = (fd, b, off, len, pos) => { pos = big(pos); const at = N.addr(b) + (off || 0); return pos === null || pos === undefined || pos < 0 ? read(fd, at, len) : pread(fd, at, len, pos) };
+const readAt = (fd, b, off, len, pos) => { pos = big(pos); const at = N.addr(b) + (off || 0), r = pos === null || pos === undefined || pos < 0 ? read(fd, at, len) : pread(fd, at, len, pos); return b.length < 0 ? 0 : r };
 // A read that would block waits its turn in the loop.
 const patient = (name, ready, f) => { const was = out[name], at = was.at; out[name] = { [name](...a) { const req = a[at]; if (!isReq(req) || !slow(a[0]) || N.ready(a[0], ready)) return was(...a); return N.fsCall(req, (done) => { const h = { fd: a[0], events: ready === 1 ? 1 : 4, call() { N.unwatch(h); let v; try { v = f(...a) } catch (e) { return done(e) } done(null, v) } }; if (N.watch(h) < 0) h.call() }) } }[name] };
 // Opening a named pipe waits for the other end, so a thread of libuv does it.
@@ -87,7 +87,7 @@ const wait = (fd) => { pfd.dv.setInt32(0, fd, true); pfd.dv.setInt16(4, 4, true)
 const writeAt = (fd, at, len, pos) => { pos = big(pos); return typeof pos === 'number' && pos >= 0 ? pwrite(fd, at, len, pos) : write(fd, at, len) };
 // Synchronous writes give their error through `ctx`.
 const told = (ctx, r) => { if (r < 0) { if (ctx) { ctx.errno = r; ctx.code = N.errName(r); ctx.syscall = 'write'; return 0 } throw fail(r, 'write') } return r };
-def('writeBuffer', 5, (fd, b, off, len, pos, _, ctx) => { b = N.bytes(b); return told(ctx, writeAt(fd, N.addr(b) + (off || 0), len ?? b.length, pos)) });
+def('writeBuffer', 5, (fd, b, off, len, pos, _, ctx) => { b = N.bytes(b); const r = writeAt(fd, N.addr(b) + (off || 0), len ?? b.length, pos); return told(ctx, b.length < 0 ? 0 : r) });
 // The system takes so many at a time, and not always all of them: goes on until everything is written.
 const writeAll = (fd, bufs, pos) => {
   const v = vec(bufs), at = N.addr(v), placed = typeof pos === 'number' && pos >= 0; let i = 0, total = 0;

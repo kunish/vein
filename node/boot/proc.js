@@ -12,7 +12,7 @@ const strings = (l) => { const keep = l.map((s) => { const b = N.bytes(String(s)
 N.spawn = (o, fds) => {
   const p = N.view(8); let r = pipe2(p, 0x80000); if (r < 0) return r;
   const [rd, wr] = [p.dv.getInt32(0, true), p.dv.getInt32(4, true)];
-  const args = strings(o.args?.length ? o.args : [o.file]), env = o.envPairs ? strings(o.envPairs) : null, err = N.view(4);
+  const args = strings(o.args?.length ? o.args : [o.file]), env = o.envPairs ? strings(o.envPairs) : null, err = N.view(4); N.lent = env;
   const environ = N.sym('environ'), slot = N.view(8); if (env) slot.dv.setBigUint64(0, BigInt(N.addr(env)), true);
   const file = N.path(String(o.file)), cwd = o.cwd != null ? N.path(o.cwd) : null;
   const pid = fork();

@@ -97,7 +97,7 @@ class LibuvStreamWrap extends StreamBase(HandleWrap) {
     }
   }
   _recv() {
-    const iov = N.view(16), msg = N.view(56), ctl = N.view(64);
+    const iov = N.lent = N.view(16), msg = N.view(56), ctl = N.view(64);
     iov.dv.setBigUint64(0, BigInt(N.addr(room)), true); iov.dv.setBigUint64(8, BigInt(room.length), true);
     msg.dv.setBigUint64(16, BigInt(N.addr(iov)), true); msg.dv.setBigUint64(24, 1n, true); msg.dv.setBigUint64(32, BigInt(N.addr(ctl)), true); msg.dv.setBigUint64(40, 64n, true);
     const n = recvmsg(this._fd, msg, 0x40000000);
@@ -114,7 +114,7 @@ class LibuvStreamWrap extends StreamBase(HandleWrap) {
   _send(list, handle) {
     const n = Math.min(list.length, 1024), v = new BigUint64Array(n * 2); let i = 0; for (const b of list) { if (i === n * 2) break; v[i++] = BigInt(N.addr(b)); v[i++] = BigInt(b.length) }
     if (!handle) return writev(this._fd, v, n);
-    const msg = N.view(56), ctl = N.view(24); msg.dv.setBigUint64(16, BigInt(N.addr(v)), true); msg.dv.setBigUint64(24, BigInt(n), true); msg.dv.setBigUint64(32, BigInt(N.addr(ctl)), true); msg.dv.setBigUint64(40, 24n, true);
+    const msg = N.view(56), ctl = N.view(24); N.lent = [v, ctl]; msg.dv.setBigUint64(16, BigInt(N.addr(v)), true); msg.dv.setBigUint64(24, BigInt(n), true); msg.dv.setBigUint64(32, BigInt(N.addr(ctl)), true); msg.dv.setBigUint64(40, 24n, true);
     ctl.dv.setBigUint64(0, 20n, true); ctl.dv.setInt32(8, 1, true); ctl.dv.setInt32(12, 1, true); ctl.dv.setInt32(16, handle.fd, true);
     return send(this._fd, msg, 0x4000);
   }

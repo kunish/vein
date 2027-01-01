@@ -37,7 +37,9 @@ N.C = (name, lib) => {
   };
 };
 N.errno = () => %%errno();
-N.addr = (b) => %%addr(b);
+// Nothing else than the variable it is in keeps alive what lies there, and that only for as long as it is read later on. What is given to the system by
+// its address alone is put into `N.lent` before, or read once more afterwards.
+N.addr = (b) => %%addr(b); N.lent = null;
 
 // Bindings, each made when it is first asked for by `boot/<name>.js` from the constants in the specification.
 // Our own files see `Object` as it was at the start, not what a program has made of it.
