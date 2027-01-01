@@ -2512,7 +2512,7 @@ const SMALL_FUNS: u64 = 900
 fn Vm.home_of(vm: Vm, one: u32) -> u32 { if one == NONE { NONE } else { vm.h.objs[one.to_u64()].b } }
 
 /// Whether the instructions of a function can stand in another one; `homed` says that it is known where it stands itself.
-fn can_stand(p: Prog, fun: u32, args: u32, made: bool, homed: bool) -> bool {
+fn can_stand(p: Prog, fun: u32, args: u32, made: bool, homed: bool, loops: bool) -> bool {
     let f = fun.to_u64()
     if p.funs[f].flags & (FN_ASYNC | FN_GEN | FN_DERIVED | if made { 0 } else { FN_CLASS }) != 0 || p.funs[f].len > SMALL_FUN || p.funs[f].params > 8 || args > 12 || p.funs[f].handlers.len() != 0 { return false }
     let start = p.funs[f].start
@@ -2520,7 +2520,7 @@ fn can_stand(p: Prog, fun: u32, args: u32, made: bool, homed: bool) -> bool {
         let i = p.code[(start + k).to_u64()]
         // What a constructor returns may not be an object.
         if made && i.op is .Ret { return false }
-        if jumps(i.op) && i.c <= start + k || !(i.op is .Ret | .RetUndef || homed && i.op is .Home || i.op is .ArgCount) && moved(i, 0) is .None { return false }
+        if !loops && jumps(i.op) && i.c <= start + k || !(i.op is .Ret | .RetUndef || homed && i.op is .Home || i.op is .ArgCount) && moved(i, 0) is .None { return false }
     }
     true
 }
@@ -2596,7 +2596,7 @@ fn Vm.unfold_call(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, i: Ins, ip: u32,
         if n < IC_CALL || n >= IC_ODD || n - IC_CALL >= p.funs.len().to_u32() { return }
         g = n - IC_CALL
     }
-    if deep >= 6 || u.code.len() > SMALL_FUNS + p.funs[u.within[0].fun.to_u64()].len.to_u64() || !can_stand(p, g, args, made, vm.home_of(o) != NONE) { return }
+    if deep >= 6 || u.code.len() > SMALL_FUNS + p.funs[u.within[0].fun.to_u64()].len.to_u64() || !can_stand(p, g, args, made, vm.home_of(o) != NONE, u.inner) { return }
     let again = false
     let x = w.to_u64()
     loop {
