@@ -127,6 +127,10 @@ fn n_X_heapPicture(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fai
                 if to != NONE { q.edge(4, k.to_u32(), to) }
             }
         }
+        if kind is .MapIter | .ArrayIter && vm.h.objs[i].flags & F_BARE != 0 {
+            let to = vm.pictured(mut q, vm.h.src(i), at)
+            if to != NONE { q.edge(4, 0, to) }
+        }
         for k in 0..vm.h.rest[i].elems.len() {
             let v = vm.h.rest[i].elems[k]
             let to = vm.pictured(mut q, v, at)

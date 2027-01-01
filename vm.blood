@@ -20,6 +20,8 @@ pub enum Fk {
     Nested
     /// `x ? 1 : 0` of the result, for traps that answer yes or no.
     Truth
+    /// Machine code called `next` of a generator and, should the answer come from machine code, makes the object around it itself.
+    Step
 }
 
 @derive(Copy)
@@ -115,6 +117,7 @@ pub const P_GENERATOR_FUNCTION: u64 = 30
 pub const P_ASYNC_GENERATOR_FUNCTION: u64 = 31
 pub const P_SET_ITER: u64 = 32
 pub const P_STRING_ITER: u64 = 33
+pub const P_MATCH_ITER: u64 = 34
 /// No prototype but an object whose first property is `undefined`: where what no object has is found, for whoever remembers where things are.
 pub const P_NOTHING: u64 = 39
 
@@ -281,6 +284,21 @@ pub struct Vm {
     pub floor: u64
     pub iter_epoch: u32
     pub make_epoch: u32
+    /// The same for maps and sets, see `steps_plain`, and for what goes through them.
+    pub steps_epoch: [u32; 2]
+    /// When sets, and maps, were last found to be what `union` and the like can take as they are.
+    pub likes_epoch: [u32; 2]
+    pub iters_plain: [(u32, u32); 4]
+    /// The layout of a regular expression, for one of the program's and one of the binding layer's: of its prototype, and with `lastIndex`.
+    pub regex_like: [(u32, u32); 2]
+    /// Layouts of proxies' handlers that lack a trap, with that and the epoch.
+    pub trapless: [(u32, u32, u32); 4]
+    /// A layout of plain objects that turn into `[object Object]`, and the epoch.
+    pub vague: (u32, u32)
+    /// Layouts of generators that are gone through as they were from the start, and the epoch.
+    pub gens_plain: [(u32, u32); 4]
+    /// A layout of expressions of which also what `matchAll` and `split` ask for is as it was from the start, and the epoch.
+    pub regex_easy: (u32, u32)
     /// What `typed_kin` last found, and for what.
     pub kin: u32
     pub zones: Vec<Zone>
@@ -445,7 +463,7 @@ pub fn Vm.new(move atoms: Atoms) -> Vm {
         jit: Jit.new(), lay: Lay.new(), jat: [], fent: [], fent2: [], flaws: Map.new(), sites: Map.new(), redone: Map.new(), heat: [], only: [], kept: [], kept_since: 0, eager: Set.new(), poly: [], walks: [], lists: [], made_by: [(NONE, NONE); 8], bound_name: (NONE, NONE), viewer: Viewer { of: NONE, epoch: 0, what: 0, shape: 0 }
         h: Heap.new(move atoms), regs: Vec.filled<Value>(8192, .Undef), frames: [], ip: 0, exc: .Undef, depth: 0, ic: [], varied: [], paper: [], protos: Vec.filled(PROTOS, NONE)
         global: 0, hidden: 0, lex: 0, realm: 0, worker: 0, hub: 0, held: false, len_fun: NONE, resolver_funs: [NONE; 2], promise_funs: [NONE; 3], promise_at: [NONE; 3], promise_seen: (NONE, NONE), one_of: NONE, args_like: [(0, NONE, .Undef, .Undef); 2], strict: false, last_gc: (0, 0), asked: 0, trace_gc: 0, cap: 0, most: MAX_FRAMES, home: 0.0, trap: .Undef, safe: 0, queues: [], spare: [], iter_shape: (NONE, NONE), found_shape: (NONE, NONE), thenless: (NONE, NONE), queue: 0, tidy: false, clean: false, bell: 0, redefines: false, realms: [], symbols: Map.new(), int_atoms: Vec.filled(1024, NONE), jobs: [], job_at: 0, out: [], err: [], exit: .None, seed: 0x9e3779b97f4a7c15
-        start: 0, pins: [], joining: [], tpls: [], metas: [], modules: [], wanted: [], timers: [], timer_ids: 0, doing: NONE, going: NOT_GOING, going_pin: 0, orphans: [], twins: Map.new(), twinned: 0, regexes: [], regex_index: Map.new(), args: [], res: .Undef, floor: 0, iter_epoch: 0, make_epoch: 0, zones: [], day: [0; 8], day_of: std.f64.NAN, day_local: false, day_seen: std.f64.NAN, weights: [], tags: [], kin: NONE, kin_of: NONE, kin_type: 0, kin_epoch: 0
+        start: 0, pins: [], joining: [], tpls: [], metas: [], modules: [], wanted: [], timers: [], timer_ids: 0, doing: NONE, going: NOT_GOING, going_pin: 0, orphans: [], twins: Map.new(), twinned: 0, regexes: [], regex_index: Map.new(), args: [], res: .Undef, floor: 0, iter_epoch: 0, make_epoch: 0, steps_epoch: [0; 2], likes_epoch: [0; 2], iters_plain: [(NONE, 0); 4], regex_like: [(NONE, NONE); 2], trapless: [(NONE, NONE, 0); 4], vague: (NONE, 0), gens_plain: [(NONE, 0); 4], regex_easy: (NONE, 0), zones: [], day: [0; 8], day_of: std.f64.NAN, day_local: false, day_seen: std.f64.NAN, weights: [], tags: [], kin: NONE, kin_of: NONE, kin_type: 0, kin_epoch: 0
         uni: Unicode.new(), syms: [], saving: "", becoming: "", part: (0, 0), append: false, about: "", source: false, slots: [], units: [], units_of: NONE, matched: .Undef, own_regex: NONE, regex_sure: (NONE, 0), regex_exec: (0, 0, 0), regex_last: 0, trail: [], regex_hot: [], regex_area: 0, spans: [], lines: [], timer_seq: 0, main: 0, turned: false, ticks: [], errno: 0, fault: "", swept: 0, hooks: Hooks { import: .Undef, meta: .Undef, stack: .Undef, promise: .Undef }, events: [], flying: false, flown: .Undef, threw: (NONE, 0), trace_promises: [.Undef, .Undef, .Undef, .Undef], tracing: false, frame: .Undef, plain: false, natives: false, due: Due { on: false, at: 0, signal: false, depth: 0, hit: 0, limit: 0, spins: 0 }, paged: 0, pure: 0, pure_cells: 0, pure_depth: 0, pure_free: ([], []), pure_at: (0, 0), dbg: Dbg.new(), wasm: WStore.new()
     }
     vm.realms.push(Realm { protos: [], global: 0, hidden: 0, lex: 0, matched: .Undef, spans: [] })
@@ -461,7 +479,7 @@ pub fn Vm.make_protos(mut vm: Vm) {
     for i in 1..PROTOS { vm.protos[i] = vm.h.obj(if i == P_ARRAY { .Array } else if i == P_FUNCTION { .Native } else { .Plain }, object) }
     for i in P_TYPE_ERROR..P_URI_ERROR + 1 { vm.h.set_proto(vm.protos[i], vm.protos[P_ERROR]) }
     for i in P_ARRAY_ITER..P_GENERATOR + 1 { vm.h.set_proto(vm.protos[i], vm.protos[P_ITERATOR]) }
-    for i in P_SET_ITER..P_STRING_ITER + 1 { vm.h.set_proto(vm.protos[i], vm.protos[P_ITERATOR]) }
+    for i in P_SET_ITER..P_MATCH_ITER + 1 { vm.h.set_proto(vm.protos[i], vm.protos[P_ITERATOR]) }
     for i in P_ASYNC_FUNCTION..P_ASYNC_GENERATOR_FUNCTION + 1 { vm.h.set_proto(vm.protos[i], vm.protos[P_FUNCTION]) }
     vm.h.add_prop(vm.protos[P_NOTHING], A_VALUE, .Undef, 0)
     vm.global = vm.h.obj(.Global, object)
@@ -709,7 +727,8 @@ pub fn Vm.is_ctor(vm: Vm, mut p: Prog, v: Value) -> bool {
 
 /// Turns an object into a primitive. `hint` is A_DEFAULT, A_STRING or A_NUMBER.
 pub fn Vm.to_prim(mut vm: Vm, mut p: Prog, v: Value, hint: u32) -> Value needs { Host } fails { Thrown } {
-    if !(v is .Obj(_)) { return v }
+    let o = if v is .Obj(o) { o } else { return v }
+    if vm.vague == (vm.h.objs[o.to_u64()].shape, vm.h.epoch) && vm.h.objs[o.to_u64()].kind is .Plain { return .Str(vm.h.atom_str(vm.h.atoms.intern("[object Object]"))) }
     let f = vm.get(mut p, v, SYM_TO_PRIMITIVE)?
     if !(f is .Undef | .Null) {
         let h = vm.atom_value(hint)
@@ -722,10 +741,26 @@ pub fn Vm.to_prim(mut vm: Vm, mut p: Prog, v: Value, hint: u32) -> Value needs {
         let g = vm.get(mut p, v, name)?
         if vm.callable(g) {
             let r = vm.call(mut p, g, v, [])?
-            if !(r is .Obj(_)) { return r }
+            if !(r is .Obj(_)) {
+                vm.note_vague(o)
+                return r
+            }
         }
     }
     fail vm.type_error(mut p, "Cannot convert object to primitive value")
+}
+
+/// Writes down that objects like this one become `[object Object]`, if that is so: nothing of theirs is asked then that is not `Object.prototype`'s own.
+fn Vm.note_vague(mut vm: Vm, o: u32) {
+    let (i, top) = (o.to_u64(), vm.protos[P_OBJECT])
+    if vm.realm != 0 || !(vm.h.objs[i].kind is .Plain) || vm.h.proto(o) != top || vm.h.shapes[vm.h.objs[i].shape.to_u64()].dict || vm.h.proto(top) != NONE { return }
+    for k in [SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG] { if vm.h.find(o, k) != NONE || vm.h.find(top, k) != NONE { return } }
+    for (k, n) in [(A_TO_STRING, Nat.Object_prototype_toString), (A_VALUE_OF, .Object_prototype_valueOf)] {
+        let f = vm.quiet_get(.Obj(top), k)
+        if vm.h.find(o, k) != NONE || !(f is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Native && nat_of(vm.h.objs[q.to_u64()].a) == n) { return }
+    }
+    vm.h.objs[top.to_u64()].flags |= F_PROTO
+    vm.vague = (vm.h.objs[i].shape, vm.h.epoch)
 }
 
 pub fn Vm.to_num(mut vm: Vm, mut p: Prog, v: Value) -> f64 needs { Host } fails { Thrown } {
@@ -975,7 +1010,7 @@ pub fn Vm.ripen(mut vm: Vm, mut p: Prog, o: u32) {
         let n = vm.h.atom_str(f.name)
         vm.h.add_prop(o, A_NAME, .Str(n), P_CONF)
     }
-    if f.flags & (FN_ARROW | FN_METHOD | FN_CLASS) == 0 && (f.flags & FN_ASYNC == 0 || f.flags & FN_GEN != 0) && vm.h.find(o, A_PROTOTYPE) == NONE {
+    if (f.flags & FN_GEN != 0 || f.flags & (FN_ARROW | FN_METHOD | FN_CLASS | FN_ASYNC) == 0) && vm.h.find(o, A_PROTOTYPE) == NONE {
         let proto = if f.flags & FN_GEN != 0 { vm.protos[if f.flags & FN_ASYNC != 0 { P_ASYNC_GENERATOR } else { P_GENERATOR }] } else { vm.protos[P_OBJECT] }
         let q = vm.h.obj(.Plain, proto)
         if f.flags & FN_GEN == 0 { vm.h.add_prop(q, A_CONSTRUCTOR, .Obj(o), P_HIDDEN) }
@@ -1119,10 +1154,26 @@ pub fn Vm.no_property(mut vm: Vm, mut p: Prog, v: Value, key: u32, setting: bool
 }
 
 pub fn Vm.get(mut vm: Vm, mut p: Prog, v: Value, key: u32) -> Value needs { Host } fails { Thrown } {
-    let (_, own) = vm.lookup(mut p, v, key)?
+    let s = if v is .Obj(o) && vm.poly.len() != 0 { vm.h.objs[o.to_u64()].shape } else { NONE }
+    if s != NONE && v is .Obj(o) {
+        // Machine code remembers where it found things, and that helps here too.
+        let i = poly_at(s, key)
+        let k = vm.poly[i]
+        if k.shape == s && vm.poly[i + 1].shape == key {
+            if k.holder == NONE { return vm.h.slot(o.to_u64(), k.slot.to_u64()) }
+            if k.epoch == vm.h.epoch { return vm.h.slot(k.holder.to_u64(), k.slot.to_u64()) }
+        }
+    }
+    let (at, own) = vm.lookup(mut p, v, key)?
     match own {
-        .None => .Undef
-        .Data(x, _) => x
+        .None => {
+            if s != NONE && v is .Obj(o) && vm.always_absent(o, key) { vm.learn_for_all(key, Cache { shape: vm.h.objs[o.to_u64()].shape, slot: 0, holder: vm.protos[P_NOTHING], epoch: vm.h.epoch }) }
+            .Undef
+        }
+        .Data(x, _) => {
+            if s != NONE && at != NONE && v is .Obj(o) && vm.found_at(o, key, at) is .Some(k) { vm.learn_for_all(key, k) }
+            x
+        }
         .Pair(q, _) => {
             let g = vm.h.slot(q.to_u64(), 0)
             if g is .Undef { return .Undef }
@@ -1620,7 +1671,7 @@ pub fn Vm.pure_native(mut vm: Vm, f: Nat, this: Value, first: Value) fails { Thr
         .Array_prototype_push | .Array_prototype_pop | .Array_prototype_shift | .Array_prototype_unshift | .Array_prototype_splice | .Array_prototype_reverse | .Array_prototype_fill | .TypedArray_prototype_fill | .TypedArray_prototype_set | .TypedArray_prototype_sort => this
         .Map_prototype_set | .Map_prototype_delete | .Map_prototype_clear | .Set_prototype_add | .Set_prototype_delete | .Set_prototype_clear => this
         .WeakMap_prototype_set | .WeakMap_prototype_delete | .WeakSet_prototype_add | .WeakSet_prototype_delete => this
-        .MapIterator_prototype_next | .SetIterator_prototype_next | .ArrayIterator_prototype_next | .StringIterator_prototype_next | .Generator_prototype_next | .Generator_prototype_return | .Generator_prototype_throw => this
+        .MapIterator_prototype_next | .SetIterator_prototype_next | .ArrayIterator_prototype_next | .StringIterator_prototype_next | .MatchIterator_prototype_next | .Generator_prototype_next | .Generator_prototype_return | .Generator_prototype_throw => this
         .Object_defineProperty | .Object_setPrototypeOf | .Object_freeze | .Object_seal | .Object_preventExtensions => first
         .X_setAs | .X_define | .X_delete | .X_setProtoOf | .X_sortPlain | .X_sortNumbers | .X_prevent | .X_def | .X_typedFill | .X_viewSet | .X_viewPut | .X_typedCopy | .X_dateSet | .X_dateWith | .X_bufWrite | .X_bufPut | .X_bufferResize | .X_detach | .X_bufCopy | .X_bufFill => first
         .Object_assign | .RegExp_prototype_exec | .X_cc | .X_write | .X_writeFile | .X_mkdir | .X_remove | .X_rename | .X_timer | .X_enqueue | .X_poke | .X_exit | .X_worker | .X_atomic | .X_module | .Error_captureStackTrace | .Symbol_for => fail vm.impure()

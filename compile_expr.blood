@@ -233,7 +233,44 @@ fn Comp.yield_star(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
         c.op(.Await, r + 3, c.us[c.top()].next, 0)
         done = c.emit(.IterUnpack, r + 3, r + 3, 0)
     } else {
+        // As long as nobody says anything to it, it goes as in a loop.
+        let own = c.emit(.IterOwn, r + 1, 0, 0)
+        let t = c.regs(3)
+        c.op(.Mov, t, r + 1, 0)
+        c.op(.Mov, t + 1, r, 0)
+        c.op(.Undef, t + 2, 0, 0)
+        c.op(.Call, t, t, 1)
+        c.op(.IterRes, t, 0, 0)
+        c.op(.Get, t + 1, t, A_DONE)
+        c.op(.Get, r + 3, t, A_VALUE)
+        let spent = c.emit(.JTrue, t + 1, 0, 0)
+        c.free(t)
+        let some = c.emit(.Jmp, 0, 0, 0)
+        c.op(.Nop, 0, 0, 0)
+        c.patch(own)
+        let end = c.emit(.IterNext, r + 3, r, 0)
+        let here = c.here()
+        c.patch(some)
+        c.op(.Yield, r + 3, r + 2, c.us[c.top()].next * 2 + 1)
+        let told = c.emit(.JNotUndef, r + 3, 0, 0)
+        let how = c.emit(.JNotKind, r + 2, 0, 0)
+        c.op(.Jmp, 0, 0, again)
+        c.patch(told)
+        c.patch(how)
         done = c.emit(.Deleg, r, 0, 0)
+        c.op(.Jmp, 0, 0, here)
+        // What a generator returned is there already, see `leave`: it goes where the next jump goes.
+        c.patch(end)
+        c.op(.Undef, r + 3, 1, 0)
+        let last = c.emit(.Jmp, 0, 0, 0)
+        c.patch(last)
+        c.patch(spent)
+        c.patch(done)
+        let on = c.emit(.Resumed, r + 3, r + 2, 0)
+        c.exit(.Return, r + 3, 0)?
+        c.patch(on)
+        c.op(.Mov, dst, r + 3, 0)
+        return
     }
     c.op(.Yield, r + 3, r + 2, c.us[c.top()].next * 2 + 1)
     c.op(.Jmp, 0, 0, again)
@@ -279,6 +316,10 @@ fn Comp.branch(mut c: Comp, id: u32, when: bool, mut jumps: Vec<u32>) fails { Sy
             let equal = Bop.of(n.a) is .SEq == when
             let j = if none == 1 { c.emit(if equal { .JUndef } else { .JNotUndef }, r, 0, 0) } else { c.emit(if equal { .JNull } else { .JNotNull }, r, 0, 0) }
             jumps.push(j)
+        }
+        .Bin if Bop.of(n.a) is .Eq | .Ne && none != 0 => {
+            let r = c.rv(n.b)?
+            jumps.push(c.emit(if (Bop.of(n.a) is .Eq) == when { .JNullish } else { .JNotNullish }, r, 0, 0))
         }
         .Bin if Bop.of(n.a) is .Lt | .Gt | .Le | .Ge | .SEq | .SNe => {
             let l = c.rv_before(n.b, n.c)?
@@ -429,7 +470,21 @@ fn Comp.array(mut c: Comp, list: u32, dst: u32, why: u32) fails { SyntaxFault } 
             let v = c.lent_in(c.t.node(x).a) ?? c.rv(c.t.node(x).a)?
             c.at(if why == 2 { call } else if from.k is .Call { c.call_place(from) } else { from.pos })
             c.span(from.pos, from.end)
-            c.op(.PushAll, r, v, why)
+            if why == 0 && from.k is .Call {
+                // A generator is asked right here.
+                let other = c.emit(.JNotGen, v, 0, 0)
+                let it = c.regs(3)
+                c.op(.IterInit, it, v, 2)
+                let again = c.here()
+                c.span(from.pos, from.end)
+                let end = c.emit(.IterNext, it + 2, it, 0)
+                c.op(.Push, r, it + 2, 0)
+                c.op(.Jmp, 0, 0, again)
+                c.patch(other)
+                c.span(from.pos, from.end)
+                c.op(.PushAll, r, v, why)
+                c.patch(end)
+            } else { c.op(.PushAll, r, v, why) }
         } else {
             let v = c.rv(x)?
             c.op(.Push, r, v, 0)

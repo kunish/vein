@@ -3,10 +3,10 @@ namespace vein
 
 /// Which built-in prototype `X.prototype` is.
 fn proto_index(name: str) -> u64 {
-    let list: [(str, u64); 31] = [
+    let list: [(str, u64); 32] = [
         ("Object", P_OBJECT), ("Function", P_FUNCTION), ("Array", P_ARRAY), ("String", P_STRING), ("Number", P_NUMBER), ("Boolean", P_BOOLEAN), ("Symbol", P_SYMBOL), ("BigInt", P_BIGINT)
         ("Error", P_ERROR), ("TypeError", P_TYPE_ERROR), ("RangeError", P_RANGE_ERROR), ("SyntaxError", P_SYNTAX_ERROR), ("ReferenceError", P_REFERENCE_ERROR), ("EvalError", P_EVAL_ERROR), ("URIError", P_URI_ERROR), ("Generator", P_GENERATOR), ("AsyncGenerator", P_ASYNC_GENERATOR)
-        ("ArrayIterator", P_ARRAY_ITER), ("MapIterator", P_MAP_ITER), ("SetIterator", P_SET_ITER), ("StringIterator", P_STRING_ITER), ("Map", P_MAP), ("Set", P_SET), ("WeakMap", P_WEAK_MAP), ("WeakSet", P_WEAK_SET)
+        ("ArrayIterator", P_ARRAY_ITER), ("MapIterator", P_MAP_ITER), ("SetIterator", P_SET_ITER), ("StringIterator", P_STRING_ITER), ("MatchIterator", P_MATCH_ITER), ("Map", P_MAP), ("Set", P_SET), ("WeakMap", P_WEAK_MAP), ("WeakSet", P_WEAK_SET)
         ("RegExp", P_REGEXP), ("ArrayBuffer", P_BUFFER), ("Date", P_DATE), ("Promise", P_PROMISE), ("Iterator", P_ITERATOR), ("TypedArray", P_TYPED)
     ]
     for (n, i) in list { if n == name { return i } }

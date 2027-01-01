@@ -6,8 +6,8 @@ const isPromise = (v: any) => %%isPromise(v)
 function Promise(this: any, run) {
   if (new.target === U) throw new TypeError("Promise constructor cannot be invoked without 'new'")
   if (typeof run !== "function") throw new TypeError(`Promise resolver ${%%short(run)} is not a function`)
-  const q = %%promiseInit(this), yes = yesOf(q), no = noOf(q)
-  try { run(yes, no) } catch (e) { no(e) }
+  const q = %%promiseInit(this)
+  try { run((v: any) => { %%promiseResolve(q, v, true) }, (e: any) => { %%promiseReject(q, e, true) }) } catch (e) { %%promiseReject(q, e, true) }
   return q
 }
 hidden(global, "Promise", Promise)
@@ -86,7 +86,7 @@ plainResolve = Promise.resolve
     __proto__: AsyncIteratorPrototype,
     next(v: any) { try { return settle(next.call(it, v), true) } catch (e) { return Promise.reject(e) } },
     return(v: any) { try { const f = it.return; return f == null ? Promise.resolve({ value: v, done: true }) : settle(f.call(it, v), false) } catch (e) { return Promise.reject(e) } },
-    throw(e: any) { try { const f = it.throw; if (f == null) { it.return?.(); throw new TypeError("The iterator does not provide a 'throw' method") } return settle(f.call(it, e), true) } catch (e) { return Promise.reject(e) } },
+    throw(e: any) { try { const f = it.throw; if (f == null) { it.return?.(); throw new TypeError("The iterator does not provide a 'throw' method.") } return settle(f.call(it, e), true) } catch (e) { return Promise.reject(e) } },
   }
 }
 %%def(AsyncIteratorPrototype, { async [Symbol.asyncDispose]() { await this.return?.() } })

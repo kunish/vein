@@ -113,6 +113,22 @@ fn nf_listing(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } 
     let l = vm.listed(o)
     if l != NONE && vm.lists[l.to_u64()].plain {
         let at = l.to_u64()
+        if n is .Object_keys {
+            // Into the list its place still has.
+            let many = vm.lists[at].keys.len()
+            vm.h.debt += many * 16
+            let q = vm.h.obj(.Array, vm.protos[P_ARRAY])
+            let i = q.to_u64()
+            vm.h.touch(i)
+            vm.h.rest[i].elems.truncate(0)
+            if vm.h.rest[i].elems.cap() < many { vm.h.rest[i].elems.reserve(many) }
+            for k in 0..many {
+                let (_, a) = vm.lists[at].keys[k]
+                let s = vm.h.atom_str(a)
+                vm.h.rest[i].elems.push(.Str(s))
+            }
+            return .Obj(q)
+        }
         out = vm.h.room(vm.lists[at].keys.len())
         for k in 0..vm.lists[at].keys.len() {
             let (s, a) = vm.lists[at].keys[k]
@@ -817,6 +833,32 @@ fn n_X_put(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thr
     .Bool(false)
 }
 
+/// `%fromList(entries)`: an object with these entries, or undefined where that is not to be had without running code of the program.
+fn n_X_fromList(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let src = vm.arg(a, 0)
+    let q = if src is .Obj(q) { q.to_u64() } else { return .Undef }
+    let map = vm.h.objs[q].kind is .Map
+    if !(if map { vm.likes_steps(q.to_u32(), true) } else { vm.plain_array(p, src) }) { return .Undef }
+    let n = if !map { vm.h.rest[q].elems.len() } else if vm.h.rest[q].table is .Some(t) { t.view().keys.len() } else { 0 }
+    // First whether it will do, for nothing may be half done.
+    for i in 0..n {
+        let k = if map { if vm.h.rest[q].table is .Some(t) { t.view().keys[i] } else { Value.Undef } } else {
+            let e = if vm.h.rest[q].elems[i] is .Obj(e) { e.to_u64() } else { return .Undef }
+            if !(vm.h.objs[e].kind is .Array) || vm.h.rest[e].elems.len() < 2 || vm.h.rest[e].elems[1] is .Hole { return .Undef }
+            vm.h.rest[e].elems[0]
+        }
+        if !(k is .Str(_) | .Num(_) | .Sym(_)) && !(map && k is .Hole) { return .Undef }
+    }
+    let o = vm.plain()
+    for i in 0..n {
+        let (k, v) = if map { if vm.h.rest[q].table is .Some(t) { (t.view().keys[i], t.view().vals[i]) } else { (Value.Hole, Value.Hole) } } else if vm.h.rest[q].elems[i] is .Obj(e) { (vm.h.rest[e.to_u64()].elems[0], vm.h.rest[e.to_u64()].elems[1]) } else { (Value.Hole, Value.Hole) }
+        if k is .Hole { continue }
+        let key = vm.to_key(mut p, k)?
+        if vm.h.find(o, key) == NONE { vm.h.add_prop(o, key, v, P_ALL) } else { let _ = vm.create(mut p, o, key, v, P_ALL)? }
+    }
+    .Obj(o)
+}
+
 fn n_X_fast(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Bool(vm.arg(a, 0) is .Obj(o) && vm.fast(o)) }
 
 /// The same method written step by step in TypeScript, for arrays with surprises and for other objects.
@@ -931,7 +973,7 @@ fn n_Array_prototype_slice(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Ho
         let to = vm.clamp(mut p, vm.arg(a, 1), len, len)?
         if len == vm.h.rest[i].elems.len() && vm.fast(o) {
             let out: Vec<Value> = vm.h.room(if to > from { to - from } else { 0 })
-            for k in from..std.num.max(from, to) { out.push(vm.h.rest[i].elems[k]) }
+            if to > from { append_part(mut out, vm.h.rest[i].elems[from..to]) }
             return vm.array(move out)
         }
     }
@@ -945,7 +987,7 @@ fn n_Array_prototype_concat(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { H
         if v is .Obj(o) {
             // Plain rows are joined here; anything that could answer back is not.
             if !vm.fast(o) || !(vm.lookup(mut p, v, SYM_IS_CONCAT_SPREADABLE)?.1 is .None) { return vm.by_steps(mut p, a, "concat")? }
-            for x in vm.h.rest[o.to_u64()].elems { out.push(x) }
+            out.append_copy(vm.h.rest[o.to_u64()].elems)
         } else if k == 0 {
             return vm.by_steps(mut p, a, "concat")?
         } else {
@@ -1062,28 +1104,45 @@ fn nf_search(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } f
 
 fn nf_iterate(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } fails { Thrown } {
     let o = vm.to_object(mut p, a.this)?
-    let it = vm.h.obj(.ArrayIter, vm.protos[P_ARRAY_ITER])
-    vm.h.touch(it.to_u64())
-    vm.h.rest[it.to_u64()].elems = [.Obj(o)]
-    vm.h.objs[it.to_u64()].a = if n is .Array_prototype_values { 0 } else if n is .Array_prototype_keys { 1 } else { 2 }
-    .Obj(it)
+    .Obj(vm.h.new_iter(.ArrayIter, vm.protos[P_ARRAY_ITER], .Obj(o), if n is .Array_prototype_values { 0 } else if n is .Array_prototype_keys { 1 } else { 2 }))
 }
 
-fn advance(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
-    let o = if a.this is .Obj(o) && vm.h.objs[o.to_u64()].kind is .ArrayIter | .MapIter { o } else { let msg = "next method called on incompatible receiver ${vm.describe(mut p, a.this)}"; fail vm.type_error(mut p, msg) }
+/// What an iterator of the machine's own goes through; one that came to its end only has its prototype to tell.
+fn Vm.iterates(vm: Vm, o: u32) -> str {
+    let i = o.to_u64()
+    let it: Value = if vm.h.objs[i].kind is .MapIter | .ArrayIter { vm.h.src(i) } else { .Undef }
+    let over = it is .Undef
+    match vm.h.objs[i].kind {
+        .MapIter => if it is .Obj(q) { if vm.h.objs[q.to_u64()].kind is .Map { "Map" } else { "Set" } } else if vm.h.proto(o) == vm.protos[P_SET_ITER] { "Set" } else { "Map" }
+        .ArrayIter => if it is .Str(_) || over && vm.h.proto(o) == vm.protos[P_STRING_ITER] { "String" } else { "Array" }
+        _ => ""
+    }
+}
+
+fn advance(mut vm: Vm, mut p: Prog, a: Args, what: str) -> Value needs { Host } fails { Thrown } {
+    let o = if a.this is .Obj(o) && vm.iterates(o) == what { o } else { let msg = "Method $what Iterator.prototype.next called on incompatible receiver ${vm.describe(mut p, a.this)}"; fail vm.type_error(mut p, msg) }
+    vm.note_asked(o)
     match vm.step(mut p, o)? {
         .Some(v) => vm.iter_result(v, false)
         .None => vm.iter_result(.Undef, true)
     }
 }
 
-fn n_ArrayIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a)? }
+fn n_ArrayIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a, "Array")? }
 
-fn n_MapIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a)? }
+fn n_MatchIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if a.this is .Obj(o) && vm.h.objs[o.to_u64()].kind is .MatchIter { o } else { let msg = "next method called on incompatible receiver ${vm.describe(mut p, a.this)}"; fail vm.type_error(mut p, msg) }
+    match vm.step_match(mut p, o)? {
+        .Some(v) => vm.iter_result(v, false)
+        .None => vm.iter_result(.Undef, true)
+    }
+}
 
-fn n_SetIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a)? }
+fn n_MapIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a, "Map")? }
 
-fn n_StringIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a)? }
+fn n_SetIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a, "Set")? }
+
+fn n_StringIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a, "String")? }
 
 /// Sorts as strings, holes and undefined last. False when an element would need JavaScript to convert it.
 fn n_X_sortPlain(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {

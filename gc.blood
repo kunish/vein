@@ -5,9 +5,9 @@ namespace vein
 /// `files` and `realms` are those that code or a handle was found to belong to, for the machine to follow.
 ///
 /// Objects are found one by one: a full collection goes on with the last, a small one with the first of them, and has a list of all in the end.
-pub struct Marker { objs: Vec<u32>, at: u64, texts: Vec<u32>, cells: Vec<u32>, weak: Vec<u32>, pub files: Vec<u32>, pub realms: Vec<u32> }
+pub struct Marker { objs: Vec<u32>, at: u64, texts: Vec<u32>, cells: Vec<u32>, weak: Vec<u32>, refs: Vec<u32>, pub files: Vec<u32>, pub realms: Vec<u32> }
 
-pub fn Marker.new() -> Marker { Marker { objs: [], at: 0, texts: [], cells: [], weak: [], files: [], realms: [] } }
+pub fn Marker.new() -> Marker { Marker { objs: [], at: 0, texts: [], cells: [], weak: [], refs: [], files: [], realms: [] } }
 
 pub fn Heap.mark(mut h: Heap, mut m: Marker, v: Value) {
     match v {
@@ -124,7 +124,7 @@ priv fn Heap.simple(h: Heap, i: u64) -> bool { h.objs[i].kind is .Plain && h.obj
 
 priv fn Heap.obj_size(h: Heap, i: u64) -> u64 {
     if h.simple(i) { return SIZE + h.objs[i].count.to_u64() * 16 }
-    if h.objs[i].kind is .Promise && h.objs[i].flags & F_BARE != 0 { return SIZE + 16 }
+    if h.objs[i].kind is .Promise | .MapIter | .ArrayIter && h.objs[i].flags & F_BARE != 0 { return SIZE + 16 }
     (if h.objs[i].kind is .Buffer { h.buffers[h.objs[i].a.to_u64()].len() } else { 0 }) + SIZE + (h.slot_len(i) + h.rest[i].elems.len()) * 16
 }
 
@@ -138,6 +138,14 @@ priv fn Heap.trace_obj(mut h: Heap, mut m: Marker, o: u32) {
     if h.simple(i) { return }
     if h.objs[i].kind is .Promise && h.objs[i].flags & F_BARE != 0 {
         for k in 0..h.bare_len(i) { h.mark(mut m, h.objs[i].near[k]) }
+        return
+    }
+    if h.objs[i].kind is .MapIter | .ArrayIter && h.objs[i].flags & F_BARE != 0 {
+        h.mark(mut m, h.objs[i].near[0])
+        return
+    }
+    if h.objs[i].kind is .WeakCell {
+        m.refs.push(o)
         return
     }
     if h.rest[i].elems.cap() > 64 || h.rest[i].far.cap() > 64 { h.heavier.push(o) }
@@ -300,6 +308,10 @@ pub fn Heap.drop_weak(mut h: Heap, m: Marker) {
         for v in t.vals { if v is .Obj(x) && h.obj_marks[x.to_u64()] == AGED { fresh = true } }
         h.give_table(o, move t)
         if fresh { h.look_later(o) }
+    }
+    for o in m.refs {
+        let v = h.objs[o.to_u64()].near[0]
+        if !h.held(v) { h.objs[o.to_u64()].near[0] = .Undef } else if v is .Obj(x) && h.obj_marks[x.to_u64()] == AGED { h.look_later(o) }
     }
 }
 
@@ -489,7 +501,10 @@ pub fn Heap.sweep(mut h: Heap, mut m: Marker, full: bool) {
     if full { h.heavy.append_copy(std.mem.take(mut h.heavy_old)) }
     for o in std.mem.take(mut h.heavy) {
         let mark = h.obj_marks[o.to_u64()]
-        if mark == 0 { h.sweep_obj(o.to_u64()) } else if mark == AGED { h.heavy.push(o) } else if !full || h.solid(o.to_u64()) { h.heavy_old.push(o) }
+        if mark == 0 {
+            // A small table stays until its place is wanted: the next map there can have it.
+            if !(h.objs[o.to_u64()].kind is .Map | .Set && h.small_table(o.to_u64())) { h.sweep_obj(o.to_u64()) }
+        } else if mark == AGED { h.heavy.push(o) } else if !full || h.solid(o.to_u64()) { h.heavy_old.push(o) }
     }
     for o in std.mem.take(mut h.heavier) { if h.obj_marks[o.to_u64()] == AGED { h.heavy.push(o) } else { h.heavy_old.push(o) } }
     let going: Vec<u32> = []

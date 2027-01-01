@@ -285,9 +285,7 @@ fn nf_string(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } f
             if n is .String_prototype_isWellFormed { .Bool(ok) } else { .Str(vm.h.wide(move out)) }
         }
         .String_prototype_iterator => {
-            let it = vm.h.obj(.ArrayIter, vm.protos[P_STRING_ITER])
-            vm.h.rest[it.to_u64()].elems = [.Str(s)]
-            .Obj(it)
+            .Obj(vm.h.new_iter(.ArrayIter, vm.protos[P_STRING_ITER], .Str(s), 0))
         }
         _ => {
             let form = if vm.arg(a, 0) is .Undef { "NFC" } else { vm.to_text(mut p, vm.arg(a, 0))? }

@@ -60,9 +60,14 @@ pub struct Jit {
     pub apart: u64
     /// Two DataViews, as in `views`; counted in bytes.
     pub glance: [u64; 6]
+    /// The object around what an iterator is about to give.
+    pub around: u64
+    /// Layouts of generators (four places), of the machine's own iterators (of lists, maps, sets, all else) and of maps and sets that nobody
+    /// has changed, with the epoch this was found out in, and the number of their `next`.
+    pub plain: [u64; 20]
 }
 
-pub fn Jit.new() -> Jit { Jit { end: 0, fuel: 1000, land: 0, used: 0, on: 1, spin: 0, luck: LUCK, seen: 0, views: [0; 54], fend: 0, dry: 0, prog: 0, thrown: 0, step: 0, more: 0, again: 0, spill: [0; 136], sights: [0; 108], quiet: 1, pump: NONE.to_u64(), own_at: 0, own_ctor: 0, own_shape: NONE.to_u64(), own_epoch: NONE.to_u64(), apart: 0, glance: [0; 6] } }
+pub fn Jit.new() -> Jit { Jit { end: 0, fuel: 1000, land: 0, used: 0, on: 1, spin: 0, luck: LUCK, seen: 0, views: [0; 54], fend: 0, dry: 0, prog: 0, thrown: 0, step: 0, more: 0, again: 0, spill: [0; 136], sights: [0; 108], quiet: 1, pump: NONE.to_u64(), own_at: 0, own_ctor: 0, own_shape: NONE.to_u64(), own_epoch: NONE.to_u64(), apart: 0, glance: [0; 6], around: 0, plain: [NONE.to_u64(); 20] } }
 
 /// Only what is used of it takes memory. The compiler of TypeScript fills 90 MB.
 const REGION: u64 = 0x2000_0000
@@ -110,6 +115,8 @@ const OWN_SHAPE: u32 = 2536
 const OWN_EPOCH: u32 = 2544
 const APART: u32 = 2552
 const GLANCE: u32 = 2560
+const AROUND: u32 = 2608
+const PLAIN: u32 = 2616
 const AGAIN: u32 = 544
 /// After how many calls a function is compiled for the object it mostly is, and where the counters for that are: at the end of the region.
 const OFTEN: u64 = 1500
@@ -119,6 +126,8 @@ const PLAINER: u64 = 0xc_0000
 const WHOSE: u64 = 0x18_0000
 /// Asks `do_one` where it is. That stands in the region at `ASK_AT`, for the compiler not to know it.
 pub const ASK: u64 = 0x7fff_ffff_ffff_ffff
+/// Added to the number of an instruction for `do_one`: only the object around what it gave is missing.
+pub const WRAP: u64 = 0x8000_0000
 const ASK_AT: u64 = 24
 /// What `do_one` answers with when the interpreter is to go on; the number of the instruction is added.
 const AWAY: u64 = 0x1_0000_0000
@@ -134,7 +143,7 @@ const TRIES: u32 = 10
 pub struct Lay {
     pub ok: bool
     pub regs: u32, pub frames: u32, pub ic: u32, pub jat: u32, pub fent: u32
-    pub objs: u32, pub rest: u32, pub mid: u32, pub varied: u32, pub cells: u32, pub texts: u32, pub free_texts: u32, pub young_texts: u32, pub int_atoms: u32, pub chars: u32, pub slots: u32, pub odd: u32, pub free_at: u32, pub free_end: u32, pub lists: u32, pub gift: u32, pub gift_to: u32, pub runs: u32, pub free_cells: u32, pub cell_marks: u32, pub mark: u32, pub ready: u32, pub spare: u32, pub grey: u32, pub grey_cells: u32, pub fent2: u32, pub table: u32, pub tkeys: u32, pub tvals: u32, pub thash: u32, pub tsize: u32, pub map: u32, pub set: u32, pub weak: u32, pub protos: u32
+    pub objs: u32, pub rest: u32, pub mid: u32, pub varied: u32, pub cells: u32, pub texts: u32, pub free_texts: u32, pub young_texts: u32, pub int_atoms: u32, pub chars: u32, pub slots: u32, pub odd: u32, pub free_at: u32, pub free_end: u32, pub lists: u32, pub iters: u32, pub gift: u32, pub gift_to: u32, pub runs: u32, pub free_cells: u32, pub cell_marks: u32, pub mark: u32, pub ready: u32, pub spare: u32, pub grey: u32, pub grey_cells: u32, pub fent2: u32, pub table: u32, pub tkeys: u32, pub tvals: u32, pub thash: u32, pub tsize: u32, pub map: u32, pub set: u32, pub weak: u32, pub protos: u32
     pub debt: u32, pub limit: u32, pub epoch: u32, pub traps: u32, pub global: u32, pub most: u32, pub home: u32, pub due: u32
     // In an object.
     pub kind: u32, pub flags: u32, pub shape: u32, pub near: u32, pub far_slots: u32, pub count: u32, pub elems: u32, pub oa: u32, pub ob: u32, pub num: u32, pub root: u32
@@ -147,12 +156,12 @@ pub struct Lay {
     // In a text.
     pub text: u32, pub tlen: u32, pub tleft: u32, pub tright: u32, pub tkinds: u32, pub tatom: u32, pub tascii: u32, pub twide: u32, pub tkind: u32
     // Buffers, and those that threads share.
-    pub buffers: u32, pub far: u32, pub typed: u32, pub view: u32, pub native: u32, pub table_iter: u32, pub list_iter: u32, pub high: u32, pub poly: u32
+    pub buffers: u32, pub far: u32, pub typed: u32, pub view: u32, pub native: u32, pub table_iter: u32, pub buffer: u32, pub list_iter: u32, pub high: u32, pub poly: u32
     // In what an access learned.
     pub cshape: u32, pub cslot: u32, pub cholder: u32, pub cepoch: u32
 }
 
-pub fn Lay.new() -> Lay { Lay { ok: false, shapes: 0, sproto: 0, day: 0, day_of: 0, day_local: 0, kdate: 0, regs: 0, frames: 0, ic: 0, jat: 0, fent: 0, objs: 0, rest: 0, mid: 0, varied: 0, cells: 0, texts: 0, free_texts: 0, young_texts: 0, int_atoms: 0, chars: 0, slots: 0, odd: 0, free_at: 0, free_end: 0, lists: 0, gift: 0, gift_to: 0, runs: 0, free_cells: 0, cell_marks: 0, mark: 0, ready: 0, spare: 0, grey: 0, grey_cells: 0, fent2: 0, table: 0, tkeys: 0, tvals: 0, thash: 0, tsize: 0, map: 0, set: 0, weak: 0, protos: 0, debt: 0, limit: 0, epoch: 0, traps: 0, global: 0, most: 0, home: 0, due: 0, kind: 0, flags: 0, shape: 0, near: 0, far_slots: 0, count: 0, elems: 0, oa: 0, ob: 0, num: 0, root: 0, frame: 0, ffun: 0, fme: 0, fbase: 0, fret: 0, fdst: 0, fargs: 0, fkind: 0, fnt: 0, fgen: 0, fcode: 0, gen: 0, promise: 0, jobs: 0, job_at: 0, text: 0, tlen: 0, tleft: 0, tright: 0, tkinds: 0, tatom: 0, tascii: 0, twide: 0, tkind: 0, native: 0, table_iter: 0, list_iter: 0, buffers: 0, far: 0, typed: 0, view: 0, high: 0, poly: 0, cshape: 0, cslot: 0, cholder: 0, cepoch: 0 } }
+pub fn Lay.new() -> Lay { Lay { ok: false, shapes: 0, sproto: 0, day: 0, day_of: 0, day_local: 0, kdate: 0, regs: 0, frames: 0, ic: 0, jat: 0, fent: 0, objs: 0, rest: 0, mid: 0, varied: 0, cells: 0, texts: 0, free_texts: 0, young_texts: 0, int_atoms: 0, chars: 0, slots: 0, odd: 0, free_at: 0, free_end: 0, lists: 0, iters: 0, gift: 0, gift_to: 0, runs: 0, free_cells: 0, cell_marks: 0, mark: 0, ready: 0, spare: 0, grey: 0, grey_cells: 0, fent2: 0, table: 0, tkeys: 0, tvals: 0, thash: 0, tsize: 0, map: 0, set: 0, weak: 0, protos: 0, debt: 0, limit: 0, epoch: 0, traps: 0, global: 0, most: 0, home: 0, due: 0, kind: 0, flags: 0, shape: 0, near: 0, far_slots: 0, count: 0, elems: 0, oa: 0, ob: 0, num: 0, root: 0, frame: 0, ffun: 0, fme: 0, fbase: 0, fret: 0, fdst: 0, fargs: 0, fkind: 0, fnt: 0, fgen: 0, fcode: 0, gen: 0, promise: 0, jobs: 0, job_at: 0, text: 0, tlen: 0, tleft: 0, tright: 0, tkinds: 0, tatom: 0, tascii: 0, twide: 0, tkind: 0, native: 0, table_iter: 0, buffer: 0, list_iter: 0, buffers: 0, far: 0, typed: 0, view: 0, high: 0, poly: 0, cshape: 0, cslot: 0, cholder: 0, cepoch: 0 } }
 
 const V_UNDEF: u32 = 0
 const V_NULL: u32 = 1
@@ -298,6 +307,7 @@ fn Vm.look_around(mut vm: Vm) -> Lay needs { Host } {
     vm.h.shapes.reserve(2)
     vm.h.free_cells.reserve(2)
     vm.h.grey_objs.reserve(2)
+    vm.h.iters.reserve(2)
     vm.h.grey_cells.reserve(2)
     vm.fent2.reserve(2)
     vm.h.ready.reserve(2)
@@ -407,6 +417,8 @@ fn Vm.look_around(mut vm: Vm) -> Lay needs { Host } {
     l.table_iter = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
     vm.h.objs[i].kind = .ArrayIter
     l.list_iter = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
+    vm.h.objs[i].kind = .Buffer
+    l.buffer = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
     vm.h.objs[i].kind = .View
     l.view = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
     vm.h.objs[i].kind = .Typed
@@ -605,6 +617,11 @@ fn Vm.look_around(mut vm: Vm) -> Lay needs { Host } {
     vm.h.gift_to ^= 1
     l.gift_to = odd_one(was, vm.picture())
     vm.h.gift_to ^= 1
+    vm.h.iters.push(1)
+    l.iters = odd_one(was, vm.picture())
+    let _ = try { vm.h.iters.pop()? }
+    if l.iters < 8 { return l }
+    l.iters -= 8
     vm.h.grey_objs.push(1)
     l.grey = odd_one(was, vm.picture())
     let _ = try { vm.h.grey_objs.pop()? }
@@ -1583,7 +1600,10 @@ fn table_stub(l: Lay) -> Vec<u8> {
         s.b(0xc3)
         s.land(empty)
         s.land(none)
+        // Where it would go, for who wants to put it there.
+        s.mov(R10, RAX)
         s.set(RDX, 0)
+        s.set(RDI, 0)
         s.set(RAX, V_UNDEF)
         s.imm(false, 7, R8, nat_id(n))
         let nothing = s.jcc(CC_E)
@@ -1601,7 +1621,7 @@ fn table_stub(l: Lay) -> Vec<u8> {
     s.out
 }
 
-/// A loop goes on with the generator at rsi, number in rax, whose `next` is object number rdx. r11 is where its registers are to be, r8
+/// A loop goes on with the generator at rsi, number in rax, for a frame of the kind in dil, whose `next` is object number rdx. r11 is where its registers are to be, r8
 /// the number of the first. What the loop knows of the new frame it has written already. If this is no generator stopped by machine code,
 /// or anything else is not as it should be, it comes back.
 @overflow(wrap)
@@ -1618,19 +1638,28 @@ fn resume_stub(l: Lay) -> Vec<u8> {
     bad.push(s.jcc(CC_NE))
     s.is32(RDX, l.oa, nat_id(.Generator_prototype_next))
     bad.push(s.jcc(CC_NE))
+    // Iterator helpers have one of their own.
+    s.load8(RCX, RSI, l.high)
+    s.rm(0, false, 0x3a, RCX, RDX, l.high)
+    bad.push(s.jcc(CC_NE))
     s.rx(0, true, 0x8b, RCX, RDX, R15, 0, l.num)
     s.rm(0, true, 0x3b, RCX, RBX, l.home)
     bad.push(s.jcc(CC_NE))
     s.set64(RCX, 0x3ff8_0000_0000_0000)
     s.rx(0, true, 0x3b, RCX, RSI, R15, 0, l.num)
+    let going = s.jcc(CC_E)
+    // Or not begun yet.
+    s.set64(RCX, 0x3ff0_0000_0000_0000)
+    s.rx(0, true, 0x3b, RCX, RSI, R15, 0, l.num)
     bad.push(s.jcc(CC_NE))
+    s.land(going)
     s.load32(R9, RSI, l.ob)
     s.imm(false, 7, R9, NONE)
     bad.push(s.jcc(CC_E))
-    s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
-    s.is8(RDI, 0, V_OBJ)
+    s.rx(0, true, 0x8b, RCX, RSI, R15, 0, l.elems)
+    s.is8(RCX, 0, V_OBJ)
     bad.push(s.jcc(CC_NE))
-    s.load32(RCX, RDI, 8)
+    s.load32(RCX, RCX, 8)
     s.object_of(RDX, RCX)
     s.rx(0, true, 0x8b, R10, RDX, R15, 0, l.num)
     s.rm(0, true, 0x3b, R10, RBX, l.home)
@@ -1645,7 +1674,9 @@ fn resume_stub(l: Lay) -> Vec<u8> {
     s.save32(RBP, l.ffun, R10)
     s.save32(RBP, l.fme, RCX)
     s.save(RBP, l.fbase, R8)
-    s.put8(RBP, l.fkind, 2)
+    s.mov(R10, RDI)
+    s.rm(0, false, 0x88, R10, RBP, l.fkind)
+    s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
     s.put(RBP, l.fnt, V_UNDEF)
     s.save32(RBP, l.fgen, RAX)
     s.set64(RDX, 0x4000_0000_0000_0000)
@@ -2195,6 +2226,9 @@ pub fn Vm.jit_free(mut vm: Vm) needs { Host } {
 /// Forgets all machine code, as if none had been made yet, and gives what grows most room to grow in.
 pub fn Vm.at_rest(mut vm: Vm) {
     vm.jit = Jit.new()
+    // What goes with the notes in there.
+    vm.iters_plain = [(NONE, 0); 4]
+    vm.gens_plain = [(NONE, 0); 4]
     vm.lay = Lay.new()
     vm.jat = []
     vm.fent = []
@@ -2491,7 +2525,7 @@ fn moved(i: Ins, by: u32) -> Option<Ins> {
     let (a, b, c) = (i.a, i.b, i.c)
     match i.op {
         .Jmp | .Nop | .Ask => {}
-        .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Big | .NewCell | .FreshCell | .GetUp | .CheckHole | .Closure | .Rest | .Keep | .Drop | .Gift | .GetGlobal | .Object | .Array | .Make | .Throw | .SelfThis => a += by
+        .IterRes | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Big | .NewCell | .FreshCell | .GetUp | .CheckHole | .Closure | .Rest | .Keep | .Drop | .Gift | .GetGlobal | .Object | .Array | .Make | .Throw | .SelfThis => a += by
         .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .Mov | .GetCell | .SetCell | .InitCell | .Lend | .Take | .Leave | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .Plus | .BitNot | .Typeof | .ToNumeric | .Inc | .Dec | .Get | .GetSuper | .GetLen | .Push | .Call | .CallArr | .New => {
             a += by
             b += by
@@ -2819,6 +2853,19 @@ fn Vm.unfold(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32) {
         let ip = start + k
         let i = p.code[ip.to_u64()]
         place.push(u.code.len().to_u32())
+        if i.op is .JNotGen && vm.ic[ip.to_u64() + 1].shape == NONE {
+            u.add(Ins { op: .Jmp, a: 0, b: 0, c: i.c }, ip, w)
+            continue
+        }
+        if i.op is .IterOwn {
+            // Never so far: as if it was not there.
+            let n = vm.ic[ip.to_u64() + 1]
+            if n.shape == NONE || vm.h.shapes[n.shape.to_u64()].dict { u.add(Ins { op: .Jmp, a: 0, b: 0, c: i.c }, ip, w) } else {
+                u.arms.insert(u.code.len().to_u32(), Cache { shape: n.shape, slot: 0xffff, holder: NONE, epoch: 0 })
+                u.add(Ins { op: .JNotLike, a: i.a + off, b: 0, c: i.c }, ip, w)
+            }
+            continue
+        }
         if u.inner && i.op is .GetGlobal && vm.unfold_getter(p, mut u, w, ip, mut hops) { continue }
         if u.inner && i.op is .Get | .GetPriv {
             if vm.unfold_getter(p, mut u, w, ip, mut hops) { continue }
@@ -2927,6 +2974,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     let supers: Vec<Super> = []
     let places: Vec<Spot> = []
     let size = u.code.len()
+    let maker: (u32, u32) = (NONE, NONE)
     for k in 0..size {
         // The same object for good, once it was asked for.
         if u.code[k].op is .ImportMeta {
@@ -2942,7 +2990,11 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
         let arm = u.arms.get(k.to_u32()) ?? k2
         if armed { k2 = arm } else if i.op is .Get | .GetSuper { k2 = vm.look_again(i.c, k2) }
         // Whatever is learned about these from now on is no news.
-        if i.op is .Closure && i.b.to_u64() < vm.only.len() && vm.only[i.b.to_u64()] == MANY || i.op is .Call | .Add && k2.shape != NONE && k2.shape < IC_GETTER || i.op is .GetIdx | .SetIdx && (k2.shape == IC_NAME || k2.shape == IC_LETTER) { vm.ic[u.reals[k].to_u64() + 1].epoch = 1000 }
+        if i.op is .Closure && i.b.to_u64() < vm.only.len() && vm.only[i.b.to_u64()] == MANY || i.op is .Call | .Add && k2.shape != NONE && k2.shape < IC_GETTER && !(k2.shape == IC_NATIVE && k2.slot != NONE && k2.epoch <= 12) || i.op is .GetIdx | .SetIdx && (k2.shape == IC_NAME || k2.shape == IC_LETTER) { vm.ic[u.reals[k].to_u64() + 1].epoch = 1000 }
+        if i.op is .GenStart && k2.shape != NONE && k2.slot != NONE {
+            vm.h.pinned.push(k2.shape)
+            maker = (k2.shape, k2.slot)
+        }
         let own = i.op is .GetGlobal && vm.h.atoms.names[i.b.to_u64()].starts_with("%")
         let note = k2.shape
         let known = NONE
@@ -3006,7 +3058,13 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
         if (i.op is .IterNext || i.op is .PairNext && k2.epoch == vm.h.epoch && vm.iter_epoch == vm.h.epoch) && note >= IC_TABLE && note <= IC_SIGNS && k2.slot != NONE {
             vm.keep_number(k2.slot)
             steps.push((k2.slot, k2.holder))
-        } else { steps.push((NONE, 0)) }
+        } else if nat != NONE && i.op is .Call && i.c == 0 && k2.epoch > 0 && k2.epoch <= 12 && vm.iter_shape.1 != NONE && nat_of(nat) is .MapIterator_prototype_next | .SetIterator_prototype_next | .ArrayIterator_prototype_next | .StringIterator_prototype_next {
+            steps.push((IC_TABLE + (k2.epoch - 1) / 4, (k2.epoch - 1) & 3))
+        } else if i.op is .New && i.c == 3 && !plain && k2.slot != NONE && k2.shape >= IC_CALL && k2.shape < IC_ODD && vm.home == 0.0 && vm.viewer.of == k2.slot && vm.viewer.epoch == vm.h.epoch {
+            vm.keep_number(k2.slot)
+            known = k2.slot
+            steps.push((vm.viewer.shape, vm.viewer.what))
+        } else if i.op is .IterInit && i.c == 0 && note == IC_TABLE { steps.push((NONE, k2.slot)) } else { steps.push((NONE, 0)) }
         nats.push(if nat != NONE { (nat, k2.slot) } else { (NONE, NONE) })
         supers.push(up)
         notes.push(note)
@@ -3069,7 +3127,8 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     // Only what is written to of it takes memory.
     if vm.paper.cap() == 0 { vm.paper = Vec.with_capacity_u8(0x20_0000) }
     vm.name_tags()
-    let j = Comper { code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, supers, kinds }
+    if vm.iter_shape.1 != NONE { vm.h.pinned.push(vm.iter_shape.1) }
+    let j = Comper { code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, mine: maker, supers, kinds, result: if vm.iter_shape.1 != NONE { (vm.iter_shape.0, vm.iter_shape.1, vm.h.shapes[vm.iter_shape.1.to_u64()].family) } else { (NONE, NONE, 0) } }
     for k in 0..size {
         // Where the code of functions called begins, once their arguments are all there.
         let n = notes_fun(j.notes[k])

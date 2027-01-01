@@ -47,11 +47,7 @@ fn is_big(t: u32) -> bool { t == 9 || t == 10 }
 fn nf_typed_iterate(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } fails { Thrown } {
     let o = vm.typed_this(a.this)
     if o == NONE { return vm.typed_steps(mut p, a, if n is .TypedArray_prototype_values { "values" } else if n is .TypedArray_prototype_keys { "keys" } else { "entries" })? }
-    let it = vm.h.obj(.ArrayIter, vm.protos[P_ARRAY_ITER])
-    vm.h.touch(it.to_u64())
-    vm.h.rest[it.to_u64()].elems = [a.this]
-    vm.h.objs[it.to_u64()].a = if n is .TypedArray_prototype_values { 0 } else if n is .TypedArray_prototype_keys { 1 } else { 2 }
-    .Obj(it)
+    .Obj(vm.h.new_iter(.ArrayIter, vm.protos[P_ARRAY_ITER], a.this, if n is .TypedArray_prototype_values { 0 } else if n is .TypedArray_prototype_keys { 1 } else { 2 }))
 }
 
 /// Where a byte is in a stretch of a buffer, or `to`.
@@ -229,15 +225,6 @@ fn n_TypedArray_prototype_set(mut vm: Vm, mut p: Prog, a: Args) -> Value needs {
 
 /// Copies between buffers, or within one, where both stretches are known to exist.
 pub fn Heap.move_bytes(mut h: Heap, y: u64, to: u64, x: u64, from: u64, n: u64) needs { Host } {
-    if n <= 32 && h.far[x] == 0 && h.far[y] == 0 {
-        // As two overlapping words, or one by one.
-        if n >= 8 && n <= 16 {
-            let (a, b) = (std.bytes.load_u64_le(h.buffers[x], from), std.bytes.load_u64_le(h.buffers[x], from + n - 8))
-            h.store(y, to, 8, true, a)
-            h.store(y, to + n - 8, 8, true, b)
-            return
-        }
-    }
     if std.os.linux() { return Host.shift(h.base(y) + to, h.base(x) + from, n) }
     let part = h.bytes(x, from, from + n)
     h.paste(y, to, part)

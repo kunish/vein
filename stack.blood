@@ -325,8 +325,12 @@ fn Vm.lay_out(mut vm: Vm, mut p: Prog, cell: u32, hooked: bool) -> (str, Vec<Val
             // The library's own calls show as one built-in function.
             // Calls made for someone else leave no trace.
             if inner == "Promise.then" && (name == "catch" || name == "finally") { if hooked { sites.push(vm.array([vm.s(inner), .Undef, .Undef, .Num(0.0), .Num(0.0), .Num(8.0), .Undef, .Undef])) } else { s.push("\n    at $inner (<anonymous>)") }; told += 1 }
-            if name == "apply" || name == "construct" || name == "eval" || name == "%code" { continue }
-            inner = if name == "" { "" } else if how & HOW_NEW != 0 { "new $name" } else if kind != "" { "$kind.$name" } else { name }
+            if name == "apply" || name == "construct" || name == "eval" || name == "%code" || name == "%listOf" { continue }
+            if name == "%fillWith" {
+                inner = if this is .Obj(o) { match vm.h.objs[o.to_u64()].kind { .Map => "new Map", .Set => "new Set", .WeakMap => "new WeakMap", _ => "new WeakSet" } } else { "" }
+                continue
+            }
+            inner = if p.funs[fun].flags & FN_GEN != 0 { "Iterator.next" } else if name == "" { "" } else if how & HOW_NEW != 0 { "new $name" } else if kind != "" { "$kind.$name" } else { name }
             continue
         }
         if inner != "" {
@@ -350,7 +354,7 @@ fn Vm.lay_out(mut vm: Vm, mut p: Prog, cell: u32, hooked: bool) -> (str, Vec<Val
             if kind == "Function" && this is .Obj(c) && vm.h.objs[c.to_u64()].kind is .Func && p.funs[vm.h.objs[c.to_u64()].a.to_u64()].flags & FN_CLASS != 0 { class = vm.quiet_text(this, A_NAME) }
             let flags = how | (if p.funs[fun].flags & FN_SLOPPY != 0 { 4u32 } else { 0 })
             sites.push(vm.array([vm.s(name), vm.s(kind), vm.s(shown), .Num(line.to_f64()), .Num(col.to_f64()), .Num(flags.to_f64()), this, me, vm.s(method), vm.s(class), .Num(fun.to_f64() * 4294967296.0 + pos.to_f64()), if made { vm.s(p.files[file].path) } else { .Undef }]))
-            if p.funs[fun].flags & FN_GEN != 0 && p.funs[fun].flags & FN_ASYNC == 0 { sites.push(vm.array([vm.s("$name.next"), .Undef, .Undef, .Num(0.0), .Num(0.0), .Num(8.0), .Undef, .Undef])) }
+            if p.funs[fun].flags & FN_GEN != 0 && p.funs[fun].flags & FN_ASYNC == 0 { sites.push(vm.array([vm.s("${if name == "" { "Generator" } else { name.clone() }}.next"), .Undef, .Undef, .Num(0.0), .Num(0.0), .Num(8.0), .Undef, .Undef])) }
             continue
         }
         if name.starts_with("get ") || name.starts_with("set ") { kind = "" }
@@ -364,7 +368,7 @@ fn Vm.lay_out(mut vm: Vm, mut p: Prog, cell: u32, hooked: bool) -> (str, Vec<Val
         if how & HOW_ASYNC != 0 { what = if what == "" { "async" } else { "async $what" } }
         let place = "${if shown == "" { "<anonymous>" } else { shown }}:$line:$col"
         s.push(if what == "" { "\n    at $place" } else if what == "async" { "\n    at async $place" } else { "\n    at $what ($place)" })
-        if p.funs[fun].flags & FN_GEN != 0 && p.funs[fun].flags & FN_ASYNC == 0 { s.push("\n    at $name.next (<anonymous>)") }
+        if p.funs[fun].flags & FN_GEN != 0 && p.funs[fun].flags & FN_ASYNC == 0 { s.push("\n    at ${if name == "" { "Generator" } else { name.clone() }}.next (<anonymous>)") }
     }
     (s, sites)
 }

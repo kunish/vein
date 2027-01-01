@@ -246,6 +246,21 @@ fn Vm.always_absent(vm: Vm, o: u32, key: u32) -> bool {
     true
 }
 
+/// What to remember of `o[key]`, a value that was found at `at`; nothing where it may be elsewhere for others that look the same.
+fn Vm.found_at(mut vm: Vm, o: u32, key: u32, at: u32) -> Option<Cache> {
+    if key == A_STACK || !vm.cacheable(at) || !vm.cacheable(o) { return .None }
+    let slot = vm.h.find(at, key)
+    if slot == NONE { return .None }
+    let s = vm.h.objs[o.to_u64()].shape
+    let dict = vm.h.shapes[s.to_u64()].dict
+    // Functions get these three only once somebody asks, and until then look like what has a function as prototype.
+    let late = key == A_NAME || key == A_LENGTH || key == A_PROTOTYPE
+    let sure = o == at || !vm.by_number(o, key) && !(late && vm.h.objs[at.to_u64()].kind is .Func | .Native && !(vm.h.objs[o.to_u64()].kind is .Func | .Native))
+    if !sure || o != at && dict { return .None }
+    if dict { vm.h.shapes[s.to_u64()].seen = true }
+    .Some(Cache { shape: s, slot: slot & 0xffffff, holder: if o == at { NONE } else { at }, epoch: vm.h.epoch })
+}
+
 /// A property read that missed its cache. True when a getter's frame is now running.
 @inline(never)
 fn Vm.get_op(mut vm: Vm, mut p: Prog, a: u64, v: Value, key: u32) -> bool needs { Host } fails { Thrown } {
@@ -295,15 +310,7 @@ fn Vm.get_op(mut vm: Vm, mut p: Prog, a: u64, v: Value, key: u32) -> bool needs 
                 let slot = vm.h.find(at, key)
                 if slot != NONE {
                     if v is .Obj(o) && vm.cacheable(o) {
-                        let s = vm.h.objs[o.to_u64()].shape
-                        let dict = vm.h.shapes[s.to_u64()].dict
-                        // Functions get these three only once somebody asks, and until then look like what has a function as prototype.
-                        let late = key == A_NAME || key == A_LENGTH || key == A_PROTOTYPE
-                        let sure = o == at || !vm.by_number(o, key) && !(late && vm.h.objs[at.to_u64()].kind is .Func | .Native && !(vm.h.objs[o.to_u64()].kind is .Func | .Native))
-                        if sure && (o == at || !dict) {
-                            if dict { vm.h.shapes[s.to_u64()].seen = true }
-                            vm.learn(key, Cache { shape: s, slot: slot & 0xffffff, holder: if o == at { NONE } else { at }, epoch: vm.h.epoch })
-                        }
+                        if vm.found_at(o, key, at) is .Some(k) { vm.learn(key, k) }
                     } else if v is .Str(_) && vm.home == 0.0 {
                         let _ = vm.h.root_shape(vm.protos[P_STRING])
                         // Every realm has its own; only the first one's are remembered.
@@ -383,8 +390,8 @@ fn Vm.set_op(mut vm: Vm, mut p: Prog, v: Value, key: u32, x: Value) -> bool need
             if flags & P_WRITE != 0 && flags & P_ACCESSOR == 0 {
                 vm.h.touch(i)
                 vm.h.slot_put(i, (at & 0xffffff).to_u64(), x)
-                if key == A_NEXT && vm.h.proto(o) == vm.protos[P_ITERATOR] {
-                    // Lists are gone through without it only while it is the first one.
+                if key == A_NEXT && vm.h.proto(o) == vm.protos[P_ITERATOR] || o == vm.protos[P_REGEXP] || o == vm.protos[P_MAP] || o == vm.protos[P_SET] || (key == A_TO_STRING || key == A_VALUE_OF) && vm.h.proto(o) == NONE {
+                    // Lists are gone through without it only while it is the first one, and plain objects become text, see `note_vague`.
                     vm.h.epoch += 1
                     return false
                 }
@@ -507,7 +514,8 @@ fn Vm.set_idx(mut vm: Vm, mut p: Prog, v: Value, k: Value, x: Value) needs { Hos
     if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Plain && vm.h.objs[o.to_u64()].flags & (F_CLOSED | F_FROZEN) == 0 {
         // A plain object used as a dictionary.
         let at = vm.h.find(o, name)
-        if at != NONE && (at >> 24).to_u8() & (P_WRITE | P_ACCESSOR) == P_WRITE {
+        // What others inherit from may be known to be as it was from the start: a change of that is to be heard of.
+        if at != NONE && (at >> 24).to_u8() & (P_WRITE | P_ACCESSOR) == P_WRITE && vm.h.objs[o.to_u64()].flags & F_PROTO == 0 {
             vm.h.touch(o.to_u64())
             vm.h.slot_put(o.to_u64(), (at & 0xffffff).to_u64(), x)
             let s = vm.h.objs[o.to_u64()].shape
@@ -897,18 +905,25 @@ fn Vm.delete_op(mut vm: Vm, mut p: Prog, a: u64, o: u32, key: u32) needs { Host 
 
 fn Vm.iter_next(mut vm: Vm, mut p: Prog, a: u64, it: Value, next: Value) needs { Host } fails { Thrown } {
     if it is .Obj(o) && next is .Obj(f) && vm.h.objs[o.to_u64()].kind is .Gen && vm.h.objs[f.to_u64()].kind is .Native {
-        // A generator in the middle of things, all of this realm.
+        // A generator at its start or in the middle of things, all of this realm.
         let (g, k) = (o.to_u64(), f.to_u64())
-        if nat_of(vm.h.objs[k].a) is .Generator_prototype_next && vm.h.rest[g].num == 1.5 && vm.h.objs[g].flags & F_DERIVED == 0 && vm.h.rest[k].num == vm.home && vm.h.rest[g].elems[0] is .Obj(me) && vm.h.rest[me.to_u64()].num == vm.home {
-            vm.ic[vm.ip].shape = IC_GEN
+        if nat_of(vm.h.objs[k].a) is .Generator_prototype_next && (vm.h.rest[g].num == 1.5 || vm.h.rest[g].num == 1.0) && vm.h.objs[g].high == vm.h.objs[k].high && vm.h.objs[g].flags & F_DERIVED == 0 && vm.h.rest[k].num == vm.home && vm.h.rest[g].elems[0] is .Obj(me) && vm.h.rest[me.to_u64()].num == vm.home {
+            if vm.ic[vm.ip].shape != IC_GEN { vm.ic[vm.ip] = Cache { shape: IC_GEN, slot: NONE, holder: NONE, epoch: 0 } } else { vm.news(vm.ip) }
             return vm.resume(mut p, o, 0, .Undef, a, .Next)?
         }
+    }
+    if it is .Obj(o) && next is .Obj(f) && vm.h.objs[o.to_u64()].kind is .MatchIter && vm.is_native(next, .MatchIterator_prototype_next) {
+        match vm.step_match(mut p, o)? {
+            .Some(v) => vm.regs[a] = v
+            .None => vm.exhaust(mut p, vm.ip)
+        }
+        return
     }
     if it is .Obj(o) && next is .Obj(f) && vm.h.objs[f.to_u64()].kind is .Native && vm.h.objs[o.to_u64()].kind is .ArrayIter | .MapIter {
         let n = nat_of(vm.h.objs[f.to_u64()].a)
         if n is .MapIterator_prototype_next | .SetIterator_prototype_next | .ArrayIterator_prototype_next | .StringIterator_prototype_next {
             if vm.ic[vm.ip].shape < IC_TABLE || vm.ic[vm.ip].shape > IC_SIGNS || vm.ic[vm.ip].slot != f || vm.ic[vm.ip].holder != vm.h.objs[o.to_u64()].a {
-                let how = if vm.h.objs[o.to_u64()].kind is .MapIter { IC_TABLE } else if vm.h.rest[o.to_u64()].elems.len() != 0 && vm.h.rest[o.to_u64()].elems[0] is .Str(_) { IC_SIGNS } else { IC_PLACES }
+                let how = if vm.h.objs[o.to_u64()].kind is .MapIter { IC_TABLE } else if vm.h.src(o.to_u64()) is .Str(_) { IC_SIGNS } else { IC_PLACES }
                 vm.ic[vm.ip] = Cache { shape: how, slot: f, holder: vm.h.objs[o.to_u64()].a, epoch: 0 }
             } else if vm.ic[vm.ip].epoch < 1000 { vm.news(vm.ip) }
             match vm.step(mut p, o)? {
@@ -918,8 +933,18 @@ fn Vm.iter_next(mut vm: Vm, mut p: Prog, a: u64, it: Value, next: Value) needs {
             return
         }
     }
+    if vm.ip > OWN_BEFORE && p.code[vm.ip - OWN_BEFORE].op is .IterOwn && next is .Obj(f) && vm.h.objs[f.to_u64()].kind is .Func {
+        // Machine code does not know that this loop meets such an iterator: the next one is to.
+        let at = vm.ip - OWN_BEFORE + 1
+        vm.ic[at].shape = vm.h.objs[f.to_u64()].shape
+        vm.news(at)
+    }
+    if !vm.callable(next) { fail vm.no_next(mut p, next) }
     let _ = vm.enter_with(mut p, next, it, .None, a, .Next)?
 }
+
+/// How far before what follows a loop's `IterNext` its `IterOwn` is.
+const OWN_BEFORE: u64 = 12
 
 /// How a key is called that nothing could be looked up by; an object is not asked for its text.
 fn Vm.key_said(mut vm: Vm, mut p: Prog, k: Value) -> str needs { Host } {
@@ -943,7 +968,10 @@ pub fn Vm.inner_iter(mut vm: Vm, mut p: Prog, v: Value) -> Option<It> needs { Ho
 }
 
 fn Vm.iter_slow(mut vm: Vm, mut p: Prog, v: Value) -> It needs { Host } fails { Thrown } {
+    if vm.open_plain(v) is .Some(it) { return it }
     if vm.inner_iter(mut p, v)? is .Some(it) { return it }
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Gen && vm.gen_plain(o) { return It { o: v, next: vm.quiet_get(v, A_NEXT) } }
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .ArrayIter | .MapIter | .MatchIter && vm.iter_plain(o) { return It { o: v, next: vm.quiet_get(v, A_NEXT) } }
     let f: Value = if v is .Undef | .Null { .Undef } else { vm.get(mut p, v, SYM_ITERATOR)? }
     if !vm.callable(f) { fail vm.not_iterable(mut p, v) }
     let o = vm.call(mut p, f, v, [])?
@@ -958,7 +986,7 @@ fn Vm.delegate(mut vm: Vm, mut p: Prog, r: u64, wait: bool) -> Value needs { Hos
         let f = vm.get(mut p, o, A_THROW)?
         if f is .Undef | .Null {
             vm.iter_close(mut p, o, next, false)?
-            fail vm.type_error(mut p, "The iterator does not provide a 'throw' method")
+            fail vm.type_error(mut p, "The iterator does not provide a 'throw' method.")
         }
         vm.regs[r + 2] = .Num(0.0)
         return vm.call(mut p, f, o, [v])?

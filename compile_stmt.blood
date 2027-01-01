@@ -549,7 +549,13 @@ fn Comp.for_each(mut c: Comp, n: Node) fails { SyntaxFault } {
         c.pattern_names(c.t.node(c.t.item(left.b, 0)).a, mut names)
         for (atom, pos) in names { if c.t.mentioned(atom, q.pos, q.end) { early.push((atom, pos)) } }
     }
-    if early.len() != 0 {
+    let q = c.t.node(n.b)
+    // `%%steps(it, next)`: the library goes through an iterator that it has already, and its `next` with it.
+    let steps = !is_in && !wait && q.k is .Call && c.t.node(q.a).k is .Ident && c.t.node(q.a).a == c.atoms.intern("%steps")
+    if steps {
+        c.ex(c.t.item(q.b, 0), it)?
+        c.ex(c.t.item(q.b, 1), it + 1)?
+    } else if early.len() != 0 {
         let s = c.open()
         for (atom, pos) in early { c.lexical(atom, pos, NO_INDEX, 0, left.end, n.pos, n.end)? }
         c.ex(n.b, it)?
@@ -561,7 +567,7 @@ fn Comp.for_each(mut c: Comp, n: Node) fails { SyntaxFault } {
         c.op(.Keys, it, it, 0)
     }
     c.span(c.t.node(n.b).pos, c.t.node(n.b).end)
-    c.op(.IterInit, it, it, if wait { 1 } else if is_in { 4 } else { 0 })
+    c.op(.IterInit, it, it, if steps { 5 } else if wait { 1 } else if is_in { 4 } else { 0 })
     let v = c.reg()
     // Two names for what each round gives: most likely those are the parts of an entry.
     let target = c.t.node(if left.k is .Var { c.t.node(c.t.item(left.b, 0)).a } else { n.a })
@@ -628,6 +634,26 @@ fn Comp.for_each(mut c: Comp, n: Node) fails { SyntaxFault } {
             c.patch(no)
             c.op(.Undef, v + 2, 0, 0)
         }
+        let own = NO_INDEX
+        let spent = NO_INDEX
+        if !is_in {
+            // An iterator the program made itself: written out, so that all that is done for other calls is done for this one too.
+            let simple = c.emit(.IterOwn, it + 1, 0, 0)
+            let r = c.regs(2)
+            c.op(.Mov, r, it + 1, 0)
+            c.op(.Mov, r + 1, it, 0)
+            c.op(.Call, r, r, 0)
+            c.op(.IterRes, r, 0, 0)
+            c.op(.Get, r + 1, r, A_DONE)
+            spent = c.emit(.JTrue, r + 1, 0, 0)
+            c.op(.Get, v, r, A_VALUE)
+            c.op(.Jmp, 0, 0, body)
+            c.free(r)
+            c.patch(spent)
+            c.op(.Undef, it, 0, 0)
+            own = c.emit(.Jmp, 0, 0, 0)
+            c.patch(simple)
+        }
         let done = c.emit(.IterNext, v, it, 0)
         if is_in {
             // A name deleted since the loop began is passed over.
@@ -639,6 +665,7 @@ fn Comp.for_each(mut c: Comp, n: Node) fails { SyntaxFault } {
             c.op(.Jmp, 0, 0, body)
         }
         c.patch(done)
+        if own != NO_INDEX { c.patch(own) }
     }
     if !is_in {
         let over = c.emit(.Jmp, 0, 0, 0)

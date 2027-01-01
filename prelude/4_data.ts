@@ -41,7 +41,7 @@ const typedProto: any = %%protoOf(28), plainArray = Array.prototype
 // What the machine leaves of its own methods: conversions, other classes, mistakes.
 const typeds: any = %%typeds = {
   subarray(from, to) { if (%%typedPart(this, 0) === U) info(this, "subarray"); const t = part(this, 0), b = part(this, 1), off = part(this, 2), n = part(this, 3), i = relative(from, n, 0), j = relative(to, n, n); const C = speciesOf(this, global[TYPES[t]]); const r = new C(b, off + i * SIZES[t], Math.max(j - i, 0)); if (C !== global[TYPES[t]]) typed(r, "subarray"); return r },
-  set(src, at = 0) { if (%%typedPaste(this, src, at)) return; live(this, "set"); at = toInt(at); if (at < 0) throw new RangeError("offset is out of bounds"); const a = Object(src), from = %%typedPart(a, 0), n = from !== U ? part(a, 3) : toLength(a.length); if (at + n > part(this, 3)) throw new RangeError("offset is out of bounds"); if (from !== U && big(from) !== big(part(this, 0))) throw new TypeError("Cannot mix BigInt and other types, use explicit conversions"); if (%%typedInfo(a)?.[1] === this.buffer) { const c = a.slice(); %%typedCopy(this, at, c, 0, n) } else if (%%typedInfo(a) || Array.isArray(a)) %%typedCopy(this, at, a, 0, n); else for (let i = 0; i < n; i++) this[at + i] = a[i] },
+  set(src, at = 0) { if (%%typedPaste(this, src, at)) return; live(this, "set"); at = toInt(at); if (at < 0) throw new RangeError("offset is out of bounds"); if (src == null) throw new TypeError("Cannot convert undefined or null to object"); const a = Object(src), from = %%typedPart(a, 0); if (from !== U && %%bufferMode(part(a, 1)) === 2) throw new TypeError("Cannot perform %TypedArray%.prototype.set on a detached ArrayBuffer"); const n = from !== U ? part(a, 3) : toLength(a.length); if (at + n > part(this, 3)) throw new RangeError("offset is out of bounds"); if (from !== U && big(from) !== big(part(this, 0))) throw new TypeError("Cannot mix BigInt and other types, use explicit conversions"); if (%%typedInfo(a)?.[1] === this.buffer) { const c = a.slice(); %%typedCopy(this, at, c, 0, n) } else if (%%typedInfo(a) || Array.isArray(a)) %%typedCopy(this, at, a, 0, n); else for (let i = 0; i < n; i++) this[at + i] = a[i] },
   slice(from, to) { const n = live(this, "slice")[3], i = relative(from, n, 0), j = relative(to, n, n), c = Math.max(j - i, 0), D = global[TYPES[part(this, 0)]], C = speciesOf(this, D); if (c && C === D) { const r = %%typedCut(this, i, j, D); if (r !== U) return r } const out = similar(this, c, "slice", C); if (c) { live(this, "slice"); %%typedCopy(out, 0, this, i, i + c) } return out },
   fill(v, from, to) { const [t, , , n] = live(this, "fill"); v = big(t) ? toBig(v) : +v; %%typedFill(this, v, relative(from, n, 0), relative(to, n, n)); return this },
   sort(f) { if (f !== U && typeof f !== "function") throw new TypeError(`The comparison function must be either a function or undefined: ${%%short(f)}`); const n = live(this, "sort")[3], a = Array.from(this); if (f === U) { if (!%%sortNumbers(a, false)) sortInPlace(a, (x: any, y: any) => x < y ? -1 : x > y ? 1 : x !== x ? (y !== y ? 0 : 1) : y !== y ? -1 : Object.is(x, y) ? 0 : Object.is(x, -0) ? -1 : 0) } else if (n > 1) mergeSort(a.slice(), 0, n, a, f); for (let i = 0; i < n; i++) this[i] = a[i]; return this },
@@ -72,10 +72,11 @@ hidden(typedProto, Symbol.iterator, typedProto.values); hidden(typedProto, "toSt
 Object.defineProperty(typedProto, Symbol.toStringTag, { get: { "get [Symbol.toStringTag]"() { return %%typedTag(this) } }["get [Symbol.toStringTag]"], enumerable: false, configurable: true })
 const own = new Set(), ownHas = Set.prototype.has
 %%def(TypedArray, {
-  from(src, f, t) { if (!%%isCtor(this)) throw new TypeError(`${%%short(this)} is not a constructor`); if (f === U && ownHas.call(own, this)) { const all = %%itemsOf(src); if (all) return new this(all) } const a = Array.from(src, f, t), out = new this(a.length); for (let i = 0; i < a.length; i++) out[i] = a[i]; return out },
+  from(src, f, t) { if (!%%isCtor(this)) throw new TypeError(`${%%short(this)} is not a constructor`); if (f === U && ownHas.call(own, this)) { const all = %%itemsOf(src, true); if (all) return new this(all) } if (f !== U) callable(f); if (src != null && src[Symbol.iterator] != null && typeof src[Symbol.iterator] !== "function") throw new TypeError("%TypedArray%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function"); const a = Array.from(src, f, t), out = new this(a.length); for (let i = 0; i < a.length; i++) out[i] = a[i]; return out },
   of(...items) { const out = new this(items.length); for (let i = 0; i < items.length; i++) out[i] = items[i]; return out },
 })
 Object.defineProperty(TypedArray, Symbol.species, { get: getOf(Array, Symbol.species), enumerable: false, configurable: true })
+const givenBy = (a: any) => { const f = a[Symbol.iterator]; if (f != null && typeof f !== "function") throw new TypeError("TypedArray's constructor requires that the property of the first argument, items[Symbol.iterator], when exists, be a function"); return f == null ? a : Array.from({ [Symbol.iterator]: () => f.call(a) } as any) }
 TYPES.forEach((name, t) => {
   const size = SIZES[t]
   const C: any = { [name]: function (this: any, a, at, n) {
@@ -91,12 +92,12 @@ TYPES.forEach((name, t) => {
       if (%%bufferMode(a) === 2) throw new TypeError("Cannot perform Construct on a detached ArrayBuffer")
       if (n === U && %%bufferMax(a) !== U) { if (off > whole) throw new RangeError(`Start offset ${off} is outside the bounds of the buffer`); return %%track(%%typedNew(t, a, off, Math.floor((whole - off) / size), new.target)) }
       if (n === U) { if (whole % size) throw new RangeError(`byte length of ${name} should be a multiple of ${size}`); if (off > whole) throw new RangeError(`Start offset ${off} is outside the bounds of the buffer`); n = (whole - off) / size }
-      else { n = toInt(n); if (n < 0 || off + n * size > whole) throw new RangeError(`Invalid typed array length: ${n}`) }
+      else { n = toInt(n) + 0; if (n > 0 && off > whole && (off > 9007199254740991)) throw new RangeError(`Start offset ${off} is outside the bounds of the buffer`); if (n < 0 || off + n * size > whole) throw new RangeError(`Invalid typed array length: ${n}`) }
       return %%typedNew(t, a, off, n, new.target)
     }
     const from = %%typedInfo(a)
     if (from !== U && big(from[0]) !== big(t)) throw new TypeError("Cannot mix BigInt and other types, use explicit conversions")
-    const src = from !== U || Array.isArray(a) ? a : a[Symbol.iterator] != null ? [...a] : a, len = from !== U ? from[3] : toLength(src.length)
+    const src = from !== U ? a : %%itemsOf(a, true) ?? givenBy(a), len = from !== U ? from[3] : toLength(src.length)
     const o = %%typedMake(t, len, new.target) ?? %%typedNew(t, new ArrayBuffer(len * size), 0, len, new.target)
     if (from !== U || Array.isArray(src)) %%typedCopy(o, 0, src, 0, len); else for (let i = 0; i < len; i++) o[i] = src[i]
     return o
@@ -110,10 +111,10 @@ TYPES.forEach((name, t) => {
 })
 const view = (v: any, name: string, early = false) => { const i = %%viewParts(v); if (i === U) throw new TypeError(`Method ${name} called on incompatible receiver ${%%short(v)}`); if (!early && (i[3] || i[2] === 0 && %%bufferMode(i[0]) === 2)) throw new TypeError(`Cannot perform ${name} on a detached ArrayBuffer`); return i }
 hidden(global, "DataView", class DataView {
-  constructor(buffer: any, at?: any, n?: any) { const size = %%bufferSize(buffer); if (size === U) throw new TypeError("First argument to DataView constructor must be an ArrayBuffer"); const off = toInt(at) + 0; if (off < 0 || off > size) throw new RangeError(`Start offset ${at} is outside the bounds of the buffer`); if (buffer.detached) throw new TypeError("Cannot perform DataView on a detached ArrayBuffer"); const len = n === U ? size - off : toInt(n); if (len < 0 || off + len > size) throw new RangeError(`Invalid DataView length ${n}`); %%viewInit(this, buffer, off, len); if (n === U && %%bufferMax(buffer) !== U) %%track(this) }
+  constructor(buffer: any, at?: any, n?: any) { const size = %%bufferSize(buffer); if (size === U) throw new TypeError("First argument to DataView constructor must be an ArrayBuffer"); const off = toInt(at) + 0; if (off < 0 || off > size) throw new RangeError(`Start offset ${at} is outside the bounds of the buffer`); if (buffer.detached) throw new TypeError("Cannot perform DataView constructor on a detached ArrayBuffer"); const len = n === U ? size - off : toInt(n); if (len < 0 || off + len > size) throw new RangeError(`Invalid DataView length ${n}`); if (Object.getPrototypeOf(this) === Object.prototype && new.target.prototype !== Object.prototype) Object.setPrototypeOf(this, global.DataView.prototype); %%viewInit(this, buffer, off, len); if (n === U && %%bufferMax(buffer) !== U) %%track(this) }
   get buffer() { return view(this, "get DataView.prototype.buffer", true)[0] } get byteOffset() { return view(this, "get DataView.prototype.byteOffset")[1] } get byteLength() { return view(this, "get DataView.prototype.byteLength")[2] }
 })
-hidden(global.DataView.prototype, "buffer", U); delete global.DataView.prototype.buffer
+%%lengthGetter(global.DataView, 13); hidden(global.DataView.prototype, "buffer", U); delete global.DataView.prototype.buffer
 %%def(global.DataView.prototype, { get buffer() { return view(this, "get DataView.prototype.buffer", true)[0] } }); tag(global.DataView.prototype, "DataView")
 const viewIndex = (i: any) => { const k = toInt(i); if (k < 0 || k > 9007199254740991) throw new RangeError("Offset is outside the bounds of the DataView"); return k }
 const viewPlace = (v: any, i: any, t: number, what: string) => { view(v, `DataView.prototype.${what}`, true); const k = viewIndex(i), [b, off, len] = view(v, `DataView.prototype.${what}`); if (k < 0 || k + SIZES[t] > len) throw new RangeError("Offset is outside the bounds of the DataView"); return [b, off + k] }
@@ -365,4 +366,4 @@ tag(global.SharedArrayBuffer.prototype, "SharedArrayBuffer")
   tag(A, "Atomics"); hidden(global, "Atomics", A)
 }
 // What the runtime's own code goes through maps and sets with.
-%%mapEntries = Map.prototype.entries; %%setValues = Set.prototype.values; %%mapNext = Object.getPrototypeOf(new Map().entries()).next
+%%ownMapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size")!.get; %%ownSetSize = Object.getOwnPropertyDescriptor(Set.prototype, "size")!.get; %%mapEntries = Map.prototype.entries; %%setValues = Set.prototype.values; %%mapNext = Object.getPrototypeOf(new Map().entries()).next

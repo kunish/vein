@@ -44,6 +44,7 @@ const flatten = (out: any, a: any, n: number, d: number, k: number, quick: boole
 %%def(Object, {
   fromEntries(entries) {
     if (entries == null) throw new TypeError("undefined is not iterable")
+    const all = %%fromList(entries); if (all !== U) return all
     const o: any = {}
     for (const e of entries) { if (!isObject(e)) throw new TypeError(`Iterator value ${String(e)} is not an entry object`); const k = e[0]; put(o, k, e[1]) }
     return o
@@ -437,6 +438,14 @@ function sortInPlace(a: any[], f: any) {
 
 Object.defineProperty(Array.prototype, Symbol.unscopables, { value: Object.assign(Object.create(null), { at: true, copyWithin: true, entries: true, fill: true, find: true, findIndex: true, findLast: true, findLastIndex: true, flat: true, flatMap: true, includes: true, keys: true, toReversed: true, toSorted: true, toSpliced: true, values: true }), writable: false, enumerable: false, configurable: true })
 
+// What an iterator of the program gives, for those who would have to call it once for each: one call of this costs much less.
+const addTo = Array.prototype.push
+%%listOf = (src: any) => { const out: any[] = []; for (const v of src) addTo.call(out, v); return out }
+%%fillWith = function (this: any, src: any, add: any, pairs: boolean) {
+  if (!pairs) { for (const v of src) add.call(this, v); return }
+  for (const e of src) { if (!isObject(e)) throw new TypeError(`Iterator value ${typeof e === "symbol" ? e.toString() : e} is not an entry object`); add.call(this, e[0], e[1]) }
+}
+const listValues = Array.prototype[Symbol.iterator]
 const makeArray = (C: any, n?: number) => { if (typeof C !== "function" || C === Array || !%%isCtor(C)) return n === U ? [] : n > 4294967295 ? new Array(-1) : []; return n === U ? new C() : new C(n) }
 %%def(Array, {
   from(src, f = U, t = U) {
@@ -444,9 +453,9 @@ const makeArray = (C: any, n?: number) => { if (typeof C !== "function" || C ===
     if (f !== U) callable(f)
     const it = src[Symbol.iterator]
     if (it != null) {
-      if (typeof it !== "function") throw new TypeError(`${%%short(it)} is not a function`)
+      if (typeof it !== "function") throw new TypeError("%Array%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function")
       if (f === U && this === Array) { const all = %%itemsOf(src); if (all) return all }
-      if (!Array.isArray(src)) { const o = src; src = { [Symbol.iterator]: () => it.call(o) } }
+      if (!Array.isArray(src) || it !== listValues) { const o = src; src = { [Symbol.iterator]: () => it.call(o) } }
       const out = makeArray(this); let i = 0
       if (out.constructor === Array) { if (f === U) { for (const v of src) out.push(v) } else for (const v of src) { out.push(t === U ? f(v, i) : f.call(t, v, i)); i++ } return out }
       for (const v of src) { put(out, i, f === U ? v : f.call(t, v, i)); i++ }
@@ -490,14 +499,16 @@ tag(Math, "Math"); tag(JSON, "JSON")
 hidden(global, "Iterator", function Iterator() { if (new.target === U || new.target === global.Iterator) throw new TypeError("Abstract class Iterator not directly constructable") })
 %%def(global.Iterator, {
   from(o) {
+    if (!isObject(o) && typeof o !== "string") throw new TypeError("Iterator.from called on non-object")
     const f = o[Symbol.iterator], it = f != null ? f.call(o) : o
-    if (!isObject(it)) throw new TypeError(`${%%short(it)} is not an object`)
+    if (!isObject(it)) throw new TypeError("Iterator.from called on non-object")
     if (it instanceof global.Iterator) return it
     const next = it.next
-    return Object.setPrototypeOf({ next: () => next.call(it), return: () => { const r = it.return; return r === U ? { value: U, done: true } : r.call(it) } }, WrapProto)
+    return new Wrapped(it, next)
   },
 })
-const WrapProto = Object.create(IteratorPrototype)
+const Wrapped = class { #it: any; #next: any; constructor(it: any, next: any) { this.#it = it; this.#next = next } next() { return this.#next.call(this.#it) } return() { const it = this.#it, r = it.return; return r === U ? { value: U, done: true } : r.call(it) } } as any
+delete Wrapped.prototype.constructor; Object.setPrototypeOf(Wrapped.prototype, IteratorPrototype)
 Object.defineProperty(global.Iterator, "prototype", { value: IteratorPrototype, writable: false, enumerable: false, configurable: false })
 // Setting these on what inherits them makes a property there; on this object it fails.
 for (const [key, value] of [["constructor", global.Iterator], [Symbol.toStringTag, "Iterator"]]) {
@@ -507,61 +518,112 @@ for (const [key, value] of [["constructor", global.Iterator], [Symbol.toStringTa
     set: { ["set " + label](v: any) { if (!isObject(this)) throw new TypeError("set Iterator.prototype." + label + " called on non-object"); if (this === IteratorPrototype) throw new TypeError(`Cannot assign to read only property '${label}' of object '[object Object]'`); if (Object.hasOwn(this, key)) this[key] = v; else %%define(this, key, { value: v, writable: true, enumerable: true, configurable: true }) } }["set " + label] })
 }
 const HelperPrototype = Object.create(IteratorPrototype); tag(HelperPrototype, "Iterator Helper")
-// A helper is a generator in a coat: `return` before the first `next` must still close what it draws from.
-const helper = (src: any, make: any) => {
-  let started = false, over = false; const g = make()
-  const h = Object.create(HelperPrototype)
-  %%helperState.set(h, { next() { if (over) return { value: U, done: true }; started = true; return g.next() }, return() { if (over) return { value: U, done: true }; if (!started) { over = true; src.return?.(); return { value: U, done: true } } over = true; return g.return() } })
-  return h
+;[%%stackGet, %%stackSet] = [function () { return %%stackOf(this) }, function (v) { %%stackPut(this, v) }];
+// A helper is a generator of one of these, with what it draws from for its `this`.
+const genReturn = GeneratorPrototype.return
+hidden(HelperPrototype, "next", %%helperNext(HelperPrototype, GeneratorPrototype.next))
+%%def(HelperPrototype, {
+  return() {
+    const src = %%helperSource(this), r = genReturn.call(this)
+    // One that nobody has asked yet must still close what it draws from.
+    if (src !== U) shut(src)
+    return r
+  },
+})
+const shut = (it: any) => { const f = it.return; if (f != null && !isObject(f.call(it))) throw new TypeError("return called on non-object") }
+// What `flatMap` goes through: an iterator will do as well as what gives one.
+const flat = (r: any) => {
+  if (!isObject(r)) throw new TypeError("Iterator.prototype.flatMap called on non-object")
+  const f = r[Symbol.iterator]
+  if (f == null) return r
+  const it = f.call(r)
+  if (!isObject(it)) throw new TypeError("Result of the Symbol.iterator method is not an object")
+  return it
 }
-%%helperState = new WeakMap();
-[%%stackGet, %%stackSet] = [function () { return %%stackOf(this) }, function (v) { %%stackPut(this, v) }];
-%%def(HelperPrototype, { next() { return %%helperState.get(this).next() }, return() { return %%helperState.get(this).return() } })
-const direct = (it: any) => { if (!isObject(it)) throw new TypeError("Iterator.prototype method called on incompatible receiver " + %%short(it)); const next = it.next; return { [Symbol.iterator]() { return this }, next: () => next.call(it), return: () => { const r = it.return; return r === U ? {} : r.call(it) } } }
-const count = (it: any, n: any) => { const x = +n; if (x !== x || Math.trunc(x) < 0) { it.return?.(); throw new RangeError(`${n} must be positive`) } return Math.trunc(x) }
+const helpers = {
+  *map(this: any, next: any, f: any) { let i = 0; for (const v of %%steps(this, next)) yield f(v, i++) },
+  *filter(this: any, next: any, f: any) { let i = 0; for (const v of %%steps(this, next)) if (f(v, i++)) yield v },
+  *take(this: any, next: any, left: any) { if (left === 0) { shut(this); return } for (const v of %%steps(this, next)) { yield v; if (--left === 0) return } },
+  *drop(this: any, next: any, left: any) {
+    // Nobody looks at the values that go.
+    while (left > 0) { left--; const r = next.call(this); if (!isObject(r)) throw new TypeError(`Iterator result ${%%short(r)} is not an object`); if (r.done) return }
+    for (const v of %%steps(this, next)) yield v
+  },
+  *flatMap(this: any, next: any, f: any) { let i = 0; for (const v of %%steps(this, next)) { const it = flat(f(v, i++)); for (const w of %%steps(it, it.next)) yield w } },
+}
+for (const k in helpers) helpers[k].prototype = HelperPrototype
+const { map: mapOver, filter: filterOver, take: takeOf, drop: dropOf, flatMap: flatOver } = helpers
+// What the methods are given is looked at before the iterator is, and if it is no good the iterator is closed.
+const close = (it: any) => { try { it.return?.() } catch {} }
+const over = (it: any, what: string, f: any) => {
+  if (!isObject(it)) throw new TypeError(`Iterator.prototype.${what} called on non-object`)
+  if (typeof f !== "function") { close(it); callable(f) }
+  return it.next
+}
+const count = (it: any, what: string, n: any) => {
+  if (!isObject(it)) throw new TypeError(`Iterator.prototype.${what} called on non-object`)
+  let x: any
+  try { x = +n } catch (e) { close(it); throw e }
+  if (x !== x || Math.trunc(x) < 0) { close(it); throw new RangeError(`${n} must be positive`) }
+  return Math.trunc(x)
+}
 %%def(IteratorPrototype, {
-  map(f) { const it = direct(this); callable(f); return helper(this, function* () { let i = 0; for (const v of it) yield f(v, i++) }) },
-  filter(f) { const it = direct(this); callable(f); return helper(this, function* () { let i = 0; for (const v of it) if (f(v, i++)) yield v }) },
-  take(n) { const it = direct(this), limit = count(this, n); return helper(this, function* () { let left = limit; if (left === 0) { it.return(); return } for (const v of it) { yield v; if (--left === 0) return } }) },
-  drop(n) { const it = direct(this), limit = count(this, n); return helper(this, function* () { let left = limit; for (const v of it) if (left > 0) left--; else yield v }) },
-  flatMap(f) { const it = direct(this); callable(f); return helper(this, function* () { let i = 0; for (const v of it) { const r = f(v, i++); if (!isObject(r)) throw new TypeError(`${%%short(r)} is not an object`); yield* r } }) },
-  forEach(f) { const it = direct(this); callable(f); let i = 0; for (const v of it) f(v, i++) },
-  some(f) { const it = direct(this); callable(f); let i = 0; for (const v of it) if (f(v, i++)) return true; return false },
-  every(f) { const it = direct(this); callable(f); let i = 0; for (const v of it) if (!f(v, i++)) return false; return true },
-  find(f) { const it = direct(this); callable(f); let i = 0; for (const v of it) if (f(v, i++)) return v },
-  reduce(f, ...rest) { const it = direct(this); callable(f); let acc = rest[0], some = rest.length > 0, i = 0; for (const v of it) { if (some) acc = f(acc, v, i); else { acc = v; some = true } i++ } if (!some) throw new TypeError("Reduce of a done iterator with no initial value"); return acc },
-  toArray() { const out = []; for (const v of direct(this)) out.push(v); return out },
+  map(f) { const next = over(this, "map", f); return mapOver.call(this, next, f) },
+  filter(f) { const next = over(this, "filter", f); return filterOver.call(this, next, f) },
+  take(n) { const left = count(this, "take", n); return takeOf.call(this, this.next, left) },
+  drop(n) { const left = count(this, "drop", n); return dropOf.call(this, this.next, left) },
+  flatMap(f) { const next = over(this, "flatMap", f); return flatOver.call(this, next, f) },
+  forEach(f) { const next = over(this, "forEach", f); let i = 0; for (const v of %%steps(this, next)) f(v, i++) },
+  some(f) { const next = over(this, "some", f); let i = 0; for (const v of %%steps(this, next)) if (f(v, i++)) return true; return false },
+  every(f) { const next = over(this, "every", f); let i = 0; for (const v of %%steps(this, next)) if (!f(v, i++)) return false; return true },
+  find(f) { const next = over(this, "find", f); let i = 0; for (const v of %%steps(this, next)) if (f(v, i++)) return v },
+  reduce(f, ...rest) { const next = over(this, "reduce", f); let acc = rest[0], some = rest.length > 0, i = 0; for (const v of %%steps(this, next)) { if (some) acc = f(acc, v, i); else { acc = v; some = true } i++ } if (!some) throw new TypeError("Reduce of a done iterator with no initial value"); return acc },
+  toArray() { const next = over(this, "toArray", callable), out = []; for (const v of %%steps(this, next)) addTo.call(out, v); return out },
 })
 
 // Maps and sets.
-%%def(Map.prototype, { get size() { return %%tableSize(this) }, forEach(f, t = U) { callable(f); for (const [k, v] of Map.prototype.entries.call(this)) f.call(t, v, k, this) } })
-const mapGet = Map.prototype.get, mapSet = Map.prototype.set
-%%def(Map, { groupBy(items, f) { callable(f); const out = new Map(); let i = 0; for (const v of items) { const k = f(v, i++), l = mapGet.call(out, k); if (l) l.push(v); else mapSet.call(out, k, [v]) } return out } })
+const { get: mapGet, set: mapSet, entries: mapEntries } = Map.prototype, mapNext = mapEntries.call(new Map()).next
+%%def(Map.prototype, {
+  get size() { return %%mapSize(this) },
+  forEach(f, t = U) {
+    if (%%kind(this) !== "Map") throw new TypeError(`Method Map.prototype.forEach called on incompatible receiver ${%%short(this)}`)
+    callable(f)
+    if (t === U) for (const [k, v] of %%steps(mapEntries.call(this), mapNext)) f(v, k, this)
+    else for (const [k, v] of %%steps(mapEntries.call(this), mapNext)) f.call(t, v, k, this)
+  },
+})
+%%def(Map, { groupBy(items, f) { callable(f); const out = new Map(); let i = 0; for (const v of items) { const k = f(v, i++), l = mapGet.call(out, k); if (l) addTo.call(l, v); else mapSet.call(out, k, [v]) } return out } })
 hidden(Set.prototype, "keys", Set.prototype.values)
-const { has: setHas, values: setValues, add: setAdd, delete: setDelete } = Set.prototype
-const mySet = (s: any) => { if (%%kind(s) !== "Set") throw new TypeError(`Method Set.prototype method called on incompatible receiver ${%%short(s)}`); return s }
-const setLike = (o: any) => {
-  if (!isObject(o)) throw new TypeError(`${%%short(o)} is not an object`)
+const { has: setHas, values: setValues, add: setAdd, delete: setDelete } = Set.prototype, setNext = setValues.call(new Set()).next
+const mySet = (s: any, name: string) => { if (%%kind(s) !== "Set") throw new TypeError(`Method Set.prototype.${name} called on incompatible receiver ${%%short(s)}`); return s }
+const fn = (f: any, name: string) => { if (typeof f !== "function") throw new TypeError(`string "${name}" is not a function`); return f }
+const setLike = (o: any, name: string) => {
+  if (!isObject(o)) throw new TypeError(`Set.prototype.${name} argument must be an object`)
   const size = +o.size
-  if (size !== size) throw new TypeError("The 'size' property must be a number")
+  if (size !== size) throw new TypeError("The .size property is NaN")
   const n = toInt(size)
   if (n < 0) throw new RangeError(`'${n}' is an invalid size`)
-  const has = callable(o.has), keys = callable(o.keys)
-  return { size: n, has: (v: any) => !!has.call(o, v), keys: () => { const it = keys.call(o); if (!isObject(it)) throw new TypeError(`${%%short(it)} is not an object`); const next = it.next; return { [Symbol.iterator]() { return this }, next: () => next.call(it), return: () => { const f = it.return; return f == null ? {} : f.call(it) } } } }
+  const has = fn(o.has, "has"), keys = fn(o.keys, "keys")
+  return { size: n, has: (v: any) => !!has.call(o, v), keys: () => { const it = keys.call(o); if (!isObject(it)) throw new TypeError("Result of the keys method is not an object"); const next = fn(it.next, "next"); return { [Symbol.iterator]() { return this }, next: () => next.call(it), return: () => { const f = it.return; return f == null ? {} : f.call(it) } } } }
 }
 const sizeOf = (s: any) => %%tableSize(s)
-const copySet = (s: any) => { const out = new Set(); for (const v of { [Symbol.iterator]: () => setValues.call(s) }) setAdd.call(out, v); return out }
-const each = (s: any) => ({ [Symbol.iterator]: () => setValues.call(s) })
+const copySet = (s: any) => { const out = new Set(); for (const v of %%steps(setValues.call(s), setNext)) setAdd.call(out, v); return out }
 %%def(Set.prototype, {
-  get size() { return %%tableSize(this) },
-  forEach(f, t = U) { mySet(this); callable(f); for (const v of each(this)) f.call(t, v, v, this) },
-  union(o) { mySet(this); const b = setLike(o), keys = b.keys(), out = copySet(this); for (const v of keys) setAdd.call(out, v); return out },
-  intersection(o) { mySet(this); const b = setLike(o), out = new Set(); if (sizeOf(this) <= b.size) { for (const v of each(this)) if (b.has(v)) setAdd.call(out, v) } else for (const v of b.keys()) if (setHas.call(this, v)) setAdd.call(out, v); return out },
-  difference(o) { mySet(this); const b = setLike(o), out = copySet(this); if (sizeOf(this) <= b.size) { for (const v of each(this)) if (b.has(v)) setDelete.call(out, v) } else for (const v of b.keys()) setDelete.call(out, v); return out },
-  symmetricDifference(o) { mySet(this); const b = setLike(o), keys = b.keys(), out = copySet(this); for (const v of keys) if (setHas.call(this, v)) setDelete.call(out, v); else setAdd.call(out, v); return out },
-  isSubsetOf(o) { mySet(this); const b = setLike(o); if (sizeOf(this) > b.size) return false; for (const v of each(this)) if (!b.has(v)) return false; return true },
-  isSupersetOf(o) { mySet(this); const b = setLike(o); if (sizeOf(this) < b.size) return false; for (const v of b.keys()) if (!setHas.call(this, v)) return false; return true },
-  isDisjointFrom(o) { mySet(this); const b = setLike(o); if (sizeOf(this) <= b.size) { for (const v of each(this)) if (b.has(v)) return false } else for (const v of b.keys()) if (setHas.call(this, v)) return false; return true },
+  get size() { return %%setSize(this) },
+  forEach(f, t = U) {
+    if (%%kind(this) !== "Set") throw new TypeError(`Method Set.prototype.forEach called on incompatible receiver ${%%short(this)}`)
+    callable(f)
+    if (t === U) for (const v of %%steps(setValues.call(this), setNext)) f(v, v, this)
+    else for (const v of %%steps(setValues.call(this), setNext)) f.call(t, v, v, this)
+  },
+  // With a set or a map as they all are, all of it at once.
+  union(o) { mySet(this, "union"); const done = %%setOp(this, o, 0); if (done !== U) return done; const b = setLike(o, "union"), keys = b.keys(), out = copySet(this); for (const v of keys) setAdd.call(out, v); return out },
+  intersection(o) { mySet(this, "intersection"); const done = %%setOp(this, o, 1); if (done !== U) return done; const b = setLike(o, "intersection"), out = new Set(); if (sizeOf(this) <= b.size) { for (const v of %%steps(setValues.call(this), setNext)) if (b.has(v)) setAdd.call(out, v) } else for (const v of b.keys()) if (setHas.call(this, v)) setAdd.call(out, v); return out },
+  difference(o) { mySet(this, "difference"); const done = %%setOp(this, o, 2); if (done !== U) return done; const b = setLike(o, "difference"), out = copySet(this); if (sizeOf(this) <= b.size) { for (const v of %%steps(setValues.call(this), setNext)) if (b.has(v)) setDelete.call(out, v) } else for (const v of b.keys()) setDelete.call(out, v); return out },
+  symmetricDifference(o) { mySet(this, "symmetricDifference"); const done = %%setOp(this, o, 3); if (done !== U) return done; const b = setLike(o, "symmetricDifference"), keys = b.keys(), out = copySet(this); for (const v of keys) if (setHas.call(this, v)) setDelete.call(out, v); else setAdd.call(out, v); return out },
+  isSubsetOf(o) { mySet(this, "isSubsetOf"); const done = %%setOp(this, o, 4); if (done !== U) return done; const b = setLike(o, "isSubsetOf"); if (sizeOf(this) > b.size) return false; for (const v of %%steps(setValues.call(this), setNext)) if (!b.has(v)) return false; return true },
+  isSupersetOf(o) { mySet(this, "isSupersetOf"); const done = %%setOp(this, o, 5); if (done !== U) return done; const b = setLike(o, "isSupersetOf"); if (sizeOf(this) < b.size) return false; for (const v of b.keys()) if (!setHas.call(this, v)) return false; return true },
+  isDisjointFrom(o) { mySet(this, "isDisjointFrom"); const done = %%setOp(this, o, 6); if (done !== U) return done; const b = setLike(o, "isDisjointFrom"); if (sizeOf(this) <= b.size) { for (const v of %%steps(setValues.call(this), setNext)) if (b.has(v)) return false } else for (const v of b.keys()) if (setHas.call(this, v)) return false; return true },
 })
 
 // Numbers, booleans, symbols, functions.
@@ -639,7 +701,7 @@ tag(global.Reflect, "Reflect")
 const weakAdd = WeakSet.prototype.add, only = (o: any) => { const s = new WeakSet; weakAdd.call(s, o); return s }, entry = (w: any) => %%weakList(w)
 const weakly = (v: any) => isObject(v) || (typeof v === "symbol" && Symbol.keyFor(v) === U)
 %%def(Error, { isError(v) { return %%isError(v) } })
-hidden(global, "WeakRef", class WeakRef { #to: any; constructor(o: any) { if (!weakly(o)) throw new TypeError("WeakRef: invalid target"); this.#to = only(o) } deref() { if (!(isObject(this) && #to in this)) throw new TypeError(`Method WeakRef.prototype.deref called on incompatible receiver ${%%short(this)}`); return entry(this.#to)[0] } }); tag(global.WeakRef.prototype, "WeakRef")
+hidden(global, "WeakRef", class WeakRef { #to: any; constructor(o: any) { if (!weakly(o)) throw new TypeError("WeakRef: invalid target"); this.#to = %%weakCell(o) } deref() { if (!(isObject(this) && #to in this)) throw new TypeError(`Method WeakRef.prototype.deref called on incompatible receiver ${%%short(this)}`); return %%weakTo(this.#to) } }); tag(global.WeakRef.prototype, "WeakRef")
 // With what each one is to tell of. The collector knows this table: one that nobody refers to stays until it has told, if it can.
 const registries = new WeakMap(); %%weakList(registries, true)
 hidden(global, "FinalizationRegistry", class FinalizationRegistry {

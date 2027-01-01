@@ -16,7 +16,10 @@ fn n_Function(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { 
 // Typed arrays: `a` the element type, `b` the byte offset, `num` the length, `elems` the buffer object.
 
 pub const T_NAMES: [str; 12] = ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "Float16Array"]
-const T_SIZE: [u32; 12] = [1, 1, 1, 2, 2, 4, 4, 4, 8, 8, 8, 2]
+const T_SIZE: [u32; 13] = [1, 1, 1, 2, 2, 4, 4, 4, 8, 8, 8, 2, 1]
+
+/// What stands for a DataView where a type is asked for.
+const T_VIEW: u32 = 12
 
 fn Heap.load(h: Heap, buf: u64, at: u64, size: u32, little: bool) -> u64 needs { Host } {
     let v: u64 = 0
@@ -42,6 +45,7 @@ fn Heap.load(h: Heap, buf: u64, at: u64, size: u32, little: bool) -> u64 needs {
 
 fn Heap.store(mut h: Heap, buf: u64, at: u64, size: u32, little: bool, v0: u64) needs { Host } {
     let v = v0
+    if size == 8 && little && std.os.linux() && h.far[buf] == 0 && at + 8 <= h.buffers[buf].len() { return Host.poke(h.base(buf) + at, 8, v) }
     if h.far[buf] != 0 {
         Host.poke(far_data(h.far[buf]) + at, size, if little { v } else { turn(v, size) })
         return
@@ -213,11 +217,34 @@ fn n_X_typedNew(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails 
 /// `%typedMake(type, length, newTarget)`: one with a buffer of its own; undefined when that would be a large one.
 fn n_X_typedMake(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
     let (t, n) = if vm.arg(a, 0) is .Num(t) && vm.arg(a, 1) is .Num(n) { (t.to_u32(), n) } else { return .Undef }
+    vm.typed_made(mut p, t, n, vm.arg(a, 2))?
+}
+
+pub fn Vm.typed_made(mut vm: Vm, mut p: Prog, t: u32, n: f64, nt: Value) -> Value needs { Host } fails { Thrown } {
     let size = n * T_SIZE[t.to_u64()].to_f64()
-    if !(n >= 0.0 && size < 1073741824.0) { return .Undef }
-    let proto = vm.proto_from(mut p, vm.arg(a, 2), P_TYPED)?
+    if !(n >= 0.0 && size < 1073741824.0) || std.f64.trunc(n) != n { return .Undef }
+    let proto = vm.proto_from(mut p, nt, P_TYPED)?
     let b = vm.new_buffer(vm.protos[P_BUFFER], Vec.filled(size.to_u64(), 0u8))
-    .Obj(vm.typed_on(t, b, proto, n))
+    .Obj(vm.typed_on(t, b, proto, n + 0.0))
+}
+
+/// `new` of the class noted in `viewer` with how many, see `quick_view`.
+fn Vm.quick_made(mut vm: Vm, a: u64, b: u64) -> bool needs { Host } {
+    let w = vm.viewer
+    if vm.h.epoch != w.epoch || vm.home != 0.0 { return false }
+    let n = if vm.regs[b + 2] is .Num(n) { n } else { return false }
+    let size = n * T_SIZE[w.what.to_u64()].to_f64()
+    if !(n >= 0.0 && size < 65536.0) || std.f64.trunc(n) != n { return false }
+    let q = vm.new_buffer(vm.protos[P_BUFFER], Vec.filled(size.to_u64(), 0u8))
+    vm.h.rest[q.to_u64()].num = 0.0
+    let o = vm.h.obj_shaped(.Typed, w.shape)
+    let i = o.to_u64()
+    vm.h.rest[i].elems.push(.Obj(q))
+    vm.h.objs[i].a = w.what
+    vm.h.objs[i].b = 0
+    vm.h.rest[i].num = n + 0.0
+    vm.regs[a] = .Obj(o)
+    true
 }
 
 /// `%typedPaste(to, from, at)`: `set` where both are of one type and it all fits. True if that was all.
@@ -314,18 +341,20 @@ fn Vm.quick_view(mut vm: Vm, a: u64, b: u64) -> bool needs { Host } {
     let (from, count) = (at.to_u64(), n.to_u64())
     if from.to_f64() != at || count.to_f64() != n || from % size != 0 || from + count * size > whole { return false }
     vm.h.objs[q].flags |= F_CLASS
-    let o = vm.h.obj_shaped(.Typed, w.shape)
+    let o = vm.h.obj_shaped(if w.what == T_VIEW { .View } else { .Typed }, w.shape)
     let i = o.to_u64()
     vm.h.rest[i].elems.push(buffer)
     vm.h.objs[i].a = w.what
     vm.h.start_at(i, from)
-    vm.h.rest[i].num = n
+    vm.h.rest[i].num = n + 0.0
     vm.regs[a] = .Obj(o)
     true
 }
 
 fn Vm.typed_view(mut vm: Vm, mut p: Prog, t: u32, buffer: Value, from: Value, count: Value, nt: Value) -> Value needs { Host } fails { Thrown } {
     let b = if buffer is .Obj(b) && vm.h.objs[b.to_u64()].kind is .Buffer { b.to_u64() } else { return .Undef }
+    // Only the prototype of a class is sure to be an object.
+    if t == T_VIEW && !(nt is .Obj(c) && vm.h.objs[c.to_u64()].kind is .Func && p.funs[vm.h.objs[c.to_u64()].a.to_u64()].flags & FN_CLASS != 0) { return .Undef }
     if vm.h.rest[b].num != 0.0 || vm.h.objs[b].b == 2 { return .Undef }
     let whole = vm.h.extent(vm.h.objs[b].a.to_u64()).to_f64()
     let size = T_SIZE[t.to_u64()].to_f64()
@@ -343,13 +372,13 @@ fn Vm.typed_view(mut vm: Vm, mut p: Prog, t: u32, buffer: Value, from: Value, co
     if !(n >= 0.0 && at + n * size <= whole) || std.f64.trunc(n) != n { return .Undef }
     vm.h.objs[b].flags |= F_CLASS
     let proto = vm.proto_from(mut p, nt, P_TYPED)?
-    let o = vm.h.obj(.Typed, proto)
+    let o = vm.h.obj(if t == T_VIEW { .View } else { .Typed }, proto)
     let i = o.to_u64()
     vm.h.touch(i)
     vm.h.rest[i].elems.push(buffer)
     vm.h.objs[i].a = t
     vm.h.start_at(i, at.to_u64())
-    vm.h.rest[i].num = n
+    vm.h.rest[i].num = n + 0.0
     .Obj(o)
 }
 
@@ -585,7 +614,7 @@ fn n_X_kind(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { T
         .WeakSet => "WeakSet"
         .MapIter => if vm.h.proto(o.to_u32()) == vm.protos[P_SET_ITER] { "SetIterator" } else { "MapIterator" }
         .ArrayIter => "ArrayIterator"
-        .Gen => "Generator"
+        .Gen => if vm.h.objs[o].high == HELPER { "Iterator Helper" } else { "Generator" }
         .Promise => "Promise"
         .Args => "Arguments"
         .Module => "Module"
@@ -595,7 +624,7 @@ fn n_X_kind(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { T
         .View => "DataView"
         _ => "Object"
     }
-    vm.s(name)
+    vm.atom_value(vm.h.atoms.intern(name))
 }
 
 /// `[isClass, isAsync, isGenerator, isNative]`.
@@ -708,9 +737,9 @@ fn n_X_iterParts(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fail
     let i = if vm.arg(a, 0) is .Obj(o) { o.to_u64() } else { return .Undef }
     let what = vm.h.objs[i].a
     let out: Vec<Value> = []
-    if vm.h.rest[i].elems.len() != 0 && vm.h.rest[i].elems[0] is .Obj(m) {
+    if vm.h.src(i) is .Obj(m) {
         let t = vm.h.take_table(m)
-        for k in vm.h.rest[i].num.to_u64()..t.keys.len() {
+        for k in vm.h.place(i).to_u64()..t.keys.len() {
             if t.keys[k] is .Hole { continue }
             if what != 0 { out.push(t.keys[k]) }
             if what != 1 { out.push(t.vals[k]) }

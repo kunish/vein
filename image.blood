@@ -21,7 +21,7 @@ const I_ADVISE: u64 = LAND + 40
 const I_HOLDER: u64 = LAND + 2048
 const I_SPARE: u64 = LAND + 64
 const I_LISTS: u64 = LAND + 256
-const I_FIRST: u64 = LAND + 4096
+const I_FIRST: u64 = LAND + 8192
 
 @inline
 fn word_at(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
@@ -154,6 +154,8 @@ struct Holder { tag: Jit, r: Option<Box<Runtime>> }
 /// Its bytes, to the beginning of the stretch and from there. A function that gets all of it gets the place, not a copy.
 @inline(never)
 fn keep_holder(mut h: Holder) -> u64 needs { Host } {
+    // It would be written over what comes first.
+    assert(std.mem.size_of<Holder>() <= I_FIRST - I_HOLDER)
     let here = Host.place(mut h.tag)
     for i in 0..std.mem.size_of<Holder>() / 8 { Host.poke(I_HOLDER + i * 8, 8, Host.peek(here + i * 8, 8)) }
     here

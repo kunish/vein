@@ -21,10 +21,12 @@ pub enum Op {
     JSNe
     IterNext    // a = next value of iterator b, or jump when done
     PairNext    // a and a+1 = the two parts of the next pair iterator b gives, if nobody can see that no pair is made; otherwise jump
+    IterOwn     // jump unless `next` in register a is a function of the program: then it is called and looked at like any other
     IterUnpack  // a = value of iterator result b, or jump when done
     Resumed     // jump unless b says the generator was asked to return a
     Deleg       // one step of yield*: iterator at a, mode at a+2, value at a+3; jump when done
     JNotKind    // jump unless register a holds number b
+    JNotGen     // jump unless register a holds a generator as they all were from the start
     JNotLike    // only for machine code: jump unless a is an object with the layout noted for this instruction
     JNotObj     // only for machine code: jump unless a is object number b
     // From here on `c` is an operand.
@@ -49,6 +51,7 @@ pub enum Op {
     SetUp       // captured a = b, checked; c names it
     InitUp      // captured a = b
     CheckHole   // fail unless a is initialised; b names it
+    IterRes     // throws unless a, which `next` gave, is an object
     NoParts     // taking a apart failed, b being the first property wanted
     ConstErr    // assignment to constant b
     GetGlobal   // a = global b
@@ -310,5 +313,5 @@ pub struct Seen { pub atom: u32, pub reg: u32, pub home: u32, pub from: u32, pub
 pub fn Prog.new() -> Prog { Prog { mark: Mark { x: 0 }, code: [], pos: [], nums: [], funs: [], spans: [], files: [], tpls: [], sites: [], looks: [], counting: false, watching: false, guesses: Map.new(), brands: Map.new(), slots: [], nests: [] } }
 
 pub fn jumps(op: Op) -> bool {
-    op is .Jmp | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .IterNext | .PairNext | .IterUnpack | .Resumed | .Deleg | .JNotKind | .JNotLike | .JNotObj | .StillIn
+    op is .Jmp | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .IterNext | .PairNext | .IterOwn | .IterUnpack | .Resumed | .Deleg | .JNotKind | .JNotGen | .JNotLike | .JNotObj | .StillIn
 }

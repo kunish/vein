@@ -512,6 +512,40 @@ fn n_X_bufferBytes(vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails
     .Num(n.to_f64())
 }
 
+/// `%weakCell(value)`: something that refers to it without holding it. `%weakTo(cell)` is the value, or undefined when it is gone.
+fn n_X_weakCell(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = vm.h.obj(.WeakCell, vm.protos[P_OBJECT])
+    vm.h.touch(o.to_u64())
+    vm.h.objs[o.to_u64()].near[0] = vm.arg(a, 0)
+    .Obj(o)
+}
+
+fn n_X_weakTo(vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .WeakCell { vm.h.objs[o.to_u64()].near[0] } else { .Undef } }
+
+/// `%helperNext(proto, f)`: the `next` of iterator helpers, which have that prototype. They are generators, and it does what `f` does for those.
+fn n_X_helperNext(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (q, f) = (if vm.arg(a, 0) is .Obj(q) { q } else { return .Undef }, if vm.arg(a, 1) is .Obj(f) { f } else { return .Undef })
+    vm.h.objs[q.to_u64()].high = HELPER
+    let o = vm.h.obj(.Native, vm.protos[P_FUNCTION])
+    vm.h.objs[o.to_u64()].a = vm.h.objs[f.to_u64()].a
+    vm.h.objs[o.to_u64()].high = HELPER
+    vm.h.rest[o.to_u64()].num = vm.h.rest[f.to_u64()].num
+    vm.h.add_prop(o, A_LENGTH, .Num(0.0), P_CONF)
+    let name = vm.quiet_get(.Obj(f), A_NAME)
+    vm.h.add_prop(o, A_NAME, name, P_CONF)
+    .Obj(o)
+}
+
+/// `%helperSource(h)`: what an iterator helper that nobody has asked yet draws from, its `this`; undefined for one that is under way or over.
+fn n_X_helperSource(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let h = vm.arg(a, 0)
+    if h is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Gen && vm.h.objs[o.to_u64()].high == HELPER {
+        let i = o.to_u64()
+        return if vm.h.rest[i].num == 1.0 && vm.h.rest[i].elems.len() > 1 { vm.h.rest[i].elems[1] } else { .Undef }
+    }
+    let msg = "Method Iterator Helper.prototype.return called on incompatible receiver ${vm.describe(mut p, h)}"; fail vm.type_error(mut p, msg)
+}
+
 fn n_X_weakList(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
     let out: Vec<Value> = []
     if vm.arg(a, 0) is .Obj(m) {

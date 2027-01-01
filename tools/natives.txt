@@ -103,7 +103,7 @@ String.prototype.isWellFormed 0 =string
 String.prototype.toWellFormed 0 =string
 String.prototype.@iterator 0 =string
 %split 3
-%itemsOf 1
+%itemsOf 2
 %uriEncode 2
 %uriDecode 2
 %compareText 2
@@ -208,6 +208,10 @@ WeakSet.prototype.add 1 =table
 WeakSet.prototype.has 1 =table
 WeakSet.prototype.delete 1 =table
 %tableSize 1
+%mapSize 1
+%setSize 1
+%setOp 3
+%fromList 1
 MapIterator.prototype.next 0
 SetIterator.prototype.next 0
 StringIterator.prototype.next 0
@@ -217,6 +221,9 @@ RegExp.prototype.exec 1
 %put 3
 %regexFlags 1
 %regexTwin 1
+%matchList 2
+%matchesOver 4
+MatchIterator.prototype.next 0
 %easyUrl 2
 %regexHas 2
 %regexFirst 3
@@ -373,6 +380,10 @@ TypedArray.prototype.sort 1
 %exiting 0
 %bufferBytes 0
 %weakList 1
+%weakCell 1
+%weakTo 1
+%helperNext 2
+%helperSource 1
 %unbox 1
 %viewInit 4
 %viewParts 1

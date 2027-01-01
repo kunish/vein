@@ -672,7 +672,7 @@ fn Best.known_now(mut b: Best, n: u32) {
 fn Best.told(mut b: Best, j: Comper, k: u32) {
     if b.fresh.len() == 0 { return }
     match j.code[k.to_u64()].op {
-        .Mov | .Get | .New | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JNotKind | .JNotLike | .JNotObj | .CheckHole | .Not | .JSEq | .JSNe | .SEq | .SNe => return
+        .Mov | .Get | .New | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JNotKind | .JNotLike | .JNotObj | .IterRes | .CheckHole | .Not | .JSEq | .JSNe | .SEq | .SNe => return
         .Set | .Def | .Push | .CopyProps | .GetLen | .IterInit | .IterNext | .IterClose | .Closure | .GetUp | .SetUp | .InitUp | .GetCell | .SetCell | .InitCell | .NewCell | .FreshCell => return
         .GetIdx if j.notes[k.to_u64()] == IC_MIXED => return
         .Call | .CallArr if j.begins[k.to_u64()] != NONE => return
@@ -903,6 +903,7 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             if s != T_ANY { q = Quest { kind: Q_SURE, a: NONE, b: NONE, cc: if s & want != 0 { CC_E } else { CC_NE } } }
             b.ask_for(if i.op is .JUndef | .JNull | .JNullish { q } else { otherwise(q) })
         }
+        .IterRes => { let _ = b.obj(ua) }
         .JNotKind => {
             let n = b.val_of(ua)
             let c = b.k_int(i.b.to_i64())

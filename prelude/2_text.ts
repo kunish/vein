@@ -1,7 +1,7 @@
 // Strings meeting regular expressions.
 const ownExec: any = RegExp.prototype.exec
 const within = String.prototype.includes
-const exec = (r: any, s: string) => { const f = r.exec; if (f === ownExec) return f.call(r, s); if (typeof f === "function") { const m = f.call(r, s); if (m !== null && !isObject(m)) throw new TypeError(`${%%short(m)} is not an object or null`); return m } return ownExec.call(r, s) }
+const exec = (r: any, s: string) => { const f = r.exec; if (f === ownExec) return f.call(r, s); if (typeof f === "function") { const m = f.call(r, s); if (m !== null && !isObject(m)) throw new TypeError("RegExp exec method returned something other than an Object or null"); return m } return ownExec.call(r, s) }
 const advance = (s: string, i: number, u: boolean) => u ? i + (s.codePointAt(i)! > 0xffff ? 2 : 1) : i + 1
 const parts = (r: any, name: string) => { const p = %%regexParts(r); if (p === U) { if (r === RegExp.prototype) return name === "source" ? ["(?:)", ""] : U; throw new TypeError(`RegExp.prototype.${name} getter called on non-RegExp object`) } return p }
 %%def(RegExp.prototype, {
@@ -88,26 +88,15 @@ for (const [name, c] of [["hasIndices", "d"], ["global", "g"], ["ignoreCase", "i
 %%regexGetters = [ownExec, ...["flags", "hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"].flatMap((k) => [k, Object.getOwnPropertyDescriptor(RegExp.prototype, k)!.get])]
 %%regexSpecies = Object.getOwnPropertyDescriptor(RegExp, Symbol.species)!.get
 const speciesOf = (o: any, d: any) => { const c = o.constructor; if (c === U) return d; if (!isObject(c)) throw new TypeError("object.constructor is not an object"); const s = c[Symbol.species]; return s == null ? d : s }
-// What `matchAll` gives. Its class is not to be seen.
-class Matches {
-  #r: any; #s: string; #all: boolean; #u: boolean; #done = false
-  constructor(r: any, s: string, all: boolean, u: boolean) { this.#r = r; this.#s = s; this.#all = all; this.#u = u }
-  next() {
-    if (!(isObject(this) && #r in this)) throw new TypeError("next method called on incompatible receiver")
-    if (this.#done) return { value: U, done: true }
-    const r = this.#r, s = this.#s, m = exec(r, s)
-    if (m === null) { this.#done = true; return { value: U, done: true } }
-    if (!this.#all) this.#done = true; else if (String(m[0]) === "") r.lastIndex = advance(s, toLength(r.lastIndex), this.#u)
-    return { value: m, done: false }
-  }
-}
-delete (Matches.prototype as any).constructor; Object.setPrototypeOf(Matches.prototype, IteratorPrototype); tag(Matches.prototype, "RegExp String Iterator")
+// What `matchAll` gives.
+%%ownExec = ownExec; tag(%%protoOf(34), "RegExp String Iterator")
 %%def(RegExp.prototype, { [Symbol.matchAll](str) {
   const s = String(str), twin = %%regexTwin(this)
-  if (twin !== U) return new Matches(twin, s, %%regexHas(twin, "g"), %%regexHas(twin, "u") || %%regexHas(twin, "v"))
+  if (twin !== U) return %%matchesOver(twin, s, %%regexHas(twin, "g"), %%regexHas(twin, "u") || %%regexHas(twin, "v"))
   const C = speciesOf(this, RegExp), flags = String(this.flags), r = new C(this, flags); r.lastIndex = toLength(this.lastIndex)
-  return new Matches(r, s, within.call(flags, "g"), within.call(flags, "u") || within.call(flags, "v"))
+  return %%matchesOver(r, s, within.call(flags, "g"), within.call(flags, "u") || within.call(flags, "v"))
 } })
+%%ownMatchAll = RegExp.prototype[Symbol.matchAll]
 {
   // Of the last match.
   const part = (n: number) => { const l = %%lastMatch(), a = l[n * 2 + 1]; return a === U || a < 0 ? "" : l[0].slice(a, l[n * 2 + 2]) }
@@ -153,7 +142,7 @@ const viaSymbol = (o: any, sym: symbol) => { if (o == null || !isObject(o)) retu
 const need = (s: any, name: string) => { if (s == null) throw new TypeError(`String.prototype.${name} called on null or undefined`) }
 %%def(String.prototype, {
   match(r) { need(this, "match"); const f = viaSymbol(r, Symbol.match); return f ? f.call(r, this) : new RegExp(r)[Symbol.match](String(this)) },
-  matchAll(r) { need(this, "matchAll"); if (r != null && isObject(r) && %%regexHas(r, "g") !== U && !within.call(%%regexFlags(r) ?? String(r.flags), "g")) throw new TypeError("String.prototype.matchAll called with a non-global RegExp argument"); const f = viaSymbol(r, Symbol.matchAll); return f ? f.call(r, this) : new RegExp(r, "g")[Symbol.matchAll](String(this)) },
+  matchAll(r) { const all = %%matchList(this, r); if (all !== U) return all; need(this, "matchAll"); if (r != null && isObject(r) && %%regexHas(r, "g") !== U && !within.call(%%regexFlags(r) ?? String(r.flags), "g")) throw new TypeError("String.prototype.matchAll called with a non-global RegExp argument"); const f = viaSymbol(r, Symbol.matchAll); return f ? f.call(r, this) : new RegExp(r, "g")[Symbol.matchAll](String(this)) },
   replace(r, by) {
     need(this, "replace"); const f = viaSymbol(r, Symbol.replace); if (f) return f.call(r, this, by)
     const s = String(this), t = String(r); if (typeof by !== "function") { by = String(by); const all = %%swap(s, t, by, false); if (all !== U) return all }

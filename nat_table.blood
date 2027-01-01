@@ -10,7 +10,8 @@ fn nf_make_table(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host
     }
     if a.nt is .Undef { fail vm.type_error(mut p, "Constructor $name requires 'new'") }
     let o = vm.h.obj(kind, vm.proto_from(mut p, a.nt, proto)?)
-    vm.h.give_table(o, Table.new())
+    // Without anything in it, it has no table.
+    if kind is .WeakMap | .WeakSet { vm.h.give_table(o, Table.new()) }
     let src = vm.arg(a, 0)
     if src is .Undef | .Null { return .Obj(o) }
     let me: Value = .Obj(o)
@@ -20,21 +21,34 @@ fn nf_make_table(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host
     let add = vm.get(mut p, me, if pairs { A_SET } else { A_ADD })?
     let plain = add is .Obj(f) && vm.h.objs[f.to_u64()].kind is .Native
     if plain {
+        // A copy of its own kind: with the table as it is.
+        if src is .Obj(q) && vm.h.objs[q.to_u64()].kind == kind && kind is .Map | .Set && vm.likes_steps(q, kind is .Map) {
+            let n = if vm.h.rest[q.to_u64()].table is .Some(t) { t.view().keys.len() } else { 0 }
+            if n == 0 || vm.h.table_size(q).to_u64() * 2 > n {
+                if n != 0 { vm.h.copy_table(q.to_u64(), o) }
+                vm.pins.truncate(mark)
+                return me
+            }
+        }
         // All of it at once, where going through it runs none of the program's code.
         let items: Option<Vec<Value>> = .None
         if vm.plain_array(p, src) && src is .Obj(q) {
             let whole = true
             for x in vm.h.rest[q.to_u64()].elems { if x is .Hole { whole = false } }
-            if whole { items = .Some(vm.h.rest[q.to_u64()].elems.clone()) }
+            if whole {
+                let all = vm.h.room(vm.h.rest[q.to_u64()].elems.len())
+                all.append_copy(vm.h.rest[q.to_u64()].elems)
+                items = .Some(move all)
+            }
         } else { items = vm.items_at_once(src) }
         if items is .Some(list) {
             for x in list { vm.pins.push(x) }
-            if list.len() > 3 { vm.h.give_table(o, Table.room(list.len())) }
+            if list.len() > 16 { vm.h.give_table(o, Table.room(list.len())) }
             let r = try {
                 for x in list {
                     let (k, v): (Value, Value) = (x, x)
                     if pairs {
-                        let q = if x is .Obj(q) { q } else { let msg = "Iterator value ${vm.to_text(mut p, x) ?? "value"} is not an entry object"; fail vm.type_error(mut p, msg) }
+                        let q = if x is .Obj(q) { q } else { let msg = "Iterator value ${vm.said(mut p, x)} is not an entry object"; fail vm.type_error(mut p, msg) }
                         let i = q.to_u64()
                         if vm.h.objs[i].kind is .Array && vm.h.rest[i].elems.len() >= 2 && !(vm.h.rest[i].elems[0] is .Hole) && !(vm.h.rest[i].elems[1] is .Hole) {
                             k = vm.h.rest[i].elems[0]
@@ -53,6 +67,16 @@ fn nf_make_table(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host
                 true
             }
             vm.pins.truncate(mark)
+            vm.h.loosen(move list)
+            let _ = r?
+            return me
+        }
+    }
+    if src is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Gen | .Plain && vm.callable(vm.quiet_get(src, SYM_ITERATOR)) {
+        let fill = vm.helper(mut p, "fillWith")
+        if vm.callable(fill) {
+            let r = try vm.call(mut p, fill, me, [src, add, .Bool(pairs)])
+            vm.pins.truncate(mark)
             let _ = r?
             return me
         }
@@ -64,7 +88,7 @@ fn nf_make_table(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host
         while vm.iter_step(mut p, mut it)? is .Some(x) {
             let (k, v): (Value, Value) = (x, x)
             if pairs {
-                if !(x is .Obj(_)) { let msg = "Iterator value ${vm.to_text(mut p, x) ?? "value"} is not an entry object"; fail vm.type_error(mut p, msg) }
+                if !(x is .Obj(_)) { let msg = "Iterator value ${vm.said(mut p, x)} is not an entry object"; fail vm.type_error(mut p, msg) }
                 k = vm.get_at(mut p, x, 0)?
                 v = vm.get_at(mut p, x, 1)?
             }
@@ -94,6 +118,80 @@ fn nf_make_table(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host
     me
 }
 
+/// Whether a map or a set is what `union` and the like can take as it is: nobody would notice that its methods are not called.
+fn Vm.likes(mut vm: Vm, o: u32) -> bool {
+    let map = vm.h.objs[o.to_u64()].kind is .Map
+    if !map && !(vm.h.objs[o.to_u64()].kind is .Set) || vm.home != 0.0 { return false }
+    let (k, q) = if map { (1u64, vm.protos[P_MAP]) } else { (0u64, vm.protos[P_SET]) }
+    if vm.h.objs[o.to_u64()].shape != vm.h.root_shape(q) { return false }
+    if vm.likes_epoch[k] == vm.h.epoch { return true }
+    let all: Value = .Obj(q)
+    let size = vm.quiet_getter(all, A_SIZE)
+    if size is .Undef || size != vm.quiet_get(.Obj(vm.hidden), vm.h.atoms.intern(if map { "%ownMapSize" } else { "%ownSetSize" })) { return false }
+    let (has, keys) = (vm.quiet_get(all, vm.h.atoms.intern("has")), vm.quiet_get(all, vm.h.atoms.intern("keys")))
+    if !vm.is_native(has, if map { .Map_prototype_has } else { .Set_prototype_has }) || !vm.is_native(keys, if map { .Map_prototype_keys } else { .Set_prototype_values }) { return false }
+    let iter = vm.protos[if map { P_MAP_ITER } else { P_SET_ITER }]
+    if !vm.is_native(vm.quiet_get(.Obj(iter), A_NEXT), if map { .MapIterator_prototype_next } else { .SetIterator_prototype_next }) || !vm.no_return(iter) { return false }
+    for x in [q, iter, vm.protos[P_ITERATOR]] { vm.h.objs[x.to_u64()].flags |= F_PROTO }
+    vm.likes_epoch[k] = vm.h.epoch
+    true
+}
+
+/// `%setOp(set, other, what)`: one of the operations on sets, or undefined if `other` must be asked.
+fn n_X_setOp(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (x, y) = if vm.arg(a, 0) is .Obj(x) && vm.arg(a, 1) is .Obj(y) && vm.likes(y) { (x, y) } else { return .Undef }
+    let what = if vm.arg(a, 2) is .Num(n) { n.to_u32() } else { return .Undef }
+    let (nx, ny) = (vm.h.table_size(x), vm.h.table_size(y))
+    if what >= 4 {
+        // Whether all of one, or none of the smaller one, is in the other.
+        if what == 4 && nx > ny || what == 5 && nx < ny { return .Bool(false) }
+        let (of, in_) = if what == 4 || what == 6 && nx <= ny { (x, y) } else { (y, x) }
+        for k in vm.h.table_keys(of) { if !(k is .Hole) && vm.h.table_has(in_, k) != (what != 6) { return .Bool(false) } }
+        return .Bool(true)
+    }
+    let o = vm.h.obj(.Set, vm.protos[P_SET])
+    if what == 0 || (what == 2 || what == 3) && ny == 0 { vm.h.copy_table(x.to_u64(), o) }
+    if what == 0 {
+        let keys = vm.h.table_keys(y)
+        vm.h.put_keys(o, keys, 0, 0)
+        vm.h.loosen(move keys)
+    } else if what == 1 {
+        let (of, in_) = if nx <= ny { (x, y) } else { (y, x) }
+        let keys = vm.h.table_keys(of)
+        vm.h.put_keys(o, keys, in_, 1)
+        vm.h.loosen(move keys)
+    } else {
+        if ny != 0 {
+            let keys = vm.h.table_keys(x)
+            vm.h.put_keys(o, keys, y, 2)
+            vm.h.loosen(move keys)
+        }
+        if what == 3 {
+            let keys = vm.h.table_keys(y)
+            vm.h.put_keys(o, keys, x, 2)
+            vm.h.loosen(move keys)
+        }
+    }
+    .Obj(o)
+}
+
+fn Heap.table_size(h: Heap, o: u32) -> u32 { if h.rest[o.to_u64()].table is .Some(t) { t.view().size } else { 0 } }
+
+fn Heap.table_has(mut h: Heap, o: u32, k: Value) -> bool {
+    let x = h.hash(k)
+    h.look(o, x, k) is .Some(_)
+}
+
+/// A copy of its keys, holes and all.
+fn Heap.table_keys(mut h: Heap, o: u32) -> Vec<Value> {
+    if h.rest[o.to_u64()].table is .Some(t) {
+        let out = h.room(t.view().keys.len())
+        out.append_copy(t.view().keys)
+        return out
+    }
+    []
+}
+
 fn Vm.table_put(mut vm: Vm, o: u32, k: Value, v: Value) {
     vm.h.touch(o.to_u64())
     match std.mem.replace(mut vm.h.rest[o.to_u64()].table, .None) {
@@ -105,9 +203,8 @@ fn Vm.table_put(mut vm: Vm, o: u32, k: Value, v: Value) {
             vm.h.rest[o.to_u64()].table = .Some(move box)
         }
         .None => {
-            let t = Table.new()
-            vm.h.table_set(mut t, k, v)
-            vm.h.give_table(o, move t)
+            vm.h.new_table(o)
+            vm.table_put(o, k, v)
         }
     }
 }
@@ -120,7 +217,7 @@ fn nf_table(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } fa
         _ => .Set
     }
     let o = if a.this is .Obj(o) && vm.h.objs[o.to_u64()].kind == want { o } else {
-        let msg = "Method called on incompatible receiver ${vm.describe(mut p, a.this)}"; fail vm.type_error(mut p, msg)
+        let msg = "Method ${method_name(n)} called on incompatible receiver ${vm.describe(mut p, a.this)}"; fail vm.type_error(mut p, msg)
     }
     let k = vm.arg(a, 0)
     match n {
@@ -146,32 +243,48 @@ fn nf_table(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } fa
             a.this
         }
         .Map_prototype_delete | .Set_prototype_delete | .WeakMap_prototype_delete | .WeakSet_prototype_delete => {
-            let t = vm.h.take_table(o)
-            let hit = vm.h.table_delete(mut t, k)
-            if hit { vm.h.pack(mut t, o) }
-            vm.h.give_table(o, move t)
-            .Bool(hit)
+            match std.mem.replace(mut vm.h.rest[o.to_u64()].table, .None) {
+                .Some(b) => {
+                    let box = b
+                    let inside = box.view_of_mut()
+                    let hit = vm.h.table_delete(mut inside[0], k)
+                    if hit { vm.h.pack(mut inside[0], o) }
+                    vm.h.rest[o.to_u64()].table = .Some(move box)
+                    .Bool(hit)
+                }
+                .None => .Bool(false)
+            }
         }
         .Map_prototype_clear | .Set_prototype_clear => {
             // Iterators under way go on from the start of whatever is added next.
-            for i in vm.h.iters { if vm.h.objs[i.to_u64()].kind is .MapIter && vm.h.rest[i.to_u64()].elems.len() != 0 && vm.h.rest[i.to_u64()].elems[0] == a.this { vm.h.rest[i.to_u64()].num = 0.0 } }
-            vm.h.give_table(o, Table.new())
+            for i in vm.h.iters { if vm.h.objs[i.to_u64()].kind is .MapIter && vm.h.src(i.to_u64()) == a.this { vm.h.go_to(i.to_u64(), 0.0) } }
+            if want is .Map | .Set { vm.h.rest[o.to_u64()].table = .None } else { vm.h.give_table(o, Table.new()) }
             .Undef
         }
         _ => {
-            let it = vm.h.obj(.MapIter, vm.protos[if want is .Map { P_MAP_ITER } else { P_SET_ITER }])
-            vm.h.touch(it.to_u64())
-            vm.h.rest[it.to_u64()].elems = [a.this]
-            vm.h.objs[it.to_u64()].a = if n is .Map_prototype_keys { 1 } else if n is .Map_prototype_values | .Set_prototype_values { 0 } else { 2 }
+            let it = vm.h.new_iter(.MapIter, vm.protos[if want is .Map { P_MAP_ITER } else { P_SET_ITER }], a.this, if n is .Map_prototype_keys { 1 } else if n is .Map_prototype_values | .Set_prototype_values { 0 } else { 2 })
             vm.h.iters.push(it)
             .Obj(it)
         }
     }
 }
 
-fn n_X_tableSize(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
-    if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Map | .Set && vm.h.rest[o.to_u64()].table is .Some(t) { return .Num(t.view().size.to_f64()) }
-    let msg = "Method get size called on incompatible receiver ${vm.describe(mut p, vm.arg(a, 0))}"; fail vm.type_error(mut p, msg)
+fn n_X_tableSize(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { vm.size_of_table(mut p, a, true, true)? }
+
+fn n_X_mapSize(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { vm.size_of_table(mut p, a, true, false)? }
+
+fn n_X_setSize(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { vm.size_of_table(mut p, a, false, true)? }
+
+fn Vm.size_of_table(mut vm: Vm, mut p: Prog, a: Args, map: bool, set: bool) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && (map && vm.h.objs[o.to_u64()].kind is .Map || set && vm.h.objs[o.to_u64()].kind is .Set) { return .Num(if vm.h.rest[o.to_u64()].table is .Some(t) { t.view().size.to_f64() } else { 0.0 }) }
+    let msg = "Method get ${if map { "Map" } else { "Set" }}.prototype.size called on incompatible receiver ${vm.describe(mut p, vm.arg(a, 0))}"; fail vm.type_error(mut p, msg)
+}
+
+/// What a function of the machine's own is called, with all that is before it. For messages only.
+fn method_name(n: Nat) -> str {
+    let all = native_list()
+    for i in 0..all.len() { if nat_of(i.to_u32()) == n { return all[i].0.clone() } }
+    ""
 }
 
 // Regular expressions.
@@ -192,9 +305,21 @@ fn Vm.regex_id(mut vm: Vm, mut p: Prog, source: u32, flags: str) -> u32 needs { 
 }
 
 fn Vm.regex_obj(mut vm: Vm, id: u32, proto: u32) -> Value {
+    // They all look alike.
+    let root = vm.h.root_shape(proto)
+    let k: u64 = if proto == vm.own_regex { 1 } else { 0 }
+    if vm.regex_like[k].0 == root {
+        let o = vm.h.obj_shaped(.RegExp, vm.regex_like[k].1)
+        let i = o.to_u64()
+        vm.h.objs[i].a = id
+        vm.h.objs[i].near[0] = .Num(0.0)
+        vm.h.objs[i].count = 1
+        return .Obj(o)
+    }
     let o = vm.h.obj(.RegExp, proto)
     vm.h.objs[o.to_u64()].a = id
     vm.h.add_prop(o, A_LAST_INDEX, .Num(0.0), P_WRITE)
+    if vm.h.objs[o.to_u64()].flags == 0 && !vm.h.shapes[vm.h.objs[o.to_u64()].shape.to_u64()].dict { vm.regex_like[k] = (root, vm.h.objs[o.to_u64()].shape) }
     .Obj(o)
 }
 
@@ -354,10 +479,119 @@ fn Vm.plain_split(mut vm: Vm, mut p: Prog, v: Value) -> bool needs { Host } fail
 fn n_X_regexTwin(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
     let o = if vm.arg(a, 0) is .Obj(o) { o.to_u64() } else { return .Undef }
     if !vm.plain_regex(mut p, vm.arg(a, 0))? || !vm.plain_split(mut p, vm.arg(a, 0))? { return .Undef }
+    regex_twin(mut vm, o.to_u32())
+}
+
+fn regex_twin(mut vm: Vm, r: u32) -> Value {
+    let o = r.to_u64()
     let last = vm.h.slot(o, vm.regex_last.to_u64())
     let v = vm.regex_obj(vm.h.objs[o].a, vm.protos[P_REGEXP])
     if last is .Num(x) && x >= 0.0 && std.f64.trunc(x) == x && v is .Obj(q) { vm.h.slot_put(q.to_u64(), 0, last) } else { return .Undef }
     v
+}
+
+/// Whether `plain_regex` has just found so, without looking any further.
+fn Vm.regex_known(vm: Vm, o: u32) -> bool {
+    let i = o.to_u64()
+    vm.h.objs[i].kind is .RegExp && vm.pure == 0 && vm.regex_sure == (vm.h.objs[i].shape, vm.h.epoch) && vm.h.slot(vm.regex_exec.0.to_u64(), vm.regex_exec.1.to_u64()) == .Obj(vm.regex_exec.2) && vm.h.slot(i, vm.regex_last.to_u64()) is .Num(_)
+}
+
+/// The next match an iterator gives, or null at the end, where the expression is an ordinary one.
+fn Vm.match_plain(mut vm: Vm, it: u32, o: u32, s: u32) -> Value needs { Host } {
+    let (i, k) = (o.to_u64(), it.to_u64())
+    let (r, at) = (vm.h.objs[i].a.to_u64(), vm.regex_last.to_u64())
+    let (moving, how) = (vm.regexes[r].flags & (R_G | R_Y) != 0, vm.h.objs[k].a)
+    let from = if moving && vm.h.slot(i, at) is .Num(x) && x == x { std.f64.trunc(x) } else { 0.0 }
+    if from > vm.h.str_len(s).to_f64() || from < 0.0 || !vm.find_match(r, s, from.to_u32()) {
+        if moving { vm.h.slot_put(i, at, .Num(0.0)) }
+        vm.h.rest[k].elems.clear()
+        return .Null
+    }
+    let to = vm.slots[1]
+    if how & 1 == 0 { vm.h.rest[k].elems.clear() } else if vm.slots[0] == to { to = vm.letter_on(s, to, how & 2 != 0) }
+    if moving || how & 1 != 0 { vm.h.slot_put(i, at, .Num(to.to_f64())) }
+    vm.match_found(o, s)
+}
+
+/// The place after the letter at `at`.
+fn Vm.letter_on(mut vm: Vm, s: u32, at: u32, whole: bool) -> u32 {
+    if whole && at + 1 < vm.h.str_len(s) && vm.h.unit(s, at) & 0xfc00 == 0xd800 && vm.h.unit(s, at + 1) & 0xfc00 == 0xdc00 { at + 2 } else { at + 1 }
+}
+
+/// One step of what `matchAll` gave.
+pub fn Vm.step_match(mut vm: Vm, mut p: Prog, it: u32) -> Option<Value> needs { Host } fails { Thrown } {
+    let k = it.to_u64()
+    let (r, s) = if vm.h.rest[k].elems.len() == 2 && vm.h.rest[k].elems[1] is .Str(s) { (vm.h.rest[k].elems[0], s) } else { return .None }
+    if vm.plain_regex(mut p, r)? && r is .Obj(o) { return if vm.match_plain(it, o, s) is .Obj(m) { .Some(.Obj(m)) } else { .None } }
+    // The program has a part in it.
+    let mark = vm.pins.len()
+    vm.pins.push(.Obj(it))
+    vm.pins.push(r)
+    vm.pins.push(.Str(s))
+    let m = try { vm.match_asked(mut p, it, r, s)? }
+    vm.pins.truncate(mark)
+    match move m {
+        .Ok(v) => if v is .Null { .None } else { .Some(v) }
+        .Err(e) => fail e
+    }
+}
+
+fn Vm.match_asked(mut vm: Vm, mut p: Prog, it: u32, r: Value, s: u32) -> Value needs { Host } fails { Thrown } {
+    let k = it.to_u64()
+    let f = vm.get(mut p, r, vm.h.atoms.intern("exec"))?
+    let m: Value = if vm.callable(f) { vm.call(mut p, f, r, [.Str(s)])? } else {
+        let own = vm.quiet_get(.Obj(vm.hidden), vm.h.atoms.intern("%ownExec"))
+        vm.call(mut p, own, r, [.Str(s)])?
+    }
+    if !(m is .Obj(_) | .Null) {
+        fail vm.type_error(mut p, "RegExp exec method returned something other than an Object or null")
+    }
+    vm.pins.push(m)
+    if m is .Null || vm.h.objs[k].a & 1 == 0 {
+        vm.h.rest[k].elems.clear()
+        return m
+    }
+    let first = vm.get_at(mut p, m, 0)?
+    let t = vm.to_str(mut p, first)?
+    if vm.h.str_len(t) == 0 {
+        let last = vm.get(mut p, r, A_LAST_INDEX)?
+        let at = std.num.clamp(vm.to_int(mut p, last)?, 0.0, 9007199254740991.0)
+        let to = if at < vm.h.str_len(s).to_f64() { vm.letter_on(s, at.to_u32(), vm.h.objs[k].a & 2 != 0).to_f64() } else { at + 1.0 }
+        vm.set_how(mut p, r, A_LAST_INDEX, .Num(to), false)?
+    }
+    m
+}
+
+fn Vm.match_iter(mut vm: Vm, r: Value, s: u32, how: u32) -> Value {
+    let it = vm.h.obj(.MatchIter, vm.protos[P_MATCH_ITER])
+    let k = it.to_u64()
+    vm.h.touch(k)
+    vm.h.rest[k].elems.clear()
+    vm.h.rest[k].elems.push(r)
+    vm.h.rest[k].elems.push(.Str(s))
+    vm.h.objs[k].a = how
+    .Obj(it)
+}
+
+/// `%matchesOver(r, s, all, whole)`: an iterator over all matches.
+fn n_X_matchesOver(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let s = if vm.arg(a, 1) is .Str(s) { s } else { return .Undef }
+    vm.match_iter(vm.arg(a, 0), s, (if vm.arg(a, 2) is .Bool(true) { 1 } else { 0 }) + if vm.arg(a, 3) is .Bool(true) { 2 } else { 0 })
+}
+
+/// `%matchList(s, r)`: the same for `s.matchAll(r)` where all of it is ordinary; otherwise undefined.
+fn n_X_matchList(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (s, o) = if vm.arg(a, 0) is .Str(s) && vm.arg(a, 1) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .RegExp { (s, o) } else { return .Undef }
+    let flags = vm.regexes[vm.h.objs[o.to_u64()].a.to_u64()].flags
+    if flags & R_G == 0 || !vm.plain_regex(mut p, .Obj(o))? { return .Undef }
+    let shape = vm.h.objs[o.to_u64()].shape
+    if vm.regex_easy != (shape, vm.h.epoch) {
+        if !vm.plain_split(mut p, .Obj(o))? || vm.quiet_get(.Obj(o), SYM_MATCH_ALL) != vm.quiet_get(.Obj(vm.hidden), vm.h.atoms.intern("%ownMatchAll")) { return .Undef }
+        if vm.regex_known(o) && vm.h.proto(o) == vm.protos[P_REGEXP] && vm.h.find(o, A_CONSTRUCTOR) == NONE { vm.regex_easy = (shape, vm.h.epoch) }
+    }
+    let twin = regex_twin(mut vm, o)
+    if twin is .Undef { return twin }
+    vm.match_iter(twin, s, 1 + if flags & (R_U | R_V) != 0 { 2 } else { 0 })
 }
 
 /// `%regexFlags(r)`: all of them, of an ordinary expression; otherwise undefined.
@@ -538,26 +772,10 @@ fn n_X_matches(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails {
     vm.array(move list)
 }
 
-fn n_RegExp_prototype_exec(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
-    let o = if a.this is .Obj(o) && vm.h.objs[o.to_u64()].kind is .RegExp { o } else { let msg = "Method RegExp.prototype.exec called on incompatible receiver ${vm.describe(mut p, a.this)}"; fail vm.type_error(mut p, msg) }
-    let s = vm.to_str(mut p, vm.arg(a, 0))?
+/// The list `exec` gives for the match just found.
+fn Vm.match_found(mut vm: Vm, o: u32, s: u32) -> Value {
     let r = vm.h.objs[o.to_u64()].a.to_u64()
     let flags = vm.regexes[r].flags
-    let moving = flags & (R_G | R_Y) != 0
-    let from = if moving {
-        let l = vm.get(mut p, a.this, A_LAST_INDEX)?
-        vm.to_int(mut p, l)?
-    } else { 0.0 }
-    let n = vm.h.str_len(s)
-    if from > n.to_f64() || from < 0.0 {
-        vm.set(mut p, a.this, A_LAST_INDEX, .Num(0.0))?
-        return .Null
-    }
-    if !vm.find_match(r, s, from.to_u32()) {
-        if moving { vm.set(mut p, a.this, A_LAST_INDEX, .Num(0.0))? }
-        return .Null
-    }
-    if moving { vm.set(mut p, a.this, A_LAST_INDEX, .Num(vm.slots[1].to_f64()))? }
     let count = vm.regexes[r].groups
     vm.note_match(o, s, count)
     let start = vm.slots[0]
@@ -632,6 +850,29 @@ fn n_RegExp_prototype_exec(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Ho
     out
 }
 
+fn n_RegExp_prototype_exec(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if a.this is .Obj(o) && vm.h.objs[o.to_u64()].kind is .RegExp { o } else { let msg = "Method RegExp.prototype.exec called on incompatible receiver ${vm.describe(mut p, a.this)}"; fail vm.type_error(mut p, msg) }
+    let s = vm.to_str(mut p, vm.arg(a, 0))?
+    let r = vm.h.objs[o.to_u64()].a.to_u64()
+    let flags = vm.regexes[r].flags
+    let moving = flags & (R_G | R_Y) != 0
+    let from = if moving {
+        let l = vm.get(mut p, a.this, A_LAST_INDEX)?
+        vm.to_int(mut p, l)?
+    } else { 0.0 }
+    let n = vm.h.str_len(s)
+    if from > n.to_f64() || from < 0.0 {
+        vm.set(mut p, a.this, A_LAST_INDEX, .Num(0.0))?
+        return .Null
+    }
+    if !vm.find_match(r, s, from.to_u32()) {
+        if moving { vm.set(mut p, a.this, A_LAST_INDEX, .Num(0.0))? }
+        return .Null
+    }
+    if moving { vm.set(mut p, a.this, A_LAST_INDEX, .Num(vm.slots[1].to_f64()))? }
+    vm.match_found(o, s)
+}
+
 // Proxies: `elems` is the target and the handler, `a` whether it can be called.
 
 fn n_Proxy(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
@@ -657,8 +898,20 @@ fn n_X_proxyParts(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fai
 pub fn Vm.trap(mut vm: Vm, mut p: Prog, o: u32, name: str) -> Value needs { Host } fails { Thrown } {
     let h = vm.h.rest[o.to_u64()].elems[1]
     if h is .Null { fail vm.type_error(mut p, "Cannot perform '$name' on a proxy that has been revoked") }
-    let k = vm.h.atoms.intern(name)
+    let k = if name == "get" { A_GET } else if name == "set" { A_SET } else { vm.h.atoms.intern(name) }
+    // A plain handler without it, like another just before.
+    let (q, at) = if h is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Plain { (q, (k & 3).to_u64()) } else { (NONE, 0u64) }
+    if q != NONE && vm.trapless[at] == (vm.h.objs[q.to_u64()].shape, k, vm.h.epoch) { return .Undef }
     let f = vm.get(mut p, h, k)?
+    if f is .Undef && q != NONE && vm.h.objs[q.to_u64()].kind is .Plain && vm.always_absent(q, k) && vm.h.find(q, k) == NONE {
+        let up = vm.h.proto(q)
+        let none = true
+        while up != NONE {
+            if vm.h.find(up, k) != NONE { none = false }
+            up = vm.h.proto(up)
+        }
+        if none { vm.trapless[at] = (vm.h.objs[q.to_u64()].shape, k, vm.h.epoch) }
+    }
     if f is .Undef | .Null { return .Undef }
     if !vm.callable(f) { let msg = "${vm.to_text(mut p, f) ?? "value"} returned for property '$name' of object '#<Object>' is not a function"; fail vm.type_error(mut p, msg) }
     f
@@ -889,14 +1142,21 @@ pub fn Vm.proxy_call(mut vm: Vm, mut p: Prog, o: u32, this: Value, args: Vec<Val
     r
 }
 
-/// `%itemsOf(value)`: a list of all it gives, or undefined when that may run code.
+/// `%itemsOf(value, same)`: a list of all it gives, or undefined when that may run code. With `same` it may be the value itself, if there is no object in it.
 fn n_X_itemsOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
     let v = vm.arg(a, 0)
     if v is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Array {
         // Asked for as the program has it, not as the prelude does.
-        if !vm.is_native(vm.quiet_get(v, SYM_ITERATOR), .Array_prototype_values) || !vm.is_native(vm.quiet_get(.Obj(vm.protos[P_ARRAY_ITER]), A_NEXT), .ArrayIterator_prototype_next) { return .Undef }
-        let l = vm.h.rest[q.to_u64()].elems.clone()
-        for x in l { if x is .Hole { return .Undef } }
+        if !(vm.h.objs[q.to_u64()].shape == vm.h.root_shape(vm.protos[P_ARRAY]) && vm.lists_plain()) && (!vm.is_native(vm.quiet_get(v, SYM_ITERATOR), .Array_prototype_values) || !vm.is_native(vm.quiet_get(.Obj(vm.protos[P_ARRAY_ITER]), A_NEXT), .ArrayIterator_prototype_next)) { return .Undef }
+        // An object may change the list while it is asked for its number.
+        for x in vm.h.rest[q.to_u64()].elems { if x is .Hole { return .Undef } }
+        if vm.arg(a, 1) is .Bool(true) {
+            let plain = true
+            for x in vm.h.rest[q.to_u64()].elems { if x is .Obj(_) { plain = false } }
+            if plain { return v }
+        }
+        let l = vm.h.room(vm.h.rest[q.to_u64()].elems.len())
+        l.append_copy(vm.h.rest[q.to_u64()].elems)
         return vm.array(move l)
     }
     let _ = p

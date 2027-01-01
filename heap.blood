@@ -79,6 +79,10 @@ pub enum Kind {
     View
     /// Functions declared together, `a` is which, see `Vm.bring`.
     Nest
+    /// `near[0]` is what it refers to without holding it, or undefined once that is gone.
+    WeakCell
+    /// What `matchAll` gives: the expression and the text are in `elems`, nothing once it is through; `a` is 1 if it goes on after the first, and 2 more for whole letters.
+    MatchIter
 }
 
 pub const F_FROZEN: u8 = 1
@@ -86,6 +90,8 @@ pub const F_CLOSED: u8 = 2
 /// Used as a prototype, so changing its properties invalidates cached lookups.
 pub const F_PROTO: u8 = 4
 pub const F_CLASS: u8 = 8
+/// What `high` is of an iterator helper, a generator as `map` makes it, of the prototype those have, and of their own `next`.
+pub const HELPER: u8 = 1
 pub const F_DERIVED: u8 = 16
 pub const F_CTOR: u8 = 32
 /// Of an array made for a rest parameter: somebody else may have it.
@@ -195,6 +201,15 @@ pub fn Heap.slot_push(mut h: Heap, i: u64, v: Value) {
 /// A promise that most likely nobody gives properties, nor more than one reaction while it is pending, needs nothing outside of `Obj`:
 /// `near` holds its value once it is settled, before that maybe the only reaction, when `b` has `ONE_WAITS`. This moves them to `elems`.
 pub fn Heap.unfold(mut h: Heap, i: u64) {
+    if h.objs[i].kind is .MapIter | .ArrayIter && h.objs[i].flags & F_BARE != 0 {
+        let (src, at) = (h.src(i), h.place(i))
+        h.objs[i].flags &= ~F_BARE
+        h.odd[i] = 1
+        h.rest[i].elems.clear()
+        if !(src is .Undef) { h.rest[i].elems.push(src) }
+        h.rest[i].num = at
+        return
+    }
     if !(h.objs[i].kind is .Promise) || h.objs[i].flags & F_BARE == 0 { return }
     let n = h.objs[i].near
     h.objs[i].flags &= ~F_BARE
@@ -204,6 +219,33 @@ pub fn Heap.unfold(mut h: Heap, i: u64) {
     if h.objs[i].a == 0 && h.objs[i].b & ONE_WAITS != 0 { for v in n { h.rest[i].elems.push(v) } }
     h.objs[i].b &= ~ONE_WAITS
 }
+
+/// An iterator of a list, a map or a set. It too needs nothing outside of `Obj` until somebody gives it properties: what it goes through
+/// and the place it is at stand in `near`.
+pub fn Heap.new_iter(mut h: Heap, kind: Kind, proto: u32, src: Value, what: u32) -> u32 {
+    let o = h.obj(kind, proto)
+    let i = o.to_u64()
+    h.objs[i].flags = F_BARE
+    h.objs[i].a = what
+    h.objs[i].near[0] = src
+    h.objs[i].near[1] = .Num(0.0)
+    o
+}
+
+/// What such an iterator goes through; undefined when it has come to its end.
+@inline
+pub fn Heap.src(h: Heap, i: u64) -> Value { if h.objs[i].flags & F_BARE != 0 { h.objs[i].near[0] } else if h.rest[i].elems.len() == 0 { .Undef } else { h.rest[i].elems[0] } }
+
+/// The place it is at.
+@inline
+pub fn Heap.place(h: Heap, i: u64) -> f64 { if h.objs[i].flags & F_BARE == 0 { h.rest[i].num } else if h.objs[i].near[1] is .Num(n) { n } else { 0.0 } }
+
+@inline
+pub fn Heap.go_to(mut h: Heap, i: u64, n: f64) { if h.objs[i].flags & F_BARE != 0 { h.objs[i].near[1] = .Num(n) } else { h.rest[i].num = n } }
+
+/// It has come to its end, which is for good.
+@inline
+pub fn Heap.run_out(mut h: Heap, i: u64) { if h.objs[i].flags & F_BARE != 0 { h.objs[i].near[0] = .Undef } else { h.rest[i].elems.clear() } }
 
 /// How many values stand in `near` of an unfolded promise.
 @inline
@@ -378,6 +420,8 @@ pub struct Heap {
     /// The same, but only for what may stop others from getting properties of their own by plain assignment: setters, properties that are
     /// not to be written, and another prototype.
     pub traps: u32
+    /// Small tables of maps and sets that are gone, empty.
+    spare_tables: Vec<Box<Table>>
     pub collections: u64
     /// Map and Set iterators under way, whose places move when a table is packed.
     pub iters: Vec<u32>
@@ -418,7 +462,7 @@ pub struct Heap {
 pub fn Heap.new(move atoms: Atoms) -> Heap {
     let h = Heap {
         texts: [], free_texts: [], objs: [], rest: [], mid: [], roots: [], dicts: [], obj_marks: [], text_marks: [], text_kinds: [], tally: 0, odd: [], free_at: 0, free_end: 0, lists: NONE, gift: NONE, gift_to: 0, runs: [], obj_at: 0, families: (0, 0), heavy: [], heavier: [], heavy_old: [], obj_low: ALL, cell_low: ALL, named: [], grey_objs: [], aged: [], aged_size: 0, up: OLD, saw: false, spare: [], ready: [], loose: [], cells: [], cell_marks: [], free_cells: [], cell_at: 0, grey_cells: [], young_texts: [], young_bigs: [], bigs: [], big_marks: [], free_bigs: []
-        shapes: [], free_shapes: [], big_names: Map.new(), ways: Map.new(), kept_shapes: 12000, pinned: [], buffers: [], far: [], lost: [], watched: [], ended: [], atoms, atom_text: [], chars: [], debt: 0, limit: 24000000, epoch: 1, traps: 0, collections: 0, iters: [], free_buffers: [], live: 0, old_live: 0, settled: 0, churn: 0, wary: 0, burnt: 0, pace: 0, crowded: 0, unit_of: [], live_units: [], live_realms: [], sym_marks: [], base: 0, base_cells: 0, base_texts: 0, base_bigs: 0, known: [], known_cells: [], base_live: 0, passed: 0
+        spare_tables: [], shapes: [], free_shapes: [], big_names: Map.new(), ways: Map.new(), kept_shapes: 12000, pinned: [], buffers: [], far: [], lost: [], watched: [], ended: [], atoms, atom_text: [], chars: [], debt: 0, limit: 24000000, epoch: 1, traps: 0, collections: 0, iters: [], free_buffers: [], live: 0, old_live: 0, settled: 0, churn: 0, wary: 0, burnt: 0, pace: 0, crowded: 0, unit_of: [], live_units: [], live_realms: [], sym_marks: [], base: 0, base_cells: 0, base_texts: 0, base_bigs: 0, known: [], known_cells: [], base_live: 0, passed: 0
     }
     for i in 0..128 {
         let s = ""
@@ -776,7 +820,7 @@ pub fn Heap.obj_shaped(mut h: Heap, kind: Kind, shape: u32) -> u32 {
     h.objs[i].shape = shape
     h.objs[i].a = 0
     h.objs[i].b = NONE
-    if kind is .Plain { h.objs[i].a = h.shapes[shape.to_u64()].family } else if !(kind is .Promise) { h.odd[i] = if kind is .Array | .Func | .Typed | .Bound | .Date { LISTED } else { 1 } }
+    if kind is .Plain { h.objs[i].a = h.shapes[shape.to_u64()].family } else if !(kind is .Promise | .WeakCell | .MapIter | .ArrayIter) { h.odd[i] = if kind is .Array | .Func | .Typed | .Bound | .Date | .RegExp | .MatchIter | .Gen | .View { LISTED } else { 1 } }
     if kind is .Buffer | .Map | .Set | .WeakMap | .WeakSet { h.heavy.push(id) }
     id
 }
@@ -883,7 +927,7 @@ pub fn Heap.refill(mut h: Heap, k: u64) {
 
 /// Keeps a list for whoever needs one of its size.
 @inline
-priv fn Heap.loosen(mut h: Heap, move v: Vec<Value>) {
+pub fn Heap.loosen(mut h: Heap, move v: Vec<Value>) {
     let n = v.cap()
     h.loosen_as(move v, n)
 }
@@ -904,6 +948,14 @@ priv fn Heap.free_list(mut h: Heap, i: u64, room: u64) {
     let v: Vec<Value> = if h.loose.len() > 1 && h.loose[1].len() != 0 { h.loose[1].pop() ?? [] } else { [] }
     std.mem.swap(mut v, mut h.rest[i].elems)
     h.loosen_as(move v, room)
+}
+
+/// Puts all of `more` at the end of a list, in one move.
+pub fn append_part(mut v: Vec<Value>, more: [Value]) {
+    let (used, n) = (v.len(), more.len())
+    if n == 0 { return }
+    v.items.reserve(n)
+    v.items.copy_from_slice(used, more, 0, n)
 }
 
 /// An empty list with room for so many. It may be one that was in use before.
@@ -977,6 +1029,18 @@ priv fn Heap.clear_rest(mut h: Heap, i: u64) {
         std.mem.swap(mut far, mut h.rest[i].far)
         h.loosen(move far)
         h.take_list(i, [])
+        // As many as are cleared away at once.
+        if h.spare_tables.len() < DIRTY && h.small_table(i) {
+            if std.mem.replace(mut h.rest[i].table, .None) is .Some(b) {
+                let box = b
+                let inside = box.view_of_mut()
+                inside[0].keys.clear()
+                inside[0].vals.clear()
+                inside[0].size = 0
+                for k in 0..inside[0].hash.len() { inside[0].hash[k] = NONE }
+                h.spare_tables.push(move box)
+            }
+        }
         h.rest[i] = Rest.none()
         return
     }
@@ -1501,6 +1565,65 @@ pub fn Heap.take_table(mut h: Heap, o: u32) -> Table {
 /// For the collector, and for who only looked. Whoever puts something in is to say `touch` too.
 pub fn Heap.give_table(mut h: Heap, o: u32, move t: Table) { h.rest[o.to_u64()].table = .Some(Box.new(move t)) }
 
+pub fn Heap.small_table(h: Heap, i: u64) -> bool { h.rest[i].table is .Some(t) && t.view().keys.cap() <= 16 && t.view().hash.len() <= 32 }
+
+/// An empty one for a new map or set.
+pub fn Heap.new_table(mut h: Heap, o: u32) {
+    h.rest[o.to_u64()].table = .Some(if h.spare_tables.len() != 0 { h.spare_tables.pop() ?? Box.new(Table.new()) } else { Box.new(Table.new()) })
+}
+
+/// Gives the new map or set `to` what `from` has.
+pub fn Heap.copy_table(mut h: Heap, from: u64, to: u32) {
+    h.new_table(to)
+    match std.mem.replace(mut h.rest[to.to_u64()].table, .None) {
+        .Some(b) => {
+            let box = b
+            let into = box.view_of_mut()
+            if h.rest[from].table is .Some(s) {
+                let t = s.view()
+                into[0].keys.clear()
+                into[0].keys.append_copy(t.keys)
+                into[0].vals.clear()
+                into[0].vals.append_copy(t.vals)
+                into[0].hash.clear()
+                into[0].hash.append_copy(t.hash)
+                into[0].size = t.size
+                h.debt += t.keys.len() * 40
+            }
+            h.rest[to.to_u64()].table = .Some(move box)
+            h.touch(to.to_u64())
+        }
+        .None => {}
+    }
+}
+
+/// Gives the set `to` these keys: all of them (`want` 0), those that `by` has (1), or those it has not (2).
+pub fn Heap.put_keys(mut h: Heap, to: u32, keys: Vec<Value>, by: u32, want: u32) {
+    if h.rest[to.to_u64()].table is .None { h.new_table(to) }
+    h.touch(to.to_u64())
+    match std.mem.replace(mut h.rest[to.to_u64()].table, .None) {
+        .Some(b) => {
+            let box = b
+            let into = box.view_of_mut()
+            if want == 0 && (into[0].keys.len() + keys.len()) * 2 > into[0].hash.len() {
+                h.rehash(mut into[0], keys.len())
+                into[0].keys.reserve(keys.len())
+                into[0].vals.reserve(keys.len())
+            }
+            for k in keys {
+                if k is .Hole { continue }
+                if want != 0 {
+                    let x = h.hash(k)
+                    if h.look(by, x, k) is .Some(_) { if want == 2 { continue } } else if want == 1 { continue }
+                }
+                h.table_set(mut into[0], k, k)
+            }
+            h.rest[to.to_u64()].table = .Some(move box)
+        }
+        .None => {}
+    }
+}
+
 /// The entry holding `k`, or NONE.
 pub fn Heap.table_find(mut h: Heap, t: Table, k: Value) -> u32 {
     if t.hash.len() == 0 { return NONE }
@@ -1569,7 +1692,7 @@ pub fn Heap.table_set(mut h: Heap, mut t: Table, k: Value, v: Value) {
         }
     }
     if (t.keys.len() + 1) * 2 > n {
-        h.rehash(mut t)
+        h.rehash(mut t, 0)
         n = t.hash.len()
         i = x & (n - 1)
         while t.hash[i] != NONE { i = (i + 1) & (n - 1) }
@@ -1581,10 +1704,10 @@ pub fn Heap.table_set(mut h: Heap, mut t: Table, k: Value, v: Value) {
     h.debt += 40
 }
 
-/// Holes stay in `keys` so that running iterators keep their place.
-priv fn Heap.rehash(mut h: Heap, mut t: Table) {
+/// Holes stay in `keys` so that running iterators keep their place. With room for so many more.
+priv fn Heap.rehash(mut h: Heap, mut t: Table, more: u64) {
     let n: u64 = 8
-    while n < t.keys.len() * 4 { n *= 2 }
+    while n < (t.keys.len() + more) * 4 { n *= 2 }
     t.hash = Vec.filled(n, NONE)
     for e in 0..t.keys.len() {
         if t.keys[e] is .Hole { continue }
@@ -1610,11 +1733,11 @@ pub fn Heap.pack(mut h: Heap, mut t: Table, owner: u32) {
     let i: u64 = 0
     while i < h.iters.len() {
         let o = h.iters[i].to_u64()
-        if h.objs[o].kind is .MapIter && h.rest[o].elems.len() != 0 {
-            if h.rest[o].elems[0] is .Obj(m) && m == owner {
+        if h.objs[o].kind is .MapIter && !(h.src(o) is .Undef) {
+            if h.src(o) is .Obj(m) && m == owner {
                 let n = 0.0f64
-                for k in 0..std.num.min(h.rest[o].num.to_u64(), t.keys.len()) { if !(t.keys[k] is .Hole) { n += 1.0 } }
-                h.rest[o].num = n
+                for k in 0..std.num.min(h.place(o).to_u64(), t.keys.len()) { if !(t.keys[k] is .Hole) { n += 1.0 } }
+                h.go_to(o, n)
             }
             i += 1
         } else {
@@ -1630,7 +1753,7 @@ pub fn Heap.pack(mut h: Heap, mut t: Table, owner: u32) {
     }
     t.keys = move keys
     t.vals = move vals
-    h.rehash(mut t)
+    h.rehash(mut t, 0)
 }
 
 /// Compares two strings that are already flat.
