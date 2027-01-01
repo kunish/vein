@@ -205,7 +205,7 @@ const cutOf = Array.prototype.slice
   map(f, t = U) {
     const a = %%obj(this), n = %%long(a), fn = callable(f)
     if (!%%fast(a)) return mapOdd(a, n, fn, t)
-    const out: any[] = n < 33 ? [] : %%newList(n)
+    const out: any[] = n < 33 ? [] : %%newList(n, true)
     for (let i = 0; i < n; i++) { const v = a[i]; if (v !== U || i in a) out[i] = t === U ? f(v, i, a) : f.call(t, v, i, a); else out.length = i + 1 }
     return out
   },
@@ -308,7 +308,7 @@ const cutOf = Array.prototype.slice
     for (; count > 0; count--, from += step, to += step) if (from in a) a[to] = a[from]; else delete a[to]
     return a
   },
-  toReversed() { const a = %%obj(this), n = %%long(a); if (!%%fast(a)) return flip.call(copyOf(a, n)); const out: any[] = n < 33 ? [] : %%newList(n); for (let i = n - 1; i >= 0; i--) out.push(a[i]); return out },
+  toReversed() { const a = %%obj(this), n = %%long(a); if (!%%fast(a)) return flip.call(copyOf(a, n)); const out: any[] = n < 33 ? [] : %%newList(n, true); for (let i = n - 1; i >= 0; i--) out.push(a[i]); return out },
   toSorted(f) {
     if (f !== U && typeof f !== "function") throw new TypeError(`The comparison function must be either a function or undefined [${%%short(f)}]`)
     const a = copyOf(%%obj(this)); sortInPlace(a, f); return a

@@ -1221,9 +1221,10 @@ fn n_String_prototype_concat(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { 
     .Str(s)
 }
 
-/// `%newList(n)`: an empty array with room for so many.
+/// `%newList(n, full)`: an empty array with room for so many. Whoever puts something there is charged for it, so there is nothing to
+/// charge now if all of it will be used.
 fn n_X_newList(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
     let n = if vm.arg(a, 0) is .Num(n) && n >= 0.0 && n <= 100000.0 { n.to_u64() } else { 0 }
-    vm.h.debt += n * 16
+    if !(vm.arg(a, 1) is .Bool(true)) { vm.h.debt += n * 8 }
     vm.array(vm.h.room(n))
 }
