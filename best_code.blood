@@ -3,6 +3,8 @@ namespace vein
 
 /// How often a loop may be left without need until nobody goes in any more.
 const TOO_OFTEN: u32 = 100
+/// What the count of such a loop is set to once it was asked for a better one.
+const ASKED: u32 = 0x4000_0000
 /// How often it may be left for something that was not known when it was made.
 const FEW: u32 = 8
 /// Up to how many instructions a function has what is no loop in it made better, too.
@@ -109,8 +111,12 @@ fn Comper.hook(mut j: Comper, k: u32, n: u64) {
     j.hooks.push((k, at, to))
     j.s.land(over)
     // The first time it asks for better code; after that it goes on without.
-    let done = j.s.jcc(CC_NE)
-    j.counted(0xff, 0, count, 0)
+    // It may have been left twice since somebody came by here.
+    j.counted(0x81, 7, count, 4)
+    j.s.d(ASKED)
+    let done = j.s.jcc(CC_AE)
+    j.counted(0xc7, 0, count, 4)
+    j.s.d(ASKED)
     j.s.put32(RBX, AGAIN, j.within[0].fun + 1)
     j.s.put32(RBX, AGAIN + 4, 1)
     j.leave(j.start + k)

@@ -452,6 +452,10 @@ fn Comper.lives(j: Comper, p: Prog, fun: u32) -> Lives {
             if m & W_A != 0 && !(i.op is .IterNext && bits[(i.c - j.start).to_u64() * words + i.a.to_u64() / 64] >> (i.a & 63) & 1 != 0) { now[i.a.to_u64() / 64] &= ~(1u64 << (i.a & 63)) }
             if m & W_PAIR != 0 { now[(i.a + 1).to_u64() / 64] &= ~(1u64 << (i.a + 1 & 63)) }
             if m & R_PAIR != 0 { put_bit(mut now, i.a + 1) }
+            // The arguments that a function put in was not given come from nowhere.
+            if i.op is .Call | .CallArr | .New && j.begins[k] != NONE {
+                for x in (if i.op is .CallArr { 0 } else { i.c })..j.within[j.begins[k].to_u64()].params { now[(i.b + 2 + x).to_u64() / 64] &= ~(1u64 << (i.b + 2 + x & 63)) }
+            }
             // The list of names, too: what layout they are of.
             if i.op is .StillIn { put_bit(mut now, i.b - 2) }
             if m & R_A != 0 { put_bit(mut now, i.a) }

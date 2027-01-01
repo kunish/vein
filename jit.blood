@@ -2197,14 +2197,21 @@ fn Vm.learn_flaws(mut vm: Vm, fun: u32) needs { Host } {
     }
 }
 
+/// The frame of a function that is under way, or the last one if it is not: what was put into it may have frames by now.
+fn Vm.running(vm: Vm, fun: u32) -> u64 {
+    let top = vm.frames.len() - 1
+    let at = top
+    while at != 0 && vm.frames[at].fun != fun && top - at < 8 { at -= 1 }
+    if vm.frames[at].fun == fun { at } else { top }
+}
+
 /// Compiles the running function anew because a loop in it was left too often.
 @inline(never)
 fn Vm.jit_loops(mut vm: Vm, p: Prog) needs { Host } {
     let fun = (vm.jit.again & 0xffff_ffff).to_u32() - 1
     vm.jit.again = 0
     // The loop may be in a function that was put in, and have a frame of its own by now.
-    let at = vm.frames.len() - 1
-    while at != 0 && vm.frames[at].fun != fun && vm.frames.len() - at < 8 { at -= 1 }
+    let at = vm.running(fun)
     let me = vm.frames[at].me
     let done = vm.redone.get(fun) ?? 0
     if done >= 8 || vm.frames[at].fun != fun || !vm.better(fun) { return }
@@ -2212,6 +2219,8 @@ fn Vm.jit_loops(mut vm: Vm, p: Prog) needs { Host } {
     let n = vm.heat[fun.to_u64()]
     vm.jit_fun(p, fun, if Host.peek(vm.jit.land + COUNTS + WHOSE + fun.to_u64() * 4, 4) == me.to_u64() { 1 } else { 2 })
     vm.heat[fun.to_u64()] = n
+    // Whoever is above it was most likely put in, and would go on in the code that there was: now it is looked up.
+    for k in at + 1..vm.frames.len() { vm.frames[k].code = 0 }
 }
 
 /// Compiles the running function anew, with what the interpreter has seen since; the last time without guessing.
@@ -3115,8 +3124,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     vm.jit_room(p)
     let start = p.funs[f].start
     // The one it is for may have called another since.
-    let top = vm.frames.len() - 1
-    if top != 0 && vm.frames[top].fun != fun && vm.frames[top - 1].fun == fun { top -= 1 }
+    let top = vm.running(fun)
     let me = vm.frames[top].me
     let mine = me != NONE && vm.frames[top].fun == fun && vm.plain_fun(me)
     // A generator that a loop asks goes on without looking whether there is room for all that would be put into it. The code of a module is
