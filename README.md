@@ -69,13 +69,13 @@ Best of three in milliseconds, start-up included, on a four-core Linux machine w
 
 | | vein | Node without JIT | Node |
 | --- | --- | --- | --- |
-| empty file | 3 | 21 | 20 |
-| closures | 29 | 73 | 45 |
-| fib | 35 | 193 | 45 |
-| nbody | 17 | 152 | 53 |
-| objects | 52 | 120 | 44 |
-| sieve | 21 | 221 | 45 |
-| strings | 43 | 69 | 57 |
+| empty file | 5 | 30 | 24 |
+| closures | 35 | 81 | 52 |
+| fib | 38 | 202 | 50 |
+| nbody | 18 | 172 | 65 |
+| objects | 64 | 131 | 52 |
+| sieve | 26 | 229 | 48 |
+| strings | 44 | 82 | 64 |
 
 These programs are short, and about 20 ms of each difference is start-up. The build of the release was tuned with a profile of these very programs, those in `cases`, the TypeScript compiler, and small programs with async functions, promises, strings and regular expressions (`pgo.sh`).
 
@@ -83,30 +83,30 @@ These programs are short, and about 20 ms of each difference is start-up. The bu
 
 | | first run | best of six |
 | --- | --- | --- |
-| times as long as Node, in the middle | 1.30 | 1.14 |
-| programs faster than Node | 16 of 46 | 16 of 46 |
+| times as long as Node, in the middle | 1.34 | 1.14 |
+| programs faster than Node | 14 of 46 | 13 of 46 |
 
-The ones far ahead are copying with `...`, closures, going through the characters of a string, exceptions, small buffers, async functions, set operations, writing JSON, generators, `for…in`, counting words in a map and methods of classes; others, like `split` and `join`, typed arrays and lists used as queues, are ahead by up to a tenth. The first two take next to no time because their objects are never needed, so none are made; a program that keeps what it makes gains much less. The furthest behind are promises (2.8 times), hashing and timers (2.6), paths (2.3), events (2.2), templates and linked lists (1.8). The version before took 1.32 and 1.31 times as long as Node, measured in turns with this one. They spend their time in the library, in many small calls and short loops, where the second compiler has little to say.
+The ones far ahead are copying with `...`, closures, going through the characters of a string, exceptions, small buffers, async functions, writing JSON, set operations, generators, counting words in a map, methods of classes and `for…in`; `split` with `join` is ahead by less than a tenth. The first two take next to no time because their objects are never needed, so none are made; a program that keeps what it makes gains much less. The furthest behind are promises and hashing (2.8 times), timers (2.5), paths (2.4), events (2.3), templates and sorting objects (1.8). The version before took 1.33 times as long as Node in its first run and 1.28 at its best, measured in turns with this one, five times each: what is new takes effect only after some rounds. These programs spend their time in the library, in many small calls and short loops, where the second compiler has little to say.
 
-`bench/small.sh` measures 249 single operations of the language and of Node's library. In the middle they take 1.83 times as long as in Node, the version before 1.96 times, measured in turns, the least of three runs; 36 are not slower than Node, 28 were. 52 got faster by more than a tenth and 13 slower. Most of those, like `setMonth`, `trim` and calling a `new Function`, showed it only among the others and not by themselves, and `Object.fromEntries` only in its first 30,000 calls; `JSON.stringify` of a text is about a tenth slower by itself too. The worst are `queueMicrotask` (9.8 times), a number's `toLocaleString`, `URLSearchParams`, `new Map` of a list (7 to 8) and `new URL` (6). An empty call takes 5 to 9 ns here among others, and 3 in Node. Some that changed much, in nanoseconds:
+`bench/small.sh` measures 249 single operations of the language and of Node's library. In the middle they take 1.83 times as long as in Node, the version before 1.96 times, measured in turns, the least of three runs; 36 are not slower than Node, 25 were. 54 got faster by more than a tenth and 13 slower. Of those looked at by themselves, `JSON.stringify` of a text (14%) and `encodeURIComponent` (10%) are really slower; `Array.from`, `Reflect.ownKeys`, `Math.imul` and the like showed it only among the others. The worst are `queueMicrotask` (8.8 times), `URLSearchParams`, `new Map` of a list and a number's `toLocaleString` (8), `util.isDeepStrictEqual` (6.1) and `new URL` (5.6). An empty call takes 5 to 9 ns here among others, and 3 in Node. Some that changed much, in nanoseconds:
 
 | | before | now | Node |
 | --- | --- | --- | --- |
-| `assert.ok` | 34 | 6.2 | 4.6 |
-| adding `BigInt`s | 40 | 10.1 | 10.0 |
-| `String` of a whole number | 28 | 13.2 | 10.2 |
-| `{ ...o }` | 39 | 16 | 18 |
+| `assert.ok` | 35 | 6.2 | 4.7 |
+| adding `BigInt`s | 40 | 10.1 | 10.5 |
+| `String` of a whole number | 28 | 13.4 | 10.2 |
+| `{ ...o }` | 37 | 16 | 18 |
 | `indexOf` of a list | 140 | 45 | 52 |
-| `Object.assign` | 129 | 55 | 48 |
+| `Object.assign` | 135 | 54 | 49 |
 | `search` of a string | 95 | 48 | 23 |
-| `match` of a string | 169 | 101 | 46 |
-| `new Uint8Array` of a list | 370 | 120 | 107 |
-| `concat` of lists | 289 | 137 | 123 |
-| `split` with a regular expression | 463 | 220 | 156 |
-| `Uint8Array.from` | 552 | 224 | 101 |
-| `JSON.stringify` of a small object | 686 | 249 | 258 |
-| `join` of a list | 880 | 506 | 696 |
-| `map` of a `Float64Array` | 1,455 | 924 | 1,102 |
+| `match` of a string | 175 | 103 | 47 |
+| `new Uint8Array` of a list | 384 | 120 | 110 |
+| `concat` of lists | 290 | 138 | 124 |
+| `split` with a regular expression | 469 | 215 | 155 |
+| `Uint8Array.from` | 591 | 231 | 100 |
+| `JSON.stringify` of a small object | 617 | 253 | 261 |
+| `join` of a list | 895 | 500 | 708 |
+| `map` of a `Float64Array` | 1,473 | 983 | 895 |
 
 Earlier versions won most where the library copied its data: `structuredClone` of a small object takes 382 ns (Node 1,000), `[...bytes]` 390 (1,200), `new URL` 763 (134), `encodeURIComponent` about 120 (88).
 
