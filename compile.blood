@@ -1,0 +1,1516 @@
+/// The tree to register code. Each function keeps variables and temporaries in one run of registers;
+/// variables that closures share live in cells instead.
+namespace vein
+
+@derive(Copy, Eq)
+enum Home { Reg, Cell, Up }
+
+@derive(Copy)
+struct Var {
+    atom: u32
+    reg: u32
+    home: Home
+    /// Uses before this position may find it uninitialised.
+    ready: u32
+    /// 1 for const, 2 for the name of a function expression.
+    fixed: u32
+    depth: u32
+    /// Its cell gets a value once, and never another one.
+    once: bool
+    /// A register with a function that may not be made yet.
+    late: bool
+    /// A register with the list of a rest parameter, that nobody else has seen unless `Keep` says so.
+    lent: bool
+    /// The same with a list a function returned, which only running it tells: which of `Unit.gifts`, or NO_INDEX.
+    gift: u32
+}
+
+/// What a jump out of a statement has to pass.
+struct Ctl {
+    kind: CtlKind
+    labels: Vec<u32>
+    breaks: Vec<u32>
+    continues: Vec<u32>
+    /// The iterator, or a finally block's completion registers.
+    reg: u32
+    /// Jumps to the finally block, and the exits it must carry on with.
+    entries: Vec<u32>
+    exits: Vec<Exit>
+    /// Stretches of code the handler must not cover.
+    gaps: Vec<(u32, u32)>
+}
+
+@derive(Copy, Eq)
+enum CtlKind {
+    /// Around and inside the iterator of a for-of: where `break` lands, and where `continue` does.
+    Each
+    Round
+    Loop
+    Switch
+    Label
+    Iter
+    AsyncIter
+    Finally
+    Region
+}
+
+@derive(Copy, Eq)
+enum Exit { Break(u32), Continue(u32), Return }
+
+struct Unit {
+    fun: u32
+    code: Vec<Ins>
+    pos: Vec<u32>
+    vars: Vec<Var>
+    /// Where the first `known` variables are, by name, when there are many.
+    places: Map<u32, u32>
+    known: u64
+    ups: Vec<(u32, u32)>
+    ctls: Vec<Ctl>
+    handlers: Vec<Handler>
+    spans: Vec<Span>
+    chains: Vec<Vec<u32>>
+    next: u32
+    most: u32
+    depth: u32
+    at: u32
+    marks: Vec<(u32, u32)>
+    seen: Vec<Seen>
+    flags: u32
+    slots: Vec<u32>
+    /// The first instruction of a statement takes its place from it: where that is, and the place.
+    fresh: (u32, u32)
+    /// The class whose constructor this is.
+    class: str
+    labels: Vec<u32>
+    /// The function in the tree this is compiled from.
+    tree: u64
+    /// The source a pattern is about to take apart, for its error messages.
+    from: (u32, u32)
+    /// Where the object for `arguments` is made and in which register, and what has asked for its length so far.
+    given: (u32, u32)
+    asked: Vec<u32>
+    /// The register with a list that is of no use any more when the function returns.
+    lent: u32
+    gifts: Vec<Gift>
+    /// How deep the block is whose own declarations are being compiled, or 0.
+    giving: u32
+}
+
+/// A constant that gets what a function returns, and is only looked at after that: the register that says whether it was made for it,
+/// and the instructions that are for nothing once something else is done with it.
+struct Gift { mark: u32, own: Vec<u32>, off: bool }
+
+struct Comp {
+    /// Whether the call about to be compiled is such a one, and where that was taken up.
+    asks: bool
+    asked: u32
+    /// The register with a new list about to be returned.
+    gives: u32
+    t: Tree
+    p: Prog
+    atoms: Atoms
+    us: Vec<Unit>
+    file: u32
+    enums: Map<u32, EnumValue>
+    /// Private names in force: as written, and the atom only this class has.
+    privs: Vec<(u32, u32)>
+    /// Whether the class whose constructor is being compiled has no fields to give its objects.
+    bare: bool
+    goal: Goal
+    /// `let`, `const` and classes at the top of a script, which every script sees.
+    lexs: Vec<(u32, u32)>
+    /// Where a script keeps the value of its last statement, or 0.
+    value: u32
+    /// How many objects around here may have any variable: `with`, and what `eval` adds to a function.
+    withs: u32
+    /// For code given to `eval` directly.
+    site: Option<EvalSite>
+    look: bool
+    open: bool
+    /// The unit, from 1, whose last place to stop is a literal standing alone: only worth one when nothing follows.
+    soft: u64
+    /// A register just taken for the expression about to be written, which nothing reads until then.
+    fresh: u32
+    /// Whether to count what runs; whether the statement to come ends its list; and the places where a count already begins.
+    tally: bool
+    /// This is the built-in library, which calls what `call` and `push` were at first, whatever a program did to them.
+    own: bool
+    tail: bool
+    /// For a list of statements, before which of them which declared functions are made, in order.
+    dues: Map<u32, Vec<(u32, u32)>>
+    claimed: Map<u32, bool>
+    /// Names for functions of the tree that have none.
+    guesses: Map<u32, u32>
+    /// Where the call is whose arguments are being written.
+    spread: u32
+}
+
+/// What `b` holds for the object with the variables that `eval` adds to a function.
+const VAR_SCOPE: u32 = 0x7661
+
+@derive(Copy)
+enum EnumValue { Num(f64), Str(u32) }
+
+const A_FIELDS: u32 = A_ACCESSOR
+
+/// Compiles one module into `prog` and returns its file number.
+pub fn compile(mut prog: Prog, mut atoms: Atoms, move tree: Tree, path: str, move src: str, how: How) -> u32 fails { SyntaxFault } {
+    let file = prog.files.len().to_u32()
+    let links: Vec<u32> = []
+    // An import only types mention may name something that does not exist at run time.
+    for k in 0..tree.imports.len() { tree.imports[k].used = tree.mentioned(tree.imports[k].local, 0, NO_INDEX) }
+    for i in tree.imports { links.push(i.local) }
+    for e in tree.exports {
+        if e.spec == 0 && !links.contains(e.local) { links.push(e.local) }
+    }
+    prog.files.push(File {
+        path: path.clone(), src, fun: 0, first: prog.funs.len().to_u32(), how: how.clone(), imports: tree.imports.clone(), exports: tree.exports.clone(), stars: tree.stars.clone()
+        requests: tree.requests.clone(), caller: "", links: links.clone(), has_await: tree.has_await, shown: "file://$path", line: 0, col: 0, attrs: std.mem.take(mut tree.attrs)
+    })
+    let tally = prog.counting && !how.trusted
+    let open = how.open || prog.watching && !how.trusted
+    prog.files[file.to_u64()].how.open = open
+    let c = Comp { t: tree, bare: false, dues: Map.new(), p: std.mem.replace(mut prog, Prog.new()), atoms: std.mem.replace(mut atoms, Atoms.empty()), us: [], file, enums: Map.new(), privs: if how.site is .Some(s) { s.privs.clone() } else { [] }, goal: how.goal, lexs: [], value: 0, withs: 0, site: how.site.clone(), look: how.look, open, soft: 0, fresh: NO_INDEX, tally, own: path == "vein:prelude", tail: false, claimed: Map.new(), guesses: Map.new(), spread: 0, asks: false, asked: NO_INDEX, gives: NO_INDEX }
+    // So that what a big file adds is not moved time and again.
+    let more = c.t.nodes.len()
+    if more > 20000 {
+        c.p.code.reserve(more)
+        c.p.pos.reserve(more)
+    }
+    let done = try c.module(links)
+    let Comp { p, atoms: used, .. } = move c
+    prog = move p
+    atoms = move used
+    match move done {
+        .Ok(f) => {
+            prog.files[file.to_u64()].fun = f
+            file
+        }
+        .Err(e) => fail e
+    }
+}
+
+// The code being written.
+
+@inline
+fn Comp.top(c: Comp) -> u64 { c.us.len() - 1 }
+
+fn Comp.emit(mut c: Comp, op: Op, a: u32, b: u32, d: u32) -> u32 {
+    let u = c.top()
+    c.us[u].code.push(Ins { op, a, b, c: d })
+    let at = c.us[u].at
+    c.us[u].pos.push(at)
+    (c.us[u].code.len() - 1).to_u32()
+}
+
+fn Comp.op(mut c: Comp, op: Op, a: u32, b: u32, d: u32) { let _ = c.emit(op, a, b, d) }
+
+fn Comp.here(c: Comp) -> u32 { c.us[c.top()].code.len().to_u32() }
+
+fn Comp.patch(mut c: Comp, jump: u32) {
+    let (u, h) = (c.top(), c.here())
+    c.us[u].code[jump.to_u64()].c = h
+}
+
+fn Comp.patch_all(mut c: Comp, jumps: Vec<u32>) { for j in jumps { c.patch(j) } }
+
+fn Comp.at(mut c: Comp, pos: u32) {
+    let u = c.top()
+    c.us[u].at = pos
+}
+
+fn Comp.reg(mut c: Comp) -> u32 { c.regs(1) }
+
+fn Comp.regs(mut c: Comp, n: u32) -> u32 {
+    let u = c.top()
+    let r = c.us[u].next
+    c.us[u].next += n
+    c.us[u].most = std.num.max(c.us[u].most, c.us[u].next)
+    r
+}
+
+fn Comp.mark(c: Comp) -> u32 { c.us[c.top()].next }
+
+fn Comp.free(mut c: Comp, to: u32) {
+    let u = c.top()
+    c.us[u].next = to
+}
+
+fn Comp.num(mut c: Comp, x: f64) -> u32 {
+    c.p.nums.push(x)
+    (c.p.nums.len() - 1).to_u32()
+}
+
+fn Comp.fail_at<T>(c: Comp, msg: str, pos: u32) -> T fails { SyntaxFault } { fail SyntaxFault { msg: msg.clone(), pos } }
+
+// Variables.
+
+fn Comp.declare(mut c: Comp, atom: u32, home: Home, ready: u32, fixed: u32) -> u32 {
+    let r = c.reg()
+    c.declare_in(atom, r, home, ready, fixed)
+    r
+}
+
+fn Comp.declare_in(mut c: Comp, atom: u32, reg: u32, home: Home, ready: u32, fixed: u32) {
+    let u = c.top()
+    let depth = c.us[u].depth
+    c.us[u].vars.push(Var { atom, reg, home, ready, fixed, depth, once: false, late: false, lent: false, gift: NO_INDEX })
+    if c.look {
+        let from = c.here()
+        c.us[u].seen.push(Seen { atom, reg, home: if home is .Reg { 0 } else if home is .Cell { 1 } else { 2 }, from, to: NO_INDEX, depth })
+    }
+}
+
+/// Notes that a statement begins here.
+fn Comp.stop(mut c: Comp, pos: u32) {
+    if !c.look { return }
+    let (u, h) = (c.top(), c.here())
+    if c.soft == u + 1 {
+        let _ = c.us[u].marks.pop() ?? (0, 0)
+        c.soft = 0
+    }
+    let n = c.us[u].marks.len()
+    if n != 0 && c.us[u].marks[n - 1].0 == h { c.us[u].marks[n - 1] = (h, pos) } else { c.us[u].marks.push((h, pos)) }
+}
+
+/// Notes a place to stop in the middle of a statement, unless there is one just here.
+fn Comp.stop_after(mut c: Comp, pos: u32) {
+    if !c.look { return }
+    let (u, h) = (c.top(), c.here())
+    let n = c.us[u].marks.len()
+    if n == 0 || c.us[u].marks[n - 1].0 != h { c.us[u].marks.push((h, pos)) }
+}
+
+/// A new count for a part of the source, or NO_INDEX when nobody counts.
+fn Comp.slot(mut c: Comp, start: u32, end: u32) -> u32 {
+    if !c.tally { return NO_INDEX }
+    c.p.slots.push(Slot { fun: NO_INDEX, start, end, count: 0 })
+    let i = (c.p.slots.len() - 1).to_u32()
+    let u = c.top()
+    c.us[u].slots.push(i)
+    i
+}
+
+fn Comp.count(mut c: Comp, slot: u32) { if slot != NO_INDEX { c.op(.Count, slot, 0, 0) } }
+
+/// Counts what follows `pos`, unless something further out does already.
+fn Comp.after(mut c: Comp, pos: u32) -> u32 {
+    if !c.claim(pos) { return NO_INDEX }
+    c.slot(pos, NO_INDEX)
+}
+
+fn Comp.claim(mut c: Comp, pos: u32) -> bool {
+    if !c.tally || (c.claimed.lookup(pos) is .Some(_)) { return false }
+    c.claimed.insert(pos, true)
+    true
+}
+
+/// Where the next word or sign after `at` stands, past white space, comments and closing parentheses.
+fn Comp.seek(c: Comp, at: u32) -> u32 { if c.tally { c.sign_after(at) } else { at } }
+
+fn Comp.sign_after(c: Comp, at: u32) -> u32 {
+    let f = c.file.to_u64()
+    let len = c.p.files[f].src.len()
+    let i = at.to_u64()
+    while i < len {
+        let x = c.p.files[f].src.byte(i)
+        if x == '/' && i + 1 < len && c.p.files[f].src.byte(i + 1) == '/' {
+            while i < len && c.p.files[f].src.byte(i) != '\n' { i += 1 }
+        } else if x == '/' && i + 1 < len && c.p.files[f].src.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < len && !(c.p.files[f].src.byte(i) == '*' && c.p.files[f].src.byte(i + 1) == '/') { i += 1 }
+            i += 2
+        } else if x == ' ' || x == ')' || x >= 9 && x <= 13 { i += 1 } else { break }
+    }
+    i.to_u32()
+}
+
+/// Behind the semicolon that follows `at`, if one does.
+fn Comp.past(c: Comp, at: u32) -> u32 {
+    if !c.tally { return at }
+    let i = c.seek(at)
+    let f = c.file.to_u64()
+    let len = c.p.files[f].src.len()
+    if i.to_u64() < len && c.p.files[f].src.byte(i.to_u64()) == ';' { i + 1 } else { at }
+}
+
+fn Unit.find(mut u: Unit, atom: u32) -> Option<Var> {
+    let i = u.vars.len()
+    if i > u.known + 64 {
+        for k in u.known..i { u.places.insert(u.vars[k].atom, k.to_u32()) }
+        u.known = i
+    }
+    while i != u.known {
+        i -= 1
+        if u.vars[i].atom == atom { return .Some(u.vars[i]) }
+    }
+    if u.known == 0 { return .None }
+    if u.places.lookup(atom) is .Some(k) { .Some(u.vars[k.to_u64()]) } else { .None }
+}
+
+/// Finds a variable from the current function outwards. One that belongs to an enclosing function becomes a capture.
+fn Comp.resolve(mut c: Comp, atom: u32) -> Option<Var> { c.resolve_in(c.top(), atom) }
+
+fn Comp.resolve_in(mut c: Comp, u: u64, atom: u32) -> Option<Var> {
+    if c.us[u].find(atom) is .Some(v) { return .Some(v) }
+    if u == 0 || (c.us[u].flags & FN_ARROW == 0 && (atom == A_THIS || atom == A_NEWT || atom == A_HOME || atom == A_SELF || atom == A_ARGUMENTS)) { return .None }
+    let outer = c.resolve_in(u - 1, atom) ?? return .None
+    let source = c.taken_from(u, outer)
+    let at: u32 = NO_INDEX
+    for i in 0..c.us[u].ups.len() { if c.us[u].ups[i].1 == source { at = i.to_u32() } }
+    if at == NO_INDEX {
+        at = c.us[u].ups.len().to_u32()
+        c.us[u].ups.push((atom, source))
+    }
+    .Some(Var { atom, reg: at, home: .Up, ready: outer.ready, fixed: outer.fixed, depth: 0, once: outer.once, late: false, lent: false, gift: NO_INDEX })
+}
+
+/// What a function `u` writes down of a variable of the one around it.
+fn Comp.taken_from(c: Comp, u: u64, outer: Var) -> u32 {
+    let from = match outer.home {
+        .Up => outer.reg | c.us[u - 1].ups[outer.reg.to_u64()].1 & UP_VALUE
+        .Reg => outer.reg | UP_LOCAL | UP_VALUE
+        .Cell => outer.reg | UP_LOCAL
+    }
+    from | (if outer.once { UP_ONCE } else { 0 })
+}
+
+/// Makes a variable of the function `owner` usable in function `u`.
+fn Comp.reach(mut c: Comp, u: u64, owner: u64, v: Var) -> Var {
+    if u == owner { return v }
+    let outer = c.reach(u - 1, owner, v)
+    let source = c.taken_from(u, outer)
+    for i in 0..c.us[u].ups.len() { if c.us[u].ups[i].1 == source { return Var { atom: v.atom, reg: i.to_u32(), home: .Up, ready: v.ready, fixed: v.fixed, depth: 0, once: outer.once, late: false, lent: false, gift: NO_INDEX } } }
+    c.us[u].ups.push((v.atom, source))
+    Var { atom: v.atom, reg: (c.us[u].ups.len() - 1).to_u32(), home: .Up, ready: v.ready, fixed: v.fixed, depth: 0, once: outer.once, late: false, lent: false, gift: NO_INDEX }
+}
+
+/// The objects to ask for a variable before its own place counts, innermost first.
+fn Comp.objects(mut c: Comp, atom: u32) -> Vec<Var> {
+    let out: Vec<Var> = []
+    if c.withs == 0 || atom == A_THIS || atom == A_NEWT || atom == A_HOME || atom == A_SELF || atom == A_FIELDS || atom == A_WITH || atom == A_VARS { return out }
+    let top = c.top()
+    let u = top + 1
+    while u != 0 {
+        u -= 1
+        let i = c.us[u].vars.len()
+        while i != 0 {
+            i -= 1
+            let v = c.us[u].vars[i]
+            if v.atom == atom { return out }
+            if v.atom == A_WITH || v.atom == A_VARS { out.push(c.reach(top, u, v)) }
+        }
+    }
+    out
+}
+
+/// The variable of the running function that a name surely means.
+fn Comp.local(mut c: Comp, atom: u32) -> Option<Var> {
+    if c.withs != 0 && c.objects(atom).len() != 0 { return .None }
+    c.us[c.top()].find(atom)
+}
+
+fn Comp.unknown(mut c: Comp, atom: u32) -> bool { c.resolve(atom) is .None && c.objects(atom).len() == 0 }
+
+/// Finds out while running which object has a variable: a register with that object or undefined, or 0 when none can.
+fn Comp.base(mut c: Comp, atom: u32) -> u32 {
+    let l = c.objects(atom)
+    if l.len() == 0 { return 0 }
+    let r = c.regs(2)
+    c.op(.Undef, r, 0, 0)
+    let ends: Vec<u32> = []
+    for v in l {
+        c.op(match v.home {
+            .Reg => .Mov
+            .Cell => .GetCell
+            .Up => .GetUp
+        }, r + 1, v.reg, v.atom)
+        c.op(.HasBind, r, r + 1, atom)
+        ends.push(c.emit(.JNotUndef, r, 0, 0))
+    }
+    c.patch_all(ends)
+    r
+}
+
+/// Reads a variable into `dst`.
+fn Comp.load(mut c: Comp, atom: u32, dst: u32, pos: u32) {
+    if c.withs != 0 {
+        let keep = c.mark()
+        let b = c.base(atom)
+        c.load_at(atom, b, dst, pos)
+        c.free(keep)
+    } else { c.load_own(atom, dst, pos) }
+}
+
+fn Comp.load_at(mut c: Comp, atom: u32, b: u32, dst: u32, pos: u32) {
+    if b == 0 { return c.load_own(atom, dst, pos) }
+    let own = c.emit(.JUndef, b, 0, 0)
+    c.op(.Get, dst, b, atom)
+    let done = c.emit(.Jmp, 0, 0, 0)
+    c.patch(own)
+    c.load_own(atom, dst, pos)
+    c.patch(done)
+}
+
+fn Comp.store_at(mut c: Comp, atom: u32, b: u32, src: u32, pos: u32, first: bool) {
+    if b == 0 { return c.store_own(atom, src, pos, first) }
+    let own = c.emit(.JUndef, b, 0, 0)
+    c.op(.Set, b, atom, src)
+    let done = c.emit(.Jmp, 0, 0, 0)
+    c.patch(own)
+    c.store_own(atom, src, pos, first)
+    c.patch(done)
+}
+
+/// What code given to `eval` here will see.
+fn Comp.eval_site(mut c: Comp) -> u32 {
+    let vars: Vec<(u32, u32, u32)> = []
+    let seen: Set<u32> = []
+    let top = c.top()
+    let u = top + 1
+    let host: Option<FunKind> = .None
+    while u != 0 {
+        u -= 1
+        let i = c.us[u].vars.len()
+        while i != 0 {
+            i -= 1
+            let v = c.us[u].vars[i]
+            let object = v.atom == A_WITH || v.atom == A_VARS
+            if v.home is .Reg || !object && seen.contains(v.atom) { continue }
+            if host is .Some(_) && u != 0 && (v.atom == A_THIS || v.atom == A_NEWT || v.atom == A_HOME || v.atom == A_SELF || v.atom == A_ARGUMENTS) { continue }
+            seen.insert(v.atom)
+            let x = c.reach(top, u, v)
+            let lexical = v.ready != 0 && v.ready != NO_INDEX || v.depth == NO_INDEX
+            vars.push((v.atom, if x.home is .Up { x.reg } else { x.reg | UP_LOCAL }, v.fixed | if lexical { 4 } else { 0 }))
+        }
+        if host is .None && c.us[u].flags & FN_ARROW == 0 {
+            host = .Some(if u == 0 { if c.site is .Some(s) { s.host } else if c.goal is .Body { .Normal } else { .Module } } else { c.t.funs[c.us[u].fun.to_u64()].kind })
+        }
+    }
+    vars.reverse()
+    c.p.sites.push(EvalSite { vars, privs: c.privs.clone(), strict: c.us[top].flags & FN_SLOPPY == 0, host: host ?? .Module })
+    (c.p.sites.len() - 1).to_u32()
+}
+
+/// A `var` or a function that code given to `eval` declares: it belongs to the function around the call.
+fn Comp.eval_var(mut c: Comp, atom: u32, pos: u32) fails { SyntaxFault } {
+    let i = c.us[0].vars.len()
+    while i != 0 {
+        i -= 1
+        let v = c.us[0].vars[i]
+        if v.atom == atom {
+            if v.depth == NO_INDEX { return c.fail_at("Identifier '${c.atoms.names[atom.to_u64()]}' has already been declared", pos)? }
+            return
+        }
+        if v.atom == A_VARS {
+            let r = c.reg()
+            c.op(.GetUp, r, v.reg, A_VARS)
+            c.op(.DeclIn, r, atom, 0)
+            c.free(r)
+            return
+        }
+    }
+    c.op(.DeclVar, atom, if c.goal is .Eval { 1 } else { 0 }, 0)
+}
+
+/// Whether what function `fun` declares belongs to whatever is around the source.
+fn Comp.shares(c: Comp, fun: u32) -> bool { fun == 0 && (c.goal is .Script || c.goal is .Eval && c.t.funs[0].sloppy) }
+
+fn Comp.load_own(mut c: Comp, atom: u32, dst: u32, pos: u32) {
+    match c.resolve(atom) {
+        .None => c.op(.GetGlobal, dst, atom, 0)
+        .Some(v) => match v.home {
+            .Reg => {
+                if pos < v.ready { c.op(.CheckHole, v.reg, atom, 0) }
+                if v.late { c.op(.Wake, v.reg, 0, 0) }
+                if v.lent { c.keep_lent(v) }
+                if v.reg != dst { c.op(.Mov, dst, v.reg, 0) }
+            }
+            .Cell => c.op(.GetCell, dst, v.reg, atom)
+            .Up => c.op(.GetUp, dst, v.reg, atom)
+        }
+    }
+}
+
+/// Stores into a variable; `first` when this is its declaration.
+fn Comp.store(mut c: Comp, atom: u32, src: u32, pos: u32, first: bool) {
+    if c.withs != 0 && !first {
+        let keep = c.mark()
+        let b = c.base(atom)
+        c.store_at(atom, b, src, pos, first)
+        c.free(keep)
+    } else { c.store_own(atom, src, pos, first) }
+}
+
+fn Comp.store_own(mut c: Comp, atom: u32, src: u32, pos: u32, first: bool) {
+    let v = match c.resolve(atom) {
+        .None => {
+            let sloppy: u32 = if c.us[c.top()].flags & FN_SLOPPY != 0 { 1 } else { 0 }
+            for (a, _) in c.lexs { if first && a == atom && c.top() == 0 { sloppy = 2 } }
+            if sloppy == 2 { c.op(.InitLex, atom, src, 0) } else { c.op(.SetGlobal, atom, src, sloppy) }
+            return
+        }
+        .Some(v) => v
+    }
+    if v.fixed != 0 && !first {
+        if v.home is .Reg && pos < v.ready { c.op(.CheckHole, v.reg, atom, 0) }
+        // Without strict mode a function expression's own name quietly keeps its value.
+        if v.fixed == 2 && c.us[c.top()].flags & FN_SLOPPY != 0 { return }
+        c.op(.ConstErr, 0, atom, 0)
+        return
+    }
+    match v.home {
+        .Reg => {
+            if !first && pos < v.ready { c.op(.CheckHole, v.reg, atom, 0) }
+            if v.reg != src { c.op(.Mov, v.reg, src, 0) }
+        }
+        .Cell => c.op(if first { .InitCell } else { .SetCell }, v.reg, src, atom)
+        .Up => c.op(if first { .InitUp } else { .SetUp }, v.reg, src, atom)
+    }
+}
+
+@derive(Copy)
+struct Scope { vars: u64, next: u32 }
+
+fn Comp.open(mut c: Comp) -> Scope {
+    let u = c.top()
+    c.us[u].depth += 1
+    Scope { vars: c.us[u].vars.len(), next: c.us[u].next }
+}
+
+fn Comp.shut(mut c: Comp, s: Scope) {
+    let u = c.top()
+    if c.look {
+        let (h, d) = (c.here(), c.us[u].depth)
+        for i in 0..c.us[u].seen.len() { if c.us[u].seen[i].to == NO_INDEX && c.us[u].seen[i].depth >= d { c.us[u].seen[i].to = h } }
+    }
+    c.us[u].depth -= 1
+    c.us[u].vars.truncate(s.vars)
+    if c.us[u].known > s.vars {
+        c.us[u].known = 0
+        c.us[u].places = Map.new()
+    }
+    c.us[u].next = s.next
+}
+
+fn Comp.pattern_names(c: Comp, n: u32, mut out: Vec<(u32, u32)>) {
+    let t = c.t.node(n)
+    match t.k {
+        .Ident => out.push((t.a, t.pos))
+        .Assign | .Prop => c.pattern_names(t.b, mut out)
+        .Spread => c.pattern_names(t.a, mut out)
+        .Array | .Object => for i in 0..c.t.len(t.a) {
+            let x = c.t.item(t.a, i)
+            if x != 0 { c.pattern_names(x, mut out) }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a variable has to live in a cell that functions inside share. Those that never change after `from` they get the value of.
+/// Must not depend on `look`: the code has to be the same then, or a debugger stops in the wrong places.
+fn Comp.boxed(c: Comp, atom: u32, fun: u32, from: u32, body: bool, start: u32, end: u32) -> bool {
+    c.t.captured(atom, fun, start, end) && (from == NO_INDEX || fun == 0 || c.withs != 0 || !c.t.steady(atom, fun, from, body, start, end))
+}
+
+/// Declares one lexical variable, initialised at `ready`, for a scope spanning `start` to `end`. Behind `from` it has its value for
+/// sure, or never gets one; NO_INDEX if nothing can be said.
+fn Comp.lexical(mut c: Comp, atom: u32, pos: u32, ready: u32, fixed: u32, from: u32, start: u32, end: u32) fails { SyntaxFault } {
+    let u = c.top()
+    let depth = c.us[u].depth
+    for v in c.us[u].vars {
+        if v.atom == atom && v.depth == depth { return c.fail_at("Identifier '${c.atoms.names[atom.to_u64()]}' has already been declared", pos)? }
+    }
+    if u == 0 && depth == 1 && c.goal is .Script {
+        for (a, _) in c.lexs { if a == atom { return c.fail_at("Identifier '${c.atoms.names[atom.to_u64()]}' has already been declared", pos)? } }
+        c.lexs.push((atom, fixed))
+        c.op(.DeclLex, atom, fixed, 0)
+        return
+    }
+    // The module's exports were declared as captures before anything else.
+    if u == 0 && depth == 1 && c.us[0].find(atom) is .Some(v) && v.home is .Up {
+        c.us[0].vars.push(Var { atom, reg: v.reg, home: .Up, ready, fixed, depth, once: false, late: false, lent: false, gift: NO_INDEX })
+        return
+    }
+    let fun = c.us[u].fun
+    if c.boxed(atom, fun, from, false, start, end) {
+        let r = c.declare(atom, .Cell, ready, fixed)
+        c.op(.Hole, r, 0, 0)
+        c.op(.NewCell, r, 0, 0)
+    } else {
+        let r = c.declare(atom, .Reg, ready, fixed)
+        if c.open || c.t.mentioned(atom, start, pos) || from != NO_INDEX && ready >= end || c.t.mentioned(atom, pos + 1, ready) { c.op(.Hole, r, 0, 0) }
+    }
+}
+
+/// Declares what a statement list declares and creates its functions. `late` marks a switch body, where any
+/// use may come before the declaration ran.
+fn Comp.hoist(mut c: Comp, list: u32, start: u32, end: u32, late: bool) fails { SyntaxFault } {
+    if !late { c.delay(list, start, end) }
+    for i in 0..c.t.len(list) { c.hoist_one(c.t.item(list, i), start, end, late)? }
+    let now: Vec<Node> = []
+    for i in 0..c.t.len(list) {
+        let n = c.t.node(c.t.item(list, i))
+        let s = if n.k is .NsExport { c.t.node(n.b) } else { n }
+        if s.k is .FuncDecl && c.t.funs[s.a.to_u64()].body != 0 && c.t.funs[s.a.to_u64()].due == 0 { now.push(s) }
+    }
+    c.make_decls(now, start, end)?
+}
+
+/// Makes declared functions. Of several most are not needed every time: those are only made when somebody asks for them.
+fn Comp.make_decls(mut c: Comp, list: Vec<Node>, start: u32, end: u32) fails { SyntaxFault } {
+    let homes: Vec<Var> = []
+    let taken: Set<u32> = []
+    if list.len() >= 3 && list.len() < 8000 && c.us[c.top()].most < 8000 && c.p.nests.len() < 0x3_0000 && c.withs == 0 && !c.p.counting && !(c.t.evals.len() != 0 && c.t.evals_in(start, end)) {
+        for s in list {
+            let v = c.local(c.t.funs[s.a.to_u64()].name) ?? break
+            if v.home is .Up || taken.contains(v.reg) || v.depth != c.us[c.top()].depth { break }
+            taken.insert(v.reg)
+            homes.push(v)
+        }
+    }
+    if homes.len() != list.len() || list.len() == 0 {
+        for s in list { c.make_decl(s)? }
+        return
+    }
+    let u = c.top()
+    let r = c.reg()
+    let funs: Vec<u32> = []
+    let caught: Set<u32> = []
+    for s in list {
+        let f = c.function(s.a)?
+        funs.push(f)
+        for from in c.p.funs[f.to_u64()].ups { if from & UP_LOCAL != 0 { caught.insert(from & UP_PLACE) } }
+    }
+    let regs: Vec<u32> = []
+    for x in caught.items_view() { regs.push(x) }
+    regs.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    let n = regs.len().to_u32() + 1
+    c.at(list[0].pos)
+    let row = c.p.nests.len().to_u32()
+    c.op(.Nest, r, row, 0)
+    c.p.nests.push(Nest { caught: regs, used: Vec.filled(funs.len(), 0u32), funs, times: 0 })
+    for j in 0..homes.len() {
+        let v = homes[j]
+        c.at(list[j].pos)
+        if v.home is .Cell {
+            let x = c.reg()
+            c.op(.Late, x, r, row << 14 | n + j.to_u32())
+            c.op(.InitCell, v.reg, x, v.atom)
+            c.free(x)
+        } else {
+            c.op(.Late, v.reg, r, row << 14 | n + j.to_u32())
+            for k in 0..c.us[u].vars.len() { if c.us[u].vars[k].atom == v.atom && c.us[u].vars[k].reg == v.reg { c.us[u].vars[k].late = true } }
+        }
+    }
+    c.free(r)
+}
+
+/// Makes a declared function.
+fn Comp.make_decl(mut c: Comp, s: Node) fails { SyntaxFault } {
+    let r = c.reg()
+    c.at(s.pos)
+    c.closure(s.a, r)?
+    c.store(c.t.funs[s.a.to_u64()].name, r, s.pos, !(c.withs != 0 && c.top() == 0 && c.us[0].depth == 1))
+    c.free(r)
+}
+
+/// Works out when the functions declared in a list of statements are made. Nobody can tell whether that is at the beginning or right
+/// before the first statement that mentions one, or mentions another one that does. Then a call that ends early makes none, and what is
+/// declared before can be handed to them as it is.
+fn Comp.delay(mut c: Comp, list: u32, start: u32, end: u32) {
+    let (u, n) = (c.top(), c.t.len(list).to_u64())
+    let fun = c.us[u].fun
+    let ends: Vec<u32> = []
+    let first = end
+    // The functions, by the number of their statement; for each statement which of them it is.
+    let (items, which): (Vec<u32>, Vec<u32>) = ([], [])
+    for i in 0..n {
+        let s = c.t.node(c.t.item(list, i.to_u32()))
+        if s.k is .NsExport || s.k is .Var && s.a >= 3 { return }
+        if i == 0 { first = s.pos }
+        ends.push(s.end)
+        if i != 0 && s.end < ends[i - 1] { return }
+        if s.k is .FuncDecl && c.t.funs[s.a.to_u64()].body != 0 {
+            which.push(items.len().to_u32())
+            items.push(i.to_u32())
+            c.t.funs[s.a.to_u64()].due = 0
+        } else { which.push(NO_INDEX) }
+    }
+    // Before a function in a block of sloppy code comes to its place, its name means another variable as well.
+    if c.open || items.len() == 0 || fun == 0 || c.withs != 0 || c.us[u].depth != 1 && c.us[u].flags & FN_SLOPPY != 0 { return }
+    if c.t.evals.len() != 0 && c.t.evals_in(start, end) { return }
+    let seen: Map<u32, u32> = Map.new()
+    let when: Vec<u32> = Vec.filled(items.len(), n.to_u32())
+    let uses: Vec<Vec<u32>> = []
+    for _ in items { uses.push([]) }
+    for j in 0..items.len() {
+        let name = c.t.funs[c.t.node(c.t.item(list, items[j])).a.to_u64()].name
+        if seen.lookup(name) is .Some(k) {
+            when[j] = 0
+            when[k.to_u64()] = 0
+        }
+        seen.insert(name, j.to_u32())
+        if c.us[u].find(name) is .Some(v) && v.depth == c.us[u].depth { when[j] = 0 }
+        for at in c.t.places(name, start, end) {
+            if at < first {
+                when[j] = 0
+                continue
+            }
+            let (lo, hi) = (0u64, n)
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if ends[mid] <= at { lo = mid + 1 } else { hi = mid }
+            }
+            if lo >= n { continue }
+            let k = which[lo]
+            if k == NO_INDEX { when[j] = std.num.min(when[j], lo.to_u32()) } else if k.to_u64() != j { uses[k.to_u64()].push(j.to_u32()) }
+        }
+    }
+    // What a function mentions has to be there when it is: from the earliest on, each is come to once.
+    let order: Vec<u64> = []
+    for j in 0..items.len() { order.push(when[j].to_u64() << 32 | j) }
+    order.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    let done: Vec<bool> = Vec.filled(items.len(), false)
+    for o in order {
+        let at = when[(o & 0xffff_ffff)]
+        let todo: Vec<u32> = [(o & 0xffff_ffff).to_u32()]
+        loop {
+            let k = todo.pop() ?? break
+            if done[k.to_u64()] { continue }
+            done[k.to_u64()] = true
+            when[k.to_u64()] = std.num.min(when[k.to_u64()], at)
+            for j in uses[k.to_u64()] { if !done[j.to_u64()] { todo.push(j) } }
+        }
+    }
+    let dues: Vec<(u32, u32)> = []
+    for j in 0..items.len() {
+        if when[j] == 0 { continue }
+        c.t.funs[c.t.node(c.t.item(list, items[j])).a.to_u64()].due = ends[(when[j] - 1).to_u64()] + 1
+        dues.push((when[j], c.t.item(list, items[j])))
+    }
+    if dues.len() == 0 { return }
+    dues.sort_by(|a, b| if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else if a == b { .Equal } else { .Greater })
+    c.dues.insert(list, move dues)
+}
+
+/// Notes that the variable just declared gets a value once, if it is given none but `own` times.
+fn Comp.settle(mut c: Comp, atom: u32, own: u32, start: u32, end: u32) {
+    let u = c.top()
+    let k = c.us[u].vars.len()
+    if k == 0 || c.withs != 0 || c.t.evals.len() != 0 && c.t.evals_in(start, end) { return }
+    let v = c.us[u].vars[k - 1]
+    if v.atom == atom && v.home is .Cell && c.t.writes_to(atom, start, end) == own { c.us[u].vars[k - 1].once = true }
+}
+
+fn Comp.hoist_one(mut c: Comp, item: u32, start: u32, end: u32, late: bool) fails { SyntaxFault } {
+    let n = c.t.node(item)
+    match n.k {
+        .NsExport => c.hoist_one(n.b, start, end, late)?
+        .Var if n.a != 0 => for i in 0..c.t.len(n.b) {
+            let d = c.t.node(c.t.item(n.b, i))
+            let names: Vec<(u32, u32)> = []
+            c.pattern_names(d.a, mut names)
+            for (atom, pos) in names {
+                c.lexical(atom, pos, if late { end } else { d.end }, if n.a >= 2 { 1 } else { 0 }, d.end, start, end)?
+                c.settle(atom, 0, start, end)
+                if c.t.node(d.a).k is .Ident { c.expect_gift(d, start, end) }
+            }
+        }
+        .ClassDecl => c.lexical(c.t.classes[n.a.to_u64()].name, n.pos, if late { end } else { n.end }, 0, n.end, start, end)?
+        .FuncDecl => {
+            let f = n.a.to_u64()
+            if c.t.funs[f].body == 0 { return }
+            let atom = c.t.funs[f].name
+            // At the top of a function a declaration may repeat an earlier one, a parameter or a var.
+            let u = c.top()
+            if u == 0 && c.us[u].depth == 1 && c.shares(0) {
+                c.eval_var(atom, n.pos)?
+                return
+            }
+            if c.us[u].depth == 1 && c.us[u].find(atom) is .Some(v) && v.depth == 1 { return }
+            // Sloppy code may declare the same function twice in a block.
+            if c.us[u].flags & FN_SLOPPY != 0 && c.us[u].find(atom) is .Some(v) && v.depth == c.us[u].depth { return }
+            if c.t.funs[f].due != 0 && c.t.steady_decl(atom, c.us[u].fun, n.a, start, end) {
+                let _ = c.declare(atom, .Reg, 0, 0)
+                return
+            }
+            c.lexical(atom, n.pos, 0, 0, NO_INDEX, start, end)?
+            c.settle(atom, 1, start, end)
+        }
+        .Enum | .Namespace => {
+            let u = c.top()
+            if c.us[u].find(n.a) is .Some(v) && v.depth == c.us[u].depth { return }
+            c.lexical(n.a, n.pos, 0, 0, NO_INDEX, start, end)?
+            let r = c.reg()
+            c.op(.Undef, r, 0, 0)
+            c.store(n.a, r, n.pos, true)
+            c.free(r)
+        }
+        _ => {}
+    }
+}
+
+// Functions.
+
+fn Comp.module(mut c: Comp, links: Vec<u32>) -> u32 fails { SyntaxFault } {
+    if c.goal is .Body { return c.function(1)? }
+    c.begin(0)
+    for i in 0..links.len() {
+        c.us[0].ups.push((links[i], i.to_u32()))
+        let imported = i < c.t.imports.len()
+        c.us[0].vars.push(Var { atom: links[i], reg: i.to_u32(), home: .Up, ready: 0, fixed: if imported { 1 } else { 0 }, depth: 0, once: false, late: false, lent: false, gift: NO_INDEX })
+    }
+    if c.site is .Some(s) {
+        for (atom, from, fixed) in s.vars {
+            c.us[0].vars.push(Var { atom, reg: c.us[0].ups.len().to_u32(), home: .Up, ready: 0, fixed: fixed & 3, depth: if fixed & 4 != 0 { NO_INDEX } else { 0 }, once: false, late: false, lent: false, gift: NO_INDEX })
+            c.us[0].ups.push((atom, from))
+            if atom == A_WITH || atom == A_VARS { c.withs += 1 }
+        }
+    }
+    c.finish(0)?
+}
+
+fn Comp.begin(mut c: Comp, fun: u32) {
+    let f = fun.to_u64()
+    let flags: u32 = 0
+    if c.t.funs[f].arrow { flags |= FN_ARROW }
+    if c.t.funs[f].is_async || (fun == 0 && c.t.has_await) { flags |= FN_ASYNC }
+    if c.t.funs[f].is_gen { flags |= FN_GEN }
+    if c.t.funs[f].sloppy { flags |= FN_SLOPPY }
+    match c.t.funs[f].kind {
+        .Method | .FieldInit | .Module | .Namespace => flags |= FN_METHOD
+        .Ctor => flags |= FN_CLASS
+        .DerivedCtor => flags |= FN_CLASS | FN_DERIVED
+        .Normal => {}
+    }
+    c.us.push(Unit { fun, code: [], pos: [], vars: [], places: Map.new(), known: 0, ups: [], ctls: [], handlers: [], spans: [], chains: [], next: 1, most: 1, depth: 0, at: c.t.funs[f].start, marks: [], seen: [], flags, slots: [], fresh: (NO_INDEX, 0), class: "", labels: [], tree: 0, from: (0, 0), given: (NO_INDEX, 0), asked: [], lent: NO_INDEX, gifts: [], giving: 0 })
+}
+
+/// Compiles a function's body and adds it to the program.
+fn Comp.function(mut c: Comp, fun: u32) -> u32 fails { SyntaxFault } {
+    c.begin(fun)
+    c.finish(fun)?
+}
+
+fn Comp.finish(mut c: Comp, fun: u32) -> u32 fails { SyntaxFault } {
+    let f = fun.to_u64()
+    let u = c.top()
+    let (start, end) = (c.t.funs[f].start, c.t.funs[f].end)
+    let flags = c.us[u].flags
+    let params = c.t.funs[f].params.clone()
+    let count = params.len().to_u32()
+    c.count(c.slot(NO_INDEX, if fun == 0 { c.p.files[c.file.to_u64()].src.len().to_u32() } else { end }))
+    // A class is as long as all it holds; its constructor is not.
+    if flags & FN_CLASS != 0 { let _ = c.slot(NO_INDEX - 1, start) }
+    if flags & FN_ASYNC != 0 && flags & FN_GEN == 0 { c.op(.AsyncStart, 0, 0, 0) }
+    // Registers 1 to n arrive filled with the arguments.
+    let _ = c.regs(count)
+    c.us[u].depth = 1
+    let withs = c.withs
+    let extra = fun != 0 && flags & FN_SLOPPY != 0 && c.t.has_eval(fun)
+    // Things only a rest parameter or `arguments` can see must be fetched before locals overwrite them.
+    let args = flags & FN_ARROW == 0 && fun != 0 && c.t.mentioned(A_ARGUMENTS, start, end)
+    if args {
+        let shared = c.boxed(A_ARGUMENTS, fun, 0, true, start, end)
+        let r = c.declare(A_ARGUMENTS, if shared { .Cell } else { .Reg }, 0, 0)
+        // The rest array is made by the same step: either one would overwrite what the other reads.
+        let last: Nk = if count > 0 { c.t.node(params[count.to_u64() - 1]).k } else { .Ident }
+        let plain = flags & FN_SLOPPY != 0
+        for i in 0..count { if !(c.t.node(params[i.to_u64()]).k is .Ident) { plain = false } }
+        let own: u32 = if plain { 0 } else { 2 }
+        if last is .Spread { c.op(.Args, r, count, own | 1) } else {
+            if !shared && !c.open && !(c.t.evals.len() != 0 && c.t.evals_in(start, end)) { c.us[u].given = (c.here(), r) }
+            c.op(.Args, r, 0, own)
+        }
+        if shared { c.op(.NewCell, r, 0, 0) }
+    }
+    let rest_reg: u32 = 0
+    let arity: u32 = 0
+    let counting = true
+    for i in 0..count {
+        let p = c.t.node(params[i.to_u64()])
+        if p.k is .Spread {
+            if !args { c.op(.Rest, i + 1, i, 0) }
+            rest_reg = i + 1
+        }
+        if !(p.k is .Ident | .Array | .Object) { counting = false }
+        if counting { arity += 1 }
+    }
+    let _ = rest_reg
+    if extra {
+        let r = c.reg()
+        c.op(.VarScope, r, 0, 0)
+        c.op(.NewCell, r, 0, 0)
+        if c.look { c.us[u].seen.push(Seen { atom: A_VARS, reg: r, home: 1, from: 0, to: NO_INDEX, depth: 0 }) }
+        let all: Vec<Var> = [Var { atom: A_VARS, reg: r, home: .Cell, ready: 0, fixed: 0, depth: 1, once: false, late: false, lent: false, gift: NO_INDEX }]
+        for v in c.us[u].vars { all.push(v) }
+        c.us[u].vars = all
+        c.withs += 1
+    }
+    if c.goal is .Script | .Eval && fun == 0 {
+        c.value = c.reg()
+        c.op(.Undef, c.value, 0, 0)
+    }
+    if flags & FN_ARROW == 0 {
+        // A script's own `this` is the global object, strict or not.
+        let outer = fun == 0 && (c.goal is .Script || c.goal is .Eval && c.site is .None)
+        if (outer || flags & FN_SLOPPY != 0) && c.t.mentioned(A_THIS, start, end) { c.op(.SelfThis, 0, 0, 0) }
+        c.receivers(fun, start, end)
+    }
+    // Plain names keep the register they came in; everything else is taken apart in order.
+    for i in 0..count {
+        let names: Vec<(u32, u32)> = []
+        c.pattern_names(params[i.to_u64()], mut names)
+        let p = c.t.node(params[i.to_u64()])
+        let whole = p.k is .Ident || (p.k is .Assign | .Spread && c.t.node(if p.k is .Assign { p.b } else { p.a }).k is .Ident)
+        for (atom, _) in names {
+            let shared = c.boxed(atom, fun, if p.k is .Ident | .Spread && whole { 0 } else { p.end }, true, start, end)
+            if whole && shared && p.k is .Assign {
+                // The argument stays where it came in until it is known whether the default counts.
+                let r = c.declare(atom, .Cell, 0, 0)
+                c.op(.Hole, r, 0, 0)
+                c.op(.NewCell, r, 0, 0)
+            } else if whole {
+                c.declare_in(atom, i + 1, if shared { .Cell } else { .Reg }, 0, 0)
+                if shared { c.op(.NewCell, i + 1, 0, 0) }
+                if p.k is .Spread && !args && !shared { c.lend(atom, fun, i + 1, start, end) }
+            } else {
+                let r = c.declare(atom, if shared { .Cell } else { .Reg }, 0, 0)
+                c.op(.Undef, r, 0, 0)
+                if shared { c.op(.NewCell, r, 0, 0) }
+            }
+        }
+    }
+    for i in 0..count {
+        let p = c.t.node(params[i.to_u64()])
+        c.at(p.pos)
+        match p.k {
+            .Assign => {
+                let j = c.emit(.JNotUndef, i + 1, 0, 0)
+                c.ex(p.c, i + 1)?
+                c.patch(j)
+                let target = c.t.node(p.b)
+                if target.k is .Ident {
+                    if c.us[u].find(target.a) is .Some(v) && v.home is .Cell { c.op(.InitCell, v.reg, i + 1, target.a) }
+                } else {
+                    c.assign_to(p.b, i + 1, true)?
+                }
+            }
+            .Spread => { if !(c.t.node(p.a).k is .Ident) { c.assign_to(p.a, i + 1, true)? } }
+            .Ident => {}
+            _ => c.assign_to(params[i.to_u64()], i + 1, true)?
+        }
+    }
+    // Those a statement of the function itself gives a value, which it comes to once.
+    let plain: Set<u32> = Set.new()
+    if fun != 0 && !c.t.funs[f].expr_body {
+        let list = c.t.node(c.t.funs[f].body).a
+        for i in 0..c.t.len(list) {
+            let s = c.t.node(c.t.item(list, i))
+            if s.k is .Var && s.a == 0 { for k in 0..c.t.len(s.b) {
+                let d = c.t.node(c.t.item(s.b, k))
+                if c.t.node(d.a).k is .Ident { plain.insert(c.t.node(d.a).a) }
+            } }
+        }
+    }
+    for atom in c.t.funs[f].vars.clone() {
+        if c.shares(fun) {
+            c.eval_var(atom, 0)?
+            continue
+        }
+        if c.us[u].find(atom) is .Some(v) && !(fun == 0 && c.site is .Some(_) && v.depth != 1) {
+            if v.home is .Up && fun == 0 {
+                let r = c.reg()
+                c.op(.Undef, r, 0, 0)
+                c.op(.InitUp, v.reg, r, 0)
+                c.us[0].vars.push(Var { atom, reg: v.reg, home: .Up, ready: 0, fixed: 0, depth: 1, once: false, late: false, lent: false, gift: NO_INDEX })
+            }
+            continue
+        }
+        let shared = c.t.captured(atom, fun, start, end)
+        let r = c.declare(atom, if shared { .Cell } else { .Reg }, 0, 0)
+        c.op(.Undef, r, 0, 0)
+        if shared { c.op(.NewCell, r, 0, 0) }
+        if plain.contains(atom) { c.settle(atom, 1, start, end) }
+    }
+    // A function expression can call itself by name, unless something inside takes the name.
+    let name = c.t.funs[f].name
+    if flags & (FN_ARROW | FN_METHOD | FN_CLASS) == 0 && c.t.funs[f].own && c.us[u].find(name) is .None && c.t.mentioned(name, start, end) && u != 0 {
+        let shared = c.boxed(name, fun, 0, true, start, end)
+        c.us[u].depth = 0
+        let r = c.declare(name, if shared { .Cell } else { .Reg }, 0, 2)
+        c.us[u].depth = 1
+        c.op(.Callee, r, 0, 0)
+        if shared { c.op(.NewCell, r, 0, 0) }
+    }
+    if flags & FN_GEN != 0 { c.op(.GenStart, 0, c.us[c.top()].next, 0) } else if flags & FN_ASYNC != 0 { c.op(.AsyncStart, 0, c.us[c.top()].next, 0) }
+    if flags & FN_CLASS != 0 && flags & FN_DERIVED == 0 { c.init_fields(0) }
+    c.us[u].tree = f
+    if flags & FN_DERIVED == 0 { c.init_props(0) }
+    let body = c.t.funs[f].body
+    if c.t.funs[f].kind is .Namespace {
+        // The namespace object arrives as the only argument.
+        let shared = c.t.captured(name, fun, start, end)
+        c.declare_in(name, 1, if shared { .Cell } else { .Reg }, 0, 0)
+        c.us[u].next = std.num.max(c.us[u].next, 2)
+        c.us[u].most = std.num.max(c.us[u].most, 2)
+        if shared { c.op(.NewCell, 1, 0, 0) }
+    }
+    if c.t.funs[f].expr_body {
+        c.stop(c.t.node(body).pos)
+        let r = c.rv(body)?
+        c.drop_lent()
+        if c.t.node(body).k is .Array && c.us[u].flags & (FN_ASYNC | FN_GEN) == 0 { c.op(.Gift, r, 0, 0) }
+        c.op(.Ret, r, 0, 0)
+    } else {
+        let list = c.t.node(body).a
+        c.hoist(list, start, end, false)?
+        if fun == 0 && c.goal is .Module { c.op(.Park, 0, 0, 0) }
+        c.statements(list)?
+        c.at(end)
+        if c.goal is .Script | .Eval && fun == 0 { c.op(.Ret, c.value, 0, 0) } else { c.fall_off(flags) }
+    }
+    c.withs = withs
+    // Whoever only wants to know how many arguments there are needs no object.
+    let (made, r) = c.us[u].given
+    if made != NO_INDEX && c.us[u].asked.len().to_u32() == c.t.mentions(A_ARGUMENTS, start, end) {
+        c.us[u].code[made.to_u64()] = Ins { op: .ArgCount, a: r, b: 0, c: 0 }
+        for at in c.us[u].asked.clone() { c.us[u].code[at.to_u64()] = Ins { op: .Mov, a: c.us[u].code[at.to_u64()].a, b: r, c: 0 } }
+    }
+    c.close_unit(fun, count, arity)
+}
+
+/// Notes that the list of a rest parameter can be had by the next call when this one is over, if nothing inside can get hold of it
+/// without being seen.
+fn Comp.lend(mut c: Comp, atom: u32, fun: u32, r: u32, start: u32, end: u32) {
+    let u = c.top()
+    if c.us[u].flags & (FN_ASYNC | FN_GEN | FN_DERIVED) != 0 || c.withs != 0 || c.open || c.t.writes_to(atom, start, end) != 0 || c.t.captured(atom, fun, start, end) { return }
+    c.us[u].vars[c.us[u].vars.len() - 1].lent = true
+    c.us[u].lent = r
+}
+
+/// The register with such a list, where it is only looked at.
+fn Comp.lent_in(mut c: Comp, id: u32) -> Option<u32> {
+    let n = c.t.node(id)
+    if n.k is .Ident && c.local(n.a) is .Some(v) && v.lent { return .Some(v.reg) }
+    .None
+}
+
+/// Somebody else is about to get it.
+fn Comp.keep_lent(mut c: Comp, v: Var) {
+    if v.gift == NO_INDEX { c.op(.Keep, v.reg, 0, 0) } else { c.us[c.top()].gifts[v.gift.to_u64()].off = true }
+}
+
+/// Notes that the constant just declared, which gets what a function returns, can be left to the next one that needs a list, as far as
+/// one can see from here.
+fn Comp.expect_gift(mut c: Comp, d: Node, start: u32, end: u32) {
+    let u = c.top()
+    if c.us[u].giving == 0 || c.us[u].giving != c.us[u].depth || c.us[u].flags & (FN_ASYNC | FN_GEN) != 0 || c.withs != 0 || c.open || d.b == 0 { return }
+    let (t, n) = (c.t.node(d.a), c.t.node(d.b))
+    if !(t.k is .Ident) || !(n.k is .Call) || n.c == 1 || c.t.node(n.a).k is .Super { return }
+    let k = c.us[u].vars.len() - 1
+    if c.us[u].vars[k].atom != t.a || !(c.us[u].vars[k].home is .Reg) || c.t.writes_to(t.a, start, end) != 0 || c.t.captured(t.a, c.us[u].fun, start, end) { return }
+    if c.t.evals.len() != 0 && c.t.evals_in(start, end) { return }
+    if !c.only_looked_at(t.a, t.pos, start, end) { return }
+    c.us[u].gifts.push(Gift { mark: c.reg(), own: [], off: false })
+    c.us[u].vars[k].lent = true
+    c.us[u].vars[k].gift = (c.us[u].gifts.len() - 1).to_u32()
+}
+
+/// Whether what follows a name everywhere but at `own` is an index or the length.
+fn Comp.only_looked_at(c: Comp, atom: u32, own: u32, start: u32, end: u32) -> bool {
+    let f = c.file.to_u64()
+    let (len, name) = (c.p.files[f].src.len(), c.atoms.names[atom.to_u64()].len())
+    let some = false
+    for pos in c.t.places(atom, start, end) {
+        if pos == own { continue }
+        let i = pos.to_u64() + name
+        if i + 8 >= len { return false }
+        if c.p.files[f].src.byte(i) != '[' {
+            let want = std.bytes.of_str(".length")
+            for k in 0..want.len() { if c.p.files[f].src.byte(i + k) != want[k] { return false } }
+        }
+        some = true
+    }
+    some
+}
+
+/// A block comes to its end: what it was given can go, and what was for nothing is taken back.
+fn Comp.leave_gifts(mut c: Comp, from: u64) {
+    let u = c.top()
+    for i in from..c.us[u].vars.len() {
+        let v = c.us[u].vars[i]
+        if v.gift == NO_INDEX { continue }
+        let g = v.gift.to_u64()
+        if c.us[u].gifts[g].off || c.us[u].gifts[g].own.len() == 0 {
+            for at in c.us[u].gifts[g].own.clone() { c.us[u].code[at.to_u64()] = Ins { op: .Nop, a: 0, b: 0, c: 0 } }
+        } else { c.op(.Leave, v.reg, c.us[u].gifts[g].mark, 0) }
+    }
+}
+
+/// The function is about to return.
+fn Comp.drop_lent(mut c: Comp) {
+    let r = c.us[c.top()].lent
+    if r != NO_INDEX { c.op(.Drop, r, 0, 0) }
+}
+
+/// Whether the program can come to where the code now ends.
+fn Comp.reached(c: Comp) -> bool {
+    let (u, h) = (c.top(), c.here())
+    let n = c.us[u].code.len()
+    if n == 0 || !(c.us[u].code[n - 1].op is .Ret | .RetUndef | .RetDerived | .Throw | .Jmp) { return true }
+    for i in c.us[u].code { if jumps(i.op) && i.c == h { return true } }
+    false
+}
+
+fn Comp.fall_off(mut c: Comp, flags: u32) {
+    let end = c.us[c.top()].at
+    let less: u32 = if c.top() == 0 { 2 } else { 1 }
+    if c.soft == c.top() + 1 { c.soft = 0 }
+    if c.look && c.reached() { c.stop(if end < less { 0 } else { end - less }) }
+    if flags & FN_DERIVED != 0 {
+        let r = c.regs(2)
+        c.op(.Undef, r, 0, 0)
+        c.load_this(r + 1)
+        c.op(.RetDerived, r, r + 1, 0)
+    } else {
+        c.drop_lent()
+        c.op(.RetUndef, 0, 0, 0)
+    }
+}
+
+/// Variables for `this`, `new.target`, the home object and the function itself, where an arrow inside needs them.
+fn Comp.receivers(mut c: Comp, fun: u32, start: u32, end: u32) {
+    let derived = c.us[c.top()].flags & FN_DERIVED != 0
+    if !derived && !c.boxed(A_THIS, fun, 0, true, start, end) { if c.t.captured(A_THIS, fun, start, end) { c.declare_in(A_THIS, 0, .Reg, 0, 0) } } else {
+        let r = c.declare(A_THIS, .Cell, if derived { NO_INDEX } else { 0 }, 0)
+        c.op(if derived { .Hole } else { .Mov }, r, 0, 0)
+        c.op(.NewCell, r, 0, 0)
+    }
+    let extras: [(u32, Op); 3] = [(A_NEWT, .NewTarget), (A_HOME, .Home), (A_SELF, .Callee)]
+    for (atom, op) in extras {
+        if !c.t.captured(atom, fun, start, end) { continue }
+        let shared = c.boxed(atom, fun, 0, true, start, end)
+        let r = c.declare(atom, if shared { .Cell } else { .Reg }, 0, 0)
+        c.op(op, r, 0, 0)
+        if shared { c.op(.NewCell, r, 0, 0) }
+    }
+}
+
+fn Comp.load_this(mut c: Comp, dst: u32) {
+    if c.resolve(A_THIS) is .Some(_) { c.load(A_THIS, dst, 0) } else if c.top() == 0 && c.goal is .Module { c.op(.Undef, dst, 0, 0) } else { c.op(.Mov, dst, 0, 0) }
+}
+
+fn Comp.load_extra(mut c: Comp, atom: u32, op: Op, dst: u32) {
+    if c.resolve(atom) is .Some(_) { c.load(atom, dst, 0) } else { c.op(op, dst, 0, 0) }
+}
+
+/// Runs the class's field initialisers on the object in register `this`, if it has any.
+fn Comp.init_fields(mut c: Comp, this: u32) {
+    if c.bare || c.resolve(A_FIELDS) is .None { return }
+    let r = c.regs(2)
+    c.load(A_FIELDS, r, NO_INDEX - 1)
+    c.op(.Mov, r + 1, this, 0)
+    let skip = c.emit(.JNullish, r, 0, 0)
+    c.op(.Call, r, r, 0)
+    c.patch(skip)
+    c.free(r)
+}
+
+/// `constructor(private x)`: puts the parameters on the object in register `this`.
+fn Comp.init_props(mut c: Comp, this: u32) {
+    for atom in c.t.funs[c.us[c.top()].tree].props.clone() {
+        let r = c.reg()
+        c.load(atom, r, NO_INDEX - 1)
+        c.op(.Def, this, atom, r)
+        c.free(r)
+    }
+}
+
+fn Comp.close_unit(mut c: Comp, fun: u32, params: u32, arity: u32) -> u32 {
+    let u = c.us.pop() ?? Unit { fun: 0, code: [], pos: [], vars: [], places: Map.new(), known: 0, ups: [], ctls: [], handlers: [], spans: [], chains: [], next: 0, most: 0, depth: 0, at: 0, marks: [], seen: [], flags: 0, slots: [], fresh: (NO_INDEX, 0), class: "", labels: [], tree: 0, from: (0, 0), given: (NO_INDEX, 0), asked: [], lent: NO_INDEX, gifts: [], giving: 0 }
+    let base = c.p.code.len().to_u32()
+    for i in 0..u.code.len() {
+        let x = u.code[i]
+        if jumps(x.op) { x.c += base }
+        c.p.code.push(x)
+        c.p.pos.push(u.pos[i])
+    }
+    let handlers: Vec<Handler> = []
+    for h in u.handlers { handlers.push(Handler { start: h.start + base, end: h.end + base, target: h.target + base, reg: h.reg, fin: h.fin }) }
+    for s in u.spans { c.p.spans.push(Span { ip: s.ip + base, start: s.start, end: s.end }) }
+    let ups: Vec<u32> = []
+    for (_, from) in u.ups { ups.push(from) }
+    if c.look {
+        let names: Vec<u32> = []
+        for (atom, _) in u.ups { names.push(atom) }
+        c.p.looks.push(Look { marks: u.marks.clone(), seen: u.seen.clone(), ups: names })
+    }
+    let f = fun.to_u64()
+    let (name, pos, end) = if fun == NO_INDEX { (A_EMPTY, u.at, u.at) } else { (c.t.funs[f].name, c.t.funs[f].start, c.t.funs[f].end) }
+    c.p.funs.push(FunCode { name: if name == A_EXPR { A_DEFAULT } else { name }, start: base, len: u.code.len().to_u32(), regs: u.most + 2, params, arity, flags: u.flags, file: c.file, pos, end, ups, handlers })
+    let made = (c.p.funs.len() - 1).to_u32()
+    for i in u.slots { c.p.slots[i.to_u64()].fun = made }
+    if c.guesses.lookup(fun) is .Some(g) { c.p.guesses.insert(made, g) }
+    if fun != NO_INDEX && name != A_EMPTY && c.t.funs[f].accessor != 0 && c.atoms.kinds[name.to_u64()] is .Text { c.p.guesses.insert(made, c.atoms.intern("${if c.t.funs[f].accessor == PF_GET { "get" } else { "set" }} ${c.atoms.names[name.to_u64()]}")) }
+    (c.p.funs.len() - 1).to_u32()
+}
+
+fn Comp.closure(mut c: Comp, fun: u32, dst: u32) fails { SyntaxFault } {
+    let f = c.function(fun)?
+    c.op(.Closure, dst, f, 0)
+}
+
+// Classes.
+
+fn Comp.class(mut c: Comp, n: u32, dst: u32) fails { SyntaxFault } {
+    let node = c.t.node(n)
+    let i = node.a.to_u64()
+    let (name, parent, ctor) = (c.t.classes[i].name, c.t.classes[i].parent, c.t.classes[i].ctor)
+    let (start, end) = (c.t.classes[i].start, c.t.classes[i].end)
+    let s = c.open()
+    let own = name != A_EMPTY && name != A_EXPR
+    if own { c.lexical(name, start, end, 1, NO_INDEX, start, end)? }
+    let fields = c.declare(A_FIELDS, .Cell, 0, 0)
+    c.op(.Undef, fields, 0, 0)
+    c.op(.NewCell, fields, 0, 0)
+    // Computed field names are worked out with the class and read when each object is made.
+    let members = c.t.classes[i].members.clone()
+    for m in members {
+        let p = c.t.node(m)
+        if p.c & PF_FIELD != 0 {
+            let r = c.declare(p.b, .Cell, 0, 0)
+            c.op(.Undef, r, 0, 0)
+            c.op(.NewCell, r, 0, 0)
+        }
+    }
+    let outside = c.privs.len()
+    let mark: u32 = NONE
+    for m in members { if c.t.node(m).c & (PF_PRIVATE | PF_METHOD | PF_STATIC) == PF_PRIVATE | PF_METHOD { mark = 0 } }
+    if mark == 0 {
+        mark = c.atoms.unique("#methods", .Private)
+        c.privs.push((A_HOME, mark))
+        let whose = if name != A_EMPTY && name != A_EXPR { c.atoms.names[name.to_u64()].clone() } else { "anonymous" }
+        c.p.brands.insert(mark, (name, "private methods of class $whose", NONE))
+    }
+    for atom in c.t.classes[i].privates.clone() {
+        let name = c.atoms.names[atom.to_u64()].clone()
+        let only = c.atoms.unique(name, .Private)
+        c.privs.push((atom, only))
+        // Methods are asked for by the class, not by their own name.
+        for m in c.t.classes[i].members.clone() {
+            let q = c.t.node(m)
+            if q.a == atom && q.c & PF_PRIVATE != 0 && q.c & PF_FIELD == 0 {
+                let own = c.t.classes[i].name
+                let known = own != A_EMPTY && own != A_EXPR
+                let title = if known { c.atoms.names[own.to_u64()].clone() } else { "" }
+                c.p.brands.insert(only, (own, if q.c & PF_STATIC != 0 { "class ${if known { title } else { "." }}" } else { "an instance of class ${if known { title } else { "anonymous" }}" }, if q.c & PF_STATIC != 0 { NONE } else { mark }))
+            }
+        }
+    }
+    let k = c.regs(2)
+    let base: u32 = NO_INDEX
+    if parent != 0 {
+        base = c.reg()
+        c.ex(parent, base)?
+    }
+    let was = c.bare
+    c.bare = c.t.classes[i].fields == NO_INDEX || c.t.funs[c.t.classes[i].fields.to_u64()].body == 0
+    let code = if ctor != NO_INDEX {
+        c.begin(ctor)
+        let u = c.top()
+        c.us[u].class = if own { c.atoms.names[name.to_u64()].clone() } else if node.b != 0 { c.atoms.names[node.b.to_u64()].clone() } else { "" }
+        c.finish(ctor)?
+    } else { c.default_ctor(parent != 0, start) }
+    c.bare = was
+    c.p.funs[code.to_u64()].name = if own { name } else if node.b != 0 { node.b } else if name == A_EXPR { A_DEFAULT } else { A_EMPTY }
+    c.p.funs[code.to_u64()].pos = start
+    c.p.funs[code.to_u64()].end = end
+    c.at(start)
+    c.op(.Class, k, code, base)
+    for m in members {
+        let p = c.t.node(m)
+        let r = c.regs(2)
+        if p.c & PF_COMPUTED != 0 {
+            c.ex(p.a, r)?
+            c.op(.ToKey, r, r, 0)
+        } else {
+            c.op(.Str, r, p.a, 0)
+        }
+        if p.c & PF_FIELD != 0 {
+            c.store(p.b, r, 0, true)
+        } else {
+            c.closure(c.t.node(p.b).a, r + 1)?
+            let target = if p.c & PF_STATIC != 0 { k } else { k + 1 }
+            // Private methods sit on the prototype under a key nothing else can name.
+            let hidden = if p.c & PF_PRIVATE != 0 { c.private(p.a, p.pos)? << 9 } else { 0 }
+            c.op(.DefMethod, target, r, p.c | hidden)
+        }
+        c.free(r)
+    }
+    if own { c.store(name, k, start, true) }
+    let (inst, stat) = (c.t.classes[i].fields, c.t.classes[i].statics)
+    if inst != NO_INDEX && c.t.funs[inst.to_u64()].body != 0 {
+        let r = c.reg()
+        c.closure(inst, r)?
+        c.initializer("<instance_members_initializer>", start, end)
+        c.op(.SetHome, r, k + 1, 0)
+        c.op(.InitCell, fields, r, 0)
+        c.free(r)
+    }
+    if stat != NO_INDEX && c.t.funs[stat.to_u64()].body != 0 {
+        let r = c.regs(2)
+        c.closure(stat, r)?
+        c.initializer("<static_initializer>", start, end)
+        c.op(.SetHome, r, k, 0)
+        c.op(.Mov, r + 1, k, 0)
+        c.op(.Call, r, r, 0)
+        c.free(r)
+    }
+    c.op(.Mov, dst, k, 0)
+    c.privs.truncate(outside)
+    c.shut(s)
+}
+
+/// Says what the function just made is: one that runs the parts of a class.
+fn Comp.initializer(mut c: Comp, name: str, start: u32, end: u32) {
+    let f = c.p.funs.len() - 1
+    c.p.funs[f].name = c.atoms.intern(name)
+    c.p.funs[f].end = end
+    let _ = start
+}
+
+/// Names the functions in the value `id` after the place it is put in, `path`.
+fn Comp.guess(mut c: Comp, id: u32, path: str, deep: bool) {
+    let n = c.t.node(id)
+    match n.k {
+        .Func => if deep && c.t.funs[n.a.to_u64()].name == A_EMPTY && c.guesses.lookup(n.a) is .None { c.guesses.insert(n.a, c.atoms.intern(path)) }
+        .Class => {
+            let k = c.t.classes[n.a.to_u64()]
+            if deep && k.name == A_EXPR && k.ctor != NO_INDEX { c.guesses.insert(k.ctor, c.atoms.intern(path)) }
+        }
+        .Cond => {
+            c.guess(n.b, path, true)
+            c.guess(n.c, path, true)
+        }
+        .And | .Or | .Coalesce => {
+            c.guess(n.a, path, true)
+            c.guess(n.b, path, true)
+        }
+        .Array => for i in 0..c.t.len(n.a) { if c.t.item(n.a, i) != 0 { c.guess(c.t.item(n.a, i), path, true) } }
+        .Seq => for i in 0..c.t.len(n.a) { c.guess(c.t.item(n.a, i), path, true) }
+        .Assign if n.a == 0 && c.t.node(n.b).k is .Member | .Index | .Private | .Ident => {
+            let own = c.path(n.b)
+            let all = if c.t.node(n.b).k is .Ident || path == "" || !deep && !path.contains(".") { own } else if own == "" { path.clone() } else { "$path.$own" }
+            c.guess(n.c, all, !(c.t.node(n.b).k is .Ident))
+        }
+        .Object => for i in 0..c.t.len(n.a) {
+            let m = c.t.node(c.t.item(n.a, i))
+            if m.k is .Prop && m.c & (PF_COMPUTED | PF_METHOD | PF_GET | PF_SET) == PF_COMPUTED | PF_METHOD { c.guess(m.b, path, true) }
+            if !(m.k is .Prop) || m.c & (PF_COMPUTED | PF_SHORT | PF_GET | PF_SET) != 0 || !c.nameless(m.b) { continue }
+            let key = c.atoms.names[m.a.to_u64()].clone()
+            c.guess(m.b, "$path.$key", false)
+        }
+        _ => {}
+    }
+}
+
+/// Whether a value can have a function in it that should be named after where it goes.
+fn Comp.nameless(c: Comp, id: u32) -> bool {
+    // V8 does not keep these for the library.
+    if c.p.files[c.file.to_u64()].path.starts_with("node:") { return false }
+    let k = c.t.node(id).k
+    k is .Func | .Class | .Object | .Cond | .And | .Or | .Coalesce | .Array | .Seq | .Assign
+}
+
+/// How V8 would call a place: its names with dots between.
+fn Comp.path(c: Comp, id: u32) -> str {
+    let n = c.t.node(id)
+    match n.k {
+        .Ident => c.atoms.names[n.a.to_u64()].clone()
+        .Member | .Private | .Index => {
+            let left = c.path(n.a)
+            let own = if !(n.k is .Index) { c.atoms.names[n.b.to_u64()].clone() } else if c.t.node(n.b).k is .Str { c.atoms.names[c.t.node(n.b).a.to_u64()].clone() } else { "<computed>" }
+            if own == "prototype" { left } else if left == "" { own } else { "$left.$own" }
+        }
+        .Call => c.path(n.a)
+        _ => ""
+    }
+}
+
+/// `f.g(() => …, { key: … })`: V8 comes to name the function `f.g.key`, after what it read before it named something.
+fn Comp.after_call(mut c: Comp, n: Node) {
+    let first = c.t.len(n.b)
+    for i in 0..c.t.len(n.b) {
+        let m = c.t.node(c.t.item(n.b, i))
+        if m.k is .Func && first > i { first = i }
+        if first > i || !(m.k is .Object) || c.t.len(m.a) == 0 { continue }
+        let prop = c.t.node(c.t.item(m.a, 0))
+        if !(prop.k is .Prop) || prop.c & PF_COMPUTED != 0 { return }
+        let key = c.atoms.names[prop.a.to_u64()].clone()
+        let own = c.path(n.a)
+        let path = if own == "" { key } else { "$own.$key" }
+        for j in first..i { if c.t.node(c.t.item(n.b, j)).k is .Func { c.guess(c.t.item(n.b, j), path, true) } }
+        return
+    }
+}
+
+/// The constructor around the code being written, with a dot; a function with a capital counts as one.
+fn Comp.around(c: Comp) -> str {
+    let u = c.us.len()
+    while u > 1 {
+        u -= 1
+        if c.us[u].flags & FN_ARROW != 0 || c.us[u].fun == NO_INDEX { continue }
+        let f = c.us[u].fun.to_u64()
+        let name = c.atoms.names[c.t.funs[f].name.to_u64()].clone()
+        if c.t.funs[f].kind is .Ctor | .DerivedCtor { name = c.us[u].class.clone() }
+        return if name.len() != 0 && name.byte(0) >= 'A' && name.byte(0) <= 'Z' { "$name." } else { "" }
+    }
+    ""
+}
+
+fn Comp.private(c: Comp, atom: u32, pos: u32) -> u32 fails { SyntaxFault } {
+    let i = c.privs.len()
+    while i != 0 {
+        i -= 1
+        if c.privs[i].0 == atom { return c.privs[i].1 }
+    }
+    return c.fail_at("Private field '${c.atoms.names[atom.to_u64()]}' must be declared in an enclosing class", pos)?
+}
+
+fn Comp.default_ctor(mut c: Comp, derived: bool, pos: u32) -> u32 {
+    let flags = FN_CLASS | if derived { FN_DERIVED } else { 0 }
+    c.us.push(Unit { fun: NO_INDEX, code: [], pos: [], vars: [], places: Map.new(), known: 0, ups: [], ctls: [], handlers: [], spans: [], chains: [], next: 1, most: 1, depth: 1, at: pos, marks: [], seen: [], flags, slots: [], fresh: (NO_INDEX, 0), class: "", labels: [], tree: 0, from: (0, 0), given: (NO_INDEX, 0), asked: [], lent: NO_INDEX, gifts: [], giving: 0 })
+    if derived {
+        let r = c.regs(3)
+        c.op(.Shift, r, 0, 0)
+        c.op(.SuperAll, 0, r, 0)
+        c.init_fields(0)
+        c.op(.Ret, 0, 0, 0)
+    } else {
+        c.init_fields(0)
+        c.op(.RetUndef, 0, 0, 0)
+    }
+    c.close_unit(NO_INDEX, 0, 0)
+}
+
+/// Defines the instance or static fields; runs as the body of the class's initialiser function.
+fn Comp.field(mut c: Comp, n: Node) fails { SyntaxFault } {
+    let r = c.regs(3)
+    c.load_this(r)
+    if n.c & PF_METHOD != 0 { c.load_extra(A_HOME, .Home, r + 2) } else if n.b != 0 { c.ex(n.b, r + 2)? } else { c.op(.Undef, r + 2, 0, 0) }
+    c.at(n.pos)
+    if n.c & PF_PRIVATE != 0 {
+        let only = c.private(n.a, n.pos)?
+        c.op(.AddPriv, r, only, r + 2)
+    } else if n.c & PF_COMPUTED != 0 {
+        c.load(n.a, r + 1, NO_INDEX - 1)
+        if n.b != 0 && c.t.node(n.b).k is .Func | .Class { c.op(.SetName, r + 2, r + 1, 0) }
+        c.op(.DefIdx, r, r + 1, r + 2)
+    } else {
+        c.op(.Def, r, n.a, r + 2)
+    }
+    c.free(r)
+}

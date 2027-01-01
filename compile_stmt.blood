@@ -1,0 +1,918 @@
+/// Statements, and every way control can leave one.
+namespace vein
+
+fn Comp.statements(mut c: Comp, list: u32) fails { SyntaxFault } {
+    let n = c.t.len(list)
+    let dues = c.dues.lookup(list) ?? []
+    let k = 0u64
+    for i in 0..n {
+        let now: Vec<Node> = []
+        while k < dues.len() && dues[k].0 == i {
+            now.push(c.t.node(dues[k].1))
+            k += 1
+        }
+        if now.len() != 0 { c.make_decls(now, now[0].pos, now[0].pos)? }
+        let s = c.t.node(c.t.item(list, i))
+        if s.k is .Var && s.a >= 3 {
+            // `using`: the rest of the block runs under a finally that disposes.
+            return c.using_rest(list, i)?
+        }
+        c.tail = i + 1 == n
+        c.statement(c.t.item(list, i))?
+    }
+    // What nobody mentions is not made, only looked at for mistakes.
+    while k < dues.len() {
+        let _ = c.function(c.t.node(dues[k].1).a)?
+        k += 1
+    }
+}
+
+/// Sloppy code comes to a function declared in a block: the variable of that name outside gets it.
+fn Comp.widen(mut c: Comp, n: Node) {
+    let (u, atom) = (c.top(), c.t.funs[n.a.to_u64()].name)
+    let r = c.reg()
+    c.at(n.pos)
+    c.load_own(atom, r, NO_INDEX - 1)
+    // What the blocks around call by that name is out of sight for a moment.
+    let hidden: Vec<u64> = []
+    for k in 0..c.us[u].vars.len() { if c.us[u].vars[k].atom == atom && c.us[u].vars[k].depth > 1 && c.us[u].vars[k].depth != NO_INDEX { hidden.push(k) } }
+    for k in hidden { c.us[u].vars[k].atom = A_EMPTY }
+    c.us[u].known = 0
+    c.us[u].places = Map.new()
+    c.store(atom, r, NO_INDEX - 1, !(c.goal is .Eval && u == 0))
+    for k in hidden { c.us[u].vars[k].atom = atom }
+    c.us[u].known = 0
+    c.us[u].places = Map.new()
+    c.free(r)
+}
+
+fn new_ctl(kind: CtlKind, reg: u32) -> Ctl { Ctl { kind, labels: [], breaks: [], continues: [], reg, entries: [], exits: [], gaps: [] } }
+
+fn Comp.push_ctl(mut c: Comp, move ctl: Ctl) {
+    let u = c.top()
+    c.us[u].ctls.push(move ctl)
+}
+
+fn Comp.pop_ctl(mut c: Comp) -> Ctl {
+    let u = c.top()
+    c.us[u].ctls.pop() ?? new_ctl(.Label, 0)
+}
+
+/// Records that code from `start` to here is covered by a handler, minus the gaps left by jumps out.
+fn Comp.cover(mut c: Comp, start: u32, target_reg: u32, gaps: Vec<(u32, u32)>, target: u32) {
+    let u = c.top()
+    let from = start
+    let end = c.here()
+    for (a, b) in gaps {
+        if a > from { c.us[u].handlers.push(Handler { start: from, end: a, target, reg: target_reg, fin: false }) }
+        from = b
+    }
+    if end > from { c.us[u].handlers.push(Handler { start: from, end, target, reg: target_reg, fin: false }) }
+}
+
+/// Leaves statements from the innermost out until `exit` is satisfied. For a return the value is in `value`.
+fn Comp.leave(mut c: Comp, exit: Exit, value: u32, from: u64, pos: u32) fails { SyntaxFault } {
+    let u = c.top()
+    let i = from
+    let passed: Vec<(u64, u32)> = []
+    while i != 0 {
+        i -= 1
+        let kind = c.us[u].ctls[i].kind
+        match kind {
+            .Iter | .AsyncIter => {
+                passed.push((i, c.here()))
+                let reg = c.us[u].ctls[i].reg
+                c.close_iter(reg, kind is .AsyncIter)
+            }
+            .Region => passed.push((i, c.here()))
+            .Finally => {
+                let reg = c.us[u].ctls[i].reg
+                let k: u32 = NO_INDEX
+                for e in 0..c.us[u].ctls[i].exits.len() { if c.us[u].ctls[i].exits[e] == exit { k = e.to_u32() } }
+                if k == NO_INDEX {
+                    k = c.us[u].ctls[i].exits.len().to_u32()
+                    c.us[u].ctls[i].exits.push(exit)
+                }
+                passed.push((i, c.here()))
+                if exit is .Return { c.op(.Mov, reg + 1, value, 0) }
+                c.op(.Int, reg, k + 2, 0)
+                let j = c.emit(.Jmp, 0, 0, 0)
+                c.us[u].ctls[i].entries.push(j)
+                c.end_gaps(passed)
+                return
+            }
+            .Loop | .Switch | .Label | .Each | .Round => {
+                let hit = match exit {
+                    .Break(0) => kind is .Loop | .Switch | .Each
+                    .Continue(0) => kind is .Loop | .Round
+                    .Break(l) => !(kind is .Round) && c.us[u].ctls[i].labels.contains(l)
+                    .Continue(l) => kind is .Loop | .Round && c.us[u].ctls[i].labels.contains(l)
+                    .Return => false
+                }
+                if hit {
+                    let j = c.emit(.Jmp, 0, 0, 0)
+                    if exit is .Continue(_) { c.us[u].ctls[i].continues.push(j) } else { c.us[u].ctls[i].breaks.push(j) }
+                    c.end_gaps(passed)
+                    return
+                }
+            }
+        }
+    }
+    match exit {
+        .Return => {
+            if c.us[u].flags & FN_DERIVED != 0 {
+                // Without a `this` there may be, as long as something else is returned.
+                let r = c.reg()
+                c.op(.Undef, r, 0, 0)
+                let given = c.emit(.JNotUndef, value, 0, 0)
+                c.load_this(r)
+                c.patch(given)
+                c.op(.RetDerived, value, r, 0)
+                c.free(r)
+            } else {
+                c.drop_lent()
+                if c.gives == value { c.op(.Gift, value, 0, 0) }
+                c.op(.Ret, value, 0, 0)
+            }
+            c.end_gaps(passed)
+        }
+        .Break(l) | .Continue(l) => {
+            let msg = if l != 0 { "Undefined label '${c.atoms.names[l.to_u64()]}'" } else if exit is .Break(_) { "Illegal break statement" } else { "Illegal continue statement: no surrounding iteration statement" }
+            return c.fail_at(msg, pos)?
+        }
+    }
+}
+
+/// Each statement passed on the way out stops covering the code that left it.
+fn Comp.end_gaps(mut c: Comp, passed: Vec<(u64, u32)>) {
+    let (u, end) = (c.top(), c.here())
+    for (i, start) in passed { c.us[u].ctls[i].gaps.push((start, end)) }
+}
+
+fn Comp.close_iter(mut c: Comp, reg: u32, wait: bool) {
+    if wait {
+        let r = c.reg()
+        c.op(.IterCloseA, reg, r, 0)
+        c.op(.Await, r, c.us[c.top()].next, 0)
+        c.free(r)
+    } else {
+        c.op(.IterClose, reg, 0, 0)
+    }
+}
+
+fn Comp.exit(mut c: Comp, e: Exit, value: u32, pos: u32) fails { SyntaxFault } {
+    let n = c.us[c.top()].ctls.len()
+    c.leave(e, value, n, pos)?
+}
+
+fn Comp.statement(mut c: Comp, id: u32) fails { SyntaxFault } {
+    let n = c.t.node(id)
+    c.at(n.pos)
+    let keep = c.mark()
+    if n.k is .Expr | .Return | .Throw | .If {
+        let u = c.top()
+        c.us[u].fresh = (c.here(), n.pos)
+    }
+    let tail = std.mem.replace(mut c.tail, n.k is .Label && c.tail)
+    let rest = c.rest(n, tail)
+    if c.value != 0 && c.top() == 0 && n.k is .If | .With | .While | .Do | .For | .ForIn | .ForOf | .Switch | .Try { c.op(.Undef, c.value, 0, 0) }
+    match n.k {
+        .Debugger => {
+            c.stop(n.pos)
+            c.op(.Dbg, 0, 0, 0)
+        }
+        .Expr => {
+            c.stop(n.pos)
+            let e = c.t.node(n.a)
+            // `i++` alone needs no copy of the old value.
+            if c.value != 0 && c.top() == 0 { c.ex(n.a, c.value)? } else if e.k is .Update { c.update(e, NO_INDEX)? } else { let _ = c.rv(n.a)? }
+            if c.look && e.k is .Num | .Str { c.soft = c.top() + 1 }
+        }
+        .Var => for i in 0..c.t.len(n.b) {
+            let d = c.t.node(c.t.item(n.b, i))
+            c.at(d.pos)
+            if d.b != 0 { c.stop(c.t.node(d.b).pos) }
+            c.declare_one(d, n.a)?
+        }
+        .Empty => {}
+        .FuncDecl => if c.t.funs[n.a.to_u64()].wide { c.widen(n) }
+        .ClassDecl => {
+            c.stop(n.pos)
+            let r = c.reg()
+            c.class(id, r)?
+            c.store(c.t.classes[n.a.to_u64()].name, r, n.pos, true)
+        }
+        .Return => {
+            c.stop(n.pos)
+            if n.a == 0 && c.us[c.top()].flags & FN_DERIVED == 0 && c.us[c.top()].ctls.len() == 0 {
+                c.drop_lent()
+                c.op(.RetUndef, 0, 0, 0)
+            } else {
+                let r: u32 = if n.a == 0 { c.reg() } else { c.rv(n.a)? }
+                if n.a == 0 { c.op(.Undef, r, 0, 0) }
+                let f = c.us[c.top()].flags
+                if f & FN_GEN != 0 && f & FN_ASYNC != 0 && n.a != 0 {
+                    let w = c.reg()
+                    c.op(.Mov, w, r, 0)
+                    c.op(.Await, w, c.us[c.top()].next, 0)
+                    r = w
+                }
+                c.stop_after(n.b)
+                c.gives = if n.a != 0 && c.t.node(n.a).k is .Array && f & (FN_ASYNC | FN_GEN | FN_DERIVED) == 0 { r } else { NO_INDEX }
+                c.exit(.Return, r, n.pos)?
+                c.gives = NO_INDEX
+            }
+        }
+        .If => {
+            let no: Vec<u32> = []
+            c.stop(n.pos)
+            c.branch(n.a, false, mut no)?
+            c.free(keep)
+            c.counted(n.b)?
+            if n.c != 0 {
+                let done = c.emit(.Jmp, 0, 0, 0)
+                c.patch_all(no)
+                c.count(c.slot(c.t.node(n.b).end, c.t.node(n.c).end))
+                c.scoped(n.c)?
+                c.patch(done)
+            } else {
+                c.patch_all(no)
+            }
+        }
+        .Block => c.block(n)?
+        .With => {
+            c.stop(n.pos)
+            let s = c.open()
+            let r = c.reg()
+            c.ex(n.a, r)?
+            c.op(.ToObj, r, r, 0)
+            c.op(.NewCell, r, 0, 0)
+            c.declare_in(A_WITH, r, .Cell, 0, 0)
+            c.withs += 1
+            c.statement(n.b)?
+            c.withs -= 1
+            c.shut(s)
+        }
+        .Throw => {
+            c.stop(n.pos)
+            let r = c.rv(n.a)?
+            c.at(n.pos)
+            c.op(.Throw, r, 0, 0)
+        }
+        .Break => { c.stop(n.pos); c.exit(.Break(n.a), 0, n.pos)? }
+        .Continue => { c.stop(n.pos); c.exit(.Continue(n.a), 0, n.pos)? }
+        .While => {
+            let ctl = c.loop_ctl()
+            c.push_ctl(move ctl)
+            // The test goes at the bottom, so that each round costs one jump.
+            let first = c.emit(.Jmp, 0, 0, 0)
+            let body = c.here()
+            c.counted(n.b)?
+            let u = c.top()
+            let nexts = std.mem.take(mut c.us[u].ctls[c.us[u].ctls.len() - 1].continues)
+            c.patch_all(nexts)
+            c.patch(first)
+            c.at(n.pos)
+            c.loop_back(n.a, body)?
+            let done = c.pop_ctl()
+            c.patch_all(done.breaks)
+        }
+        .Do => {
+            let ctl = c.loop_ctl()
+            c.push_ctl(move ctl)
+            let body = c.here()
+            c.counted(n.a)?
+            let u = c.top()
+            let nexts = std.mem.take(mut c.us[u].ctls[c.us[u].ctls.len() - 1].continues)
+            c.patch_all(nexts)
+            c.loop_back(n.b, body)?
+            let done = c.pop_ctl()
+            c.patch_all(done.breaks)
+        }
+        .For => c.for_(n)?
+        .ForIn | .ForOf => c.for_each(n)?
+        .Label => {
+            let u = c.top()
+            c.us[u].labels.push(n.a)
+            let inner = c.t.node(n.b).k
+            if inner is .For | .ForIn | .ForOf | .While | .Do | .Label {
+                c.statement(n.b)?
+            } else {
+                // Whoever leaves by the label gets here too.
+                let last = std.mem.replace(mut c.tail, false)
+                let on = c.rest(c.t.node(n.b), last)
+                let ctl = new_ctl(.Label, 0)
+                ctl.labels = std.mem.take(mut c.us[u].labels)
+                c.push_ctl(move ctl)
+                c.scoped(n.b)?
+                let done = c.pop_ctl()
+                c.patch_all(done.breaks)
+                if !(inner is .Return | .Break | .Continue | .Throw) { c.count(on) }
+            }
+        }
+        .Switch => c.switch(n)?
+        .Try => c.try_(n)?
+        .Enum => c.enumeration(n)?
+        .Namespace => {
+            let r = c.regs(3)
+            c.load(n.a, r + 2, NO_INDEX - 1)
+            let have = c.emit(.JNotNullish, r + 2, 0, 0)
+            c.op(.Object, r + 2, 0, 0)
+            c.store(n.a, r + 2, n.pos, true)
+            c.patch(have)
+            c.closure(n.b, r)?
+            c.op(.Undef, r + 1, 0, 0)
+            c.op(.Call, r, r, 1)
+        }
+        .NsExport => c.ns_export(n)?
+        .ExportDefault => {
+            let r = c.reg()
+            c.ex(n.a, r)?
+            c.store(A_EXPR, r, n.pos, true)
+        }
+        .FieldInit => c.field(n)?
+        .StaticBlock => c.block(c.t.node(n.a))?
+        _ => { let _ = c.rv(id)? }
+    }
+    c.free(keep)
+    if !(n.k is .Return | .Break | .Continue | .Throw) { c.count(rest) }
+}
+
+/// A count of how often the program gets past a statement that can branch.
+fn Comp.rest(mut c: Comp, n: Node, tail: bool) -> u32 {
+    if !c.tally { return NO_INDEX }
+    let at = match n.k {
+        .If => c.t.node(if n.c != 0 { n.c } else { n.b }).end
+        .While => c.t.node(n.b).end
+        .Do => c.t.node(n.a).end
+        .For => c.t.node(n.d).end
+        .ForIn | .ForOf => c.t.node(n.c).end
+        .Try => c.t.node(if n.d != 0 { n.d } else { n.c }).end
+        .Switch | .Block | .Return | .Break | .Continue | .Throw => n.end
+        _ => return NO_INDEX
+    }
+    if !c.claim(at) || tail { return NO_INDEX }
+    c.slot(at, NO_INDEX)
+}
+
+/// The body of a loop or a branch, counted.
+fn Comp.counted(mut c: Comp, id: u32) fails { SyntaxFault } {
+    let n = c.t.node(id)
+    c.count(c.slot(n.pos, n.end))
+    c.statement(id)?
+}
+
+/// A statement that is the whole body of an `if` or a loop.
+fn Comp.scoped(mut c: Comp, id: u32) fails { SyntaxFault } { c.statement(id)? }
+
+fn Comp.block(mut c: Comp, n: Node) fails { SyntaxFault } {
+    let s = c.open()
+    let u = c.top()
+    let was = std.mem.replace(mut c.us[u].giving, c.us[u].depth)
+    c.hoist(n.a, n.pos, n.end, false)?
+    c.statements(n.a)?
+    c.leave_gifts(s.vars)
+    c.us[u].giving = was
+    c.shut(s)
+}
+
+fn Comp.declare_one(mut c: Comp, d: Node, kind: u32) fails { SyntaxFault } {
+    let t = c.t.node(d.a)
+    if t.k is .Ident {
+        if d.b == 0 {
+            if kind == 0 { return }
+            let r = c.reg()
+            c.op(.Undef, r, 0, 0)
+            c.store(t.a, r, d.pos, true)
+            return
+        }
+        if c.nameless(d.b) {
+            let place = "${c.around()}${c.path(d.a)}"
+            c.guess(d.b, place, false)
+        }
+        if c.resolve(t.a) is .Some(v) && v.home is .Reg && (kind != 0 || c.withs == 0) {
+            if v.gift != NO_INDEX {
+                c.asks = true
+                c.asked = NO_INDEX
+                c.ex(d.b, v.reg)?
+                c.asks = false
+                if c.asked == NO_INDEX { return }
+                let u = c.top()
+                let g = v.gift.to_u64()
+                let take = c.emit(.Take, c.us[u].gifts[g].mark, v.reg, 0)
+                c.us[u].gifts[g].own = [c.asked, take]
+                return
+            }
+            if kind != 0 || atomic(c.t.node(d.b).k) { return c.ex(d.b, v.reg)? }
+        }
+        if kind == 0 && c.withs != 0 {
+            let b = c.base(t.a)
+            let r = c.rv(d.b)?
+            return c.store_at(t.a, b, r, d.pos, false)
+        }
+        let r = c.rv(d.b)?
+        return c.store(t.a, r, d.pos, true)
+    }
+    let r = c.rv(d.b)?
+    let u = c.top()
+    c.us[u].from = (c.t.node(d.b).pos, c.t.node(d.b).end)
+    c.assign_to(d.a, r, kind != 0 || c.withs == 0)?
+}
+
+/// Whether compiling this straight into a variable's register writes it only once, at the end.
+fn atomic(k: Nk) -> bool { k is .Num | .Str | .Bin | .Call | .Member | .Index | .True | .False | .Null | .Ident | .Neg | .Not | .Func }
+
+fn Comp.loop_ctl(mut c: Comp) -> Ctl {
+    let u = c.top()
+    let ctl = new_ctl(.Loop, 0)
+    ctl.labels = std.mem.take(mut c.us[u].labels)
+    ctl
+}
+
+fn Comp.loop_back(mut c: Comp, check: u32, body: u32) fails { SyntaxFault } {
+    let keep = c.mark()
+    c.stop(c.t.node(check).pos)
+    let yes: Vec<u32> = []
+    c.branch(check, true, mut yes)?
+    let u = c.top()
+    for j in yes { c.us[u].code[j.to_u64()].c = body }
+    c.free(keep)
+}
+
+fn Comp.for_(mut c: Comp, n: Node) fails { SyntaxFault } {
+    let s = c.open()
+    let init = c.t.node(n.a)
+    let cells: Vec<u32> = []
+    let using = n.a != 0 && init.k is .Var && init.a >= 3
+    let (fin, start) = (0u32, 0u32)
+    if n.a != 0 {
+        if init.k is .Var {
+            if init.a != 0 {
+                let l = c.t.lists.len().to_u32()
+                c.t.lists.push(1)
+                c.t.lists.push(n.a)
+                c.hoist(l, n.pos, n.end, false)?
+                let u = c.top()
+                for i in s.vars..c.us[u].vars.len() { if c.us[u].vars[i].home is .Cell { cells.push(c.us[u].vars[i].reg) } }
+            }
+            if using {
+                fin = c.regs(4)
+                c.op(.Array, fin + 2, 0, 0)
+                c.push_ctl(new_ctl(.Finally, fin))
+                start = c.here()
+                c.acquire(init, fin + 2)?
+            } else {
+                c.statement(n.a)?
+            }
+        } else {
+            let keep = c.mark()
+            c.stop(c.t.node(n.a).pos)
+            let _ = c.rv(n.a)?
+            c.free(keep)
+        }
+    }
+    let ctl = c.loop_ctl()
+    c.push_ctl(move ctl)
+    let first: u32 = NO_INDEX
+    if n.b != 0 { first = c.emit(.Jmp, 0, 0, 0) }
+    let body = c.here()
+    c.counted(n.d)?
+    let u = c.top()
+    let nexts = std.mem.take(mut c.us[u].ctls[c.us[u].ctls.len() - 1].continues)
+    c.patch_all(nexts)
+    // Closures made in this round keep its variables; the next round gets copies.
+    for r in cells { c.op(.FreshCell, r, 0, 0) }
+    if n.c != 0 {
+        let keep = c.mark()
+        c.at(c.t.node(n.c).pos)
+        c.stop(c.t.node(n.c).pos)
+        let e = c.t.node(n.c)
+        if e.k is .Update { c.update(e, NO_INDEX)? } else { let _ = c.rv(n.c)? }
+        c.free(keep)
+    }
+    if n.b != 0 {
+        c.patch(first)
+        c.loop_back(n.b, body)?
+    } else {
+        c.op(.Jmp, 0, 0, body)
+    }
+    let done = c.pop_ctl()
+    c.patch_all(done.breaks)
+    if using { c.finish_finally(fin, start, .Dispose(fin + 2, init.a == 4), 0)? }
+    c.shut(s)
+}
+
+/// A throw between `from` and `stop` closes the iterator and carries on.
+fn Comp.close_on_throw(mut c: Comp, it: u32, from: u32, stop: u32, gaps: Vec<(u32, u32)>, wait: bool) {
+    let target = c.here()
+    let e = c.reg()
+    let u = c.top()
+    let at = from
+    for (a, b) in gaps {
+        if a > at { c.us[u].handlers.push(Handler { start: at, end: a, target, reg: e, fin: true }) }
+        at = b
+    }
+    if stop > at { c.us[u].handlers.push(Handler { start: at, end: stop, target, reg: e, fin: true }) }
+    if wait {
+        // Whatever closing it throws gives way to the first error.
+        let r = c.reg()
+        let at = c.here() + 1
+        c.op(.IterCloseA, it, r, 0)
+        c.op(.Await, r, c.us[c.top()].next, 0)
+        let end = c.here()
+        c.us[u].handlers.push(Handler { start: at, end, target: end, reg: r, fin: true })
+        c.free(r)
+    } else {
+        c.op(.IterClose, it, 1, 0)
+    }
+    c.op(.Throw, e, 0, 1)
+    c.free(e)
+}
+
+fn Comp.for_each(mut c: Comp, n: Node) fails { SyntaxFault } {
+    let s = c.open()
+    let left = c.t.node(n.a)
+    let is_in = n.k is .ForIn
+    let wait = n.d == 1
+    let outer = c.loop_ctl()
+    // The loop itself sits outside the iterator, so `break` closes it and `continue` does not.
+    let labels = outer.labels.clone()
+    outer.kind = .Each
+    c.push_ctl(move outer)
+    let it = c.regs(3)
+    c.stop(c.t.node(n.b).pos)
+    // What the loop declares is there already for what it goes through, but has nothing yet.
+    let early: Vec<(u32, u32)> = []
+    if left.k is .Var && left.a != 0 {
+        let q = c.t.node(n.b)
+        let names: Vec<(u32, u32)> = []
+        c.pattern_names(c.t.node(c.t.item(left.b, 0)).a, mut names)
+        for (atom, pos) in names { if c.t.mentioned(atom, q.pos, q.end) { early.push((atom, pos)) } }
+    }
+    if early.len() != 0 {
+        let s = c.open()
+        for (atom, pos) in early { c.lexical(atom, pos, NO_INDEX, 0, left.end, n.pos, n.end)? }
+        c.ex(n.b, it)?
+        c.shut(s)
+    } else { c.ex(n.b, it)? }
+    c.at(c.t.node(n.b).pos)
+    if is_in {
+        c.op(.Mov, it + 2, it, 0)
+        c.op(.Keys, it, it, 0)
+    }
+    c.span(c.t.node(n.b).pos, c.t.node(n.b).end)
+    c.op(.IterInit, it, it, if wait { 1 } else if is_in { 4 } else { 0 })
+    let v = c.reg()
+    // Two names for what each round gives: most likely those are the parts of an entry.
+    let target = c.t.node(if left.k is .Var { c.t.node(c.t.item(left.b, 0)).a } else { n.a })
+    let two = !is_in && !wait && target.k is .Array && c.t.len(target.a) == 2
+    if two { for i in 0..2u32 { if c.t.item(target.a, i) == 0 || !(c.t.node(c.t.item(target.a, i)).k is .Ident) { two = false } } }
+    if two { let _ = c.regs(2) }
+    let start = c.here()
+    if !is_in { c.push_ctl(new_ctl(if wait { .AsyncIter } else { .Iter }, it)) }
+    let inner = new_ctl(.Round, 0)
+    inner.labels = labels
+    c.push_ctl(move inner)
+    let head = c.emit(.Jmp, 0, 0, 0)
+    let body = c.here()
+    c.stop(left.pos)
+    let round = c.open()
+    if left.k is .Var {
+        let d = c.t.node(c.t.item(left.b, 0))
+        if left.a != 0 {
+            let names: Vec<(u32, u32)> = []
+            c.pattern_names(d.a, mut names)
+            for (atom, pos) in names { c.lexical(atom, pos, 0, if left.a >= 2 { 1 } else { 0 }, left.end, n.pos, n.end)? }
+        }
+    }
+    let first = left.k is .Var
+    let joined = NO_INDEX
+    if two {
+        let whole = c.emit(.JUndef, v + 2, 0, 0)
+        for i in 0..2u32 {
+            let x = c.t.node(c.t.item(target.a, i))
+            c.store(x.a, v + i, x.pos, first)
+        }
+        joined = c.emit(.Jmp, 0, 0, 0)
+        c.patch(whole)
+    }
+    c.assign_to(if first { c.t.node(c.t.item(left.b, 0)).a } else { n.a }, v, first)?
+    if two { c.patch(joined) }
+    if left.k is .Var && left.a >= 3 {
+        // `for (using x of xs)` disposes at the end of each round.
+        c.count(c.slot(c.t.node(n.c).pos, c.t.node(n.c).end))
+        c.with_disposal(v, left.a == 4, n.c)?
+    } else {
+        c.counted(n.c)?
+    }
+    c.shut(round)
+    let loop_ = c.pop_ctl()
+    c.patch_all(loop_.continues)
+    let stop = c.here()
+    let iter = if is_in { new_ctl(.Label, 0) } else { c.pop_ctl() }
+    c.patch(head)
+    c.at(c.t.node(n.b).pos)
+    if wait {
+        let r = c.reg()
+        c.op(.IterCall, r, it, 0)
+        c.op(.Await, r, c.us[c.top()].next, 0)
+        let done = c.emit(.IterUnpack, v, r, 0)
+        c.op(.Jmp, 0, 0, body)
+        c.patch(done)
+        c.free(r)
+    } else {
+        if two {
+            let no = c.emit(.PairNext, v, it, 0)
+            c.op(.True, v + 2, 0, 0)
+            c.op(.Jmp, 0, 0, body)
+            c.patch(no)
+            c.op(.Undef, v + 2, 0, 0)
+        }
+        let done = c.emit(.IterNext, v, it, 0)
+        if is_in {
+            // A name deleted since the loop began is passed over.
+            let gone = c.emit(.StillIn, v, it + 2, 0)
+            c.op(.Jmp, 0, 0, body)
+            c.patch(gone)
+            c.op(.Jmp, 0, 0, done)
+        } else {
+            c.op(.Jmp, 0, 0, body)
+        }
+        c.patch(done)
+    }
+    if !is_in {
+        let over = c.emit(.Jmp, 0, 0, 0)
+        c.close_on_throw(it, start + 1, stop, iter.gaps, wait)
+        c.patch(over)
+    }
+    let done = c.pop_ctl()
+    c.patch_all(done.breaks)
+    c.shut(s)
+}
+
+fn Comp.switch(mut c: Comp, n: Node) fails { SyntaxFault } {
+    let s = c.open()
+    let v = c.reg()
+    c.stop(c.t.node(n.a).pos)
+    c.ex(n.a, v)?
+    let ctl = new_ctl(.Switch, 0)
+    ctl.labels = std.mem.take(mut c.us[c.top()].labels)
+    c.push_ctl(move ctl)
+    let count = c.t.len(n.b)
+    for i in 0..count { c.hoist(c.t.node(c.t.item(n.b, i)).b, n.pos, n.end, true)? }
+    let jumps: Vec<u32> = []
+    let fallback: u32 = NO_INDEX
+    for i in 0..count {
+        let k = c.t.node(c.t.item(n.b, i))
+        if k.c == 1 {
+            jumps.push(NO_INDEX)
+            continue
+        }
+        let keep = c.mark()
+        let r = c.rv(k.a)?
+        jumps.push(c.emit(.JSEq, v, r, 0))
+        c.free(keep)
+    }
+    let none = c.emit(.Jmp, 0, 0, 0)
+    for i in 0..count {
+        let k = c.t.node(c.t.item(n.b, i))
+        if jumps[i.to_u64()] == NO_INDEX { fallback = c.here() } else { c.patch(jumps[i.to_u64()]) }
+        c.count(c.slot(k.pos, k.end))
+        c.statements(k.b)?
+    }
+    if fallback != NO_INDEX {
+        let u = c.top()
+        c.us[u].code[none.to_u64()].c = fallback
+    } else {
+        c.patch(none)
+    }
+    let done = c.pop_ctl()
+    c.patch_all(done.breaks)
+    c.shut(s)
+}
+
+fn Comp.try_(mut c: Comp, n: Node) fails { SyntaxFault } {
+    let fin: u32 = 0
+    if n.d != 0 {
+        fin = c.regs(2)
+        c.push_ctl(new_ctl(.Finally, fin))
+    }
+    let start = c.here()
+    let both = if n.d != 0 && n.c != 0 { c.after(c.t.node(n.c).end) } else { NO_INDEX }
+    let _ = c.claim(c.t.node(n.a).end)
+    if n.c != 0 {
+        c.push_ctl(new_ctl(.Region, 0))
+        c.block(c.t.node(n.a))?
+        let part = c.pop_ctl()
+        let e = c.reg()
+        let after = c.here()
+        c.cover(start, e, part.gaps, after + 1)
+        let done = c.emit(.Jmp, 0, 0, 0)
+        let s = c.open()
+        let handler = c.t.node(n.c)
+        c.count(c.slot(c.seek(c.t.node(n.a).end), handler.end))
+        if n.b != 0 {
+            let names: Vec<(u32, u32)> = []
+            c.pattern_names(n.b, mut names)
+            for (atom, pos) in names { c.lexical(atom, pos, 0, 0, c.t.node(n.b).end, c.t.node(n.b).pos, handler.end)? }
+            c.assign_to(n.b, e, true)?
+        }
+        c.block(handler)?
+        c.shut(s)
+        c.patch(done)
+        c.count(both)
+    } else {
+        c.block(c.t.node(n.a))?
+    }
+    if n.d != 0 { c.finish_finally(fin, start, .Block(n.d), c.t.node(if n.c != 0 { n.c } else { n.a }).end)? }
+}
+
+@derive(Copy)
+enum Cleanup { Block(u32), Dispose(u32, bool) }
+
+/// Ends a finally's protected part, writes the block once, then carries on with whatever was under way.
+fn Comp.finish_finally(mut c: Comp, fin: u32, start: u32, what: Cleanup, before: u32) fails { SyntaxFault } {
+    let ctl = c.pop_ctl()
+    c.op(.Int, fin, 0, 0)
+    let over = c.emit(.Jmp, 0, 0, 0)
+    let target = c.here()
+    let u = c.top()
+    let from = start
+    for (a, b) in ctl.gaps {
+        if a > from { c.us[u].handlers.push(Handler { start: from, end: a, target, reg: fin + 1, fin: true }) }
+        from = b
+    }
+    if target > from { c.us[u].handlers.push(Handler { start: from, end: target, target, reg: fin + 1, fin: true }) }
+    c.op(.Int, fin, 1, 0)
+    c.patch(over)
+    c.patch_all(ctl.entries)
+    match what {
+        .Block(b) => {
+            c.count(c.slot(c.seek(before), c.t.node(b).end))
+            c.block(c.t.node(b))?
+        }
+        .Dispose(list, wait) => {
+            let again = c.here()
+            c.op(.Dispose, list, fin, 0)
+            if wait {
+                // Each asynchronous disposer hands back something to wait for.
+                let more = c.emit(.JNullish, list + 1, 0, 0)
+                let r = c.reg()
+                c.op(.Mov, r, list + 1, 0)
+                let from = c.here()
+                c.op(.Await, r, c.us[c.top()].next, 0)
+                let end = c.here()
+                c.op(.Jmp, 0, 0, again)
+                c.us[u].handlers.push(Handler { start: from, end, target: c.here(), reg: r, fin: true })
+                c.op(.Dispose, r, fin, 1)
+                c.op(.Jmp, 0, 0, again)
+                c.free(r)
+                c.patch(more)
+            }
+        }
+    }
+    let thrown = c.emit(.JNotKind, fin, 1, 0)
+    c.op(.Throw, fin + 1, 0, 1)
+    c.patch(thrown)
+    for i in 0..ctl.exits.len() {
+        let next = c.emit(.JNotKind, fin, i.to_u32() + 2, 0)
+        c.exit(ctl.exits[i], fin + 1, 0)?
+        c.patch(next)
+    }
+}
+
+fn Comp.using_rest(mut c: Comp, list: u32, at: u32) fails { SyntaxFault } {
+    let r = c.regs(4)
+    let wait = false
+    for i in at..c.t.len(list) {
+        let s = c.t.node(c.t.item(list, i))
+        if s.k is .Var && s.a == 4 { wait = true }
+    }
+    c.op(.Array, r + 2, 0, 0)
+    c.push_ctl(new_ctl(.Finally, r))
+    let start = c.here()
+    for i in at..c.t.len(list) {
+        let id = c.t.item(list, i)
+        if c.t.node(id).k is .Var && c.t.node(id).a >= 3 { c.acquire(c.t.node(id), r + 2)? } else { c.statement(id)? }
+    }
+    c.finish_finally(r, start, .Dispose(r + 2, wait), 0)?
+}
+
+/// Declares the variables of a `using`, putting each on the list as soon as it has its value.
+fn Comp.acquire(mut c: Comp, s: Node, list: u32) fails { SyntaxFault } {
+    for j in 0..c.t.len(s.b) {
+        let d = c.t.node(c.t.item(s.b, j))
+        c.at(d.pos)
+        c.declare_one(d, s.a)?
+        let v = c.reg()
+        c.load(c.t.node(d.a).a, v, NO_INDEX - 1)
+        c.op(.AddDispose, list, v, if s.a == 4 { 1 } else { 0 })
+        c.free(v)
+    }
+}
+
+fn Comp.with_disposal(mut c: Comp, v: u32, wait: bool, body: u32) fails { SyntaxFault } {
+    let r = c.regs(4)
+    c.op(.Array, r + 2, 0, 0)
+    c.op(.AddDispose, r + 2, v, if wait { 1 } else { 0 })
+    c.push_ctl(new_ctl(.Finally, r))
+    let start = c.here()
+    c.scoped(body)?
+    c.finish_finally(r, start, .Dispose(r + 2, wait), 0)?
+}
+
+// Enums and namespaces.
+
+fn Comp.constant(c: Comp, id: u32, own: Map<u32, EnumValue>) -> Option<EnumValue> {
+    let n = c.t.node(id)
+    match n.k {
+        .Num => .Some(.Num(c.t.nums[n.a.to_u64()]))
+        .Str => .Some(.Str(n.a))
+        .Ident => own.lookup(n.a)
+        .Neg | .Plus | .BitNot => {
+            let v = c.constant(n.a, own) ?? return .None
+            if v is .Num(x) { return .Some(.Num(if n.k is .Neg { -x } else if n.k is .Plus { x } else { (~to_int32(x)).to_f64() })) }
+            .None
+        }
+        .Bin => {
+            let a = c.constant(n.b, own) ?? return .None
+            let b = c.constant(n.c, own) ?? return .None
+            if a is .Num(x) && b is .Num(y) { return arith(Bop.of(n.a), x, y) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn arith(op: Bop, x: f64, y: f64) -> Option<EnumValue> {
+    .Some(.Num(match op {
+        .Add => x + y
+        .Sub => x - y
+        .Mul => x * y
+        .Div => x / y
+        .BitAnd => (to_int32(x) & to_int32(y)).to_f64()
+        .BitOr => (to_int32(x) | to_int32(y)).to_f64()
+        .BitXor => (to_int32(x) ^ to_int32(y)).to_f64()
+        .Shl => shl(x, y)
+        .Shr => (to_int32(x) >> (to_uint32(y) & 31).to_i32()).to_f64()
+        .UShr => (to_uint32(x) >> (to_uint32(y) & 31)).to_f64()
+        _ => return .None
+    }))
+}
+
+fn Comp.enumeration(mut c: Comp, n: Node) fails { SyntaxFault } {
+    let o = c.reg()
+    c.load(n.a, o, NO_INDEX - 1)
+    let have = c.emit(.JNotNullish, o, 0, 0)
+    c.op(.Object, o, 0, 0)
+    c.store(n.a, o, n.pos, true)
+    c.patch(have)
+    let own: Map<u32, EnumValue> = Map.new()
+    let next: f64 = 0.0
+    // Members named inside an initialiser are read back from the enum itself.
+    let s = c.open()
+    for i in 0..c.t.len(n.b) {
+        let m = c.t.node(c.t.item(n.b, i))
+        let r = c.reg()
+        let v: Option<EnumValue> = if m.b == 0 { .Some(.Num(next)) } else { c.constant(m.b, own) }
+        match v {
+            .Some(.Num(x)) => {
+                let k = c.num(x)
+                c.op(.Num, r, k, 0)
+                next = x + 1.0
+                own.insert(m.a, .Num(x))
+            }
+            .Some(.Str(a)) => {
+                c.op(.Str, r, a, 0)
+                own.insert(m.a, .Str(a))
+            }
+            .None => c.ex(m.b, r)?
+        }
+        c.at(m.pos)
+        c.op(.EnumSet, o, m.a, r)
+        if c.t.captured(m.a, c.us[c.top()].fun, n.pos, n.end) || !c.t.mentioned(m.a, n.pos, n.end) { c.free(r) } else {
+            c.declare_in(m.a, r, .Reg, 0, 1)
+        }
+    }
+    c.shut(s)
+}
+
+/// `export` inside a namespace: declare as usual, then copy onto the namespace object.
+fn Comp.ns_export(mut c: Comp, n: Node) fails { SyntaxFault } {
+    c.statement(n.b)?
+    let s = c.t.node(n.b)
+    let names: Vec<(u32, u32)> = []
+    match s.k {
+        .Var => for i in 0..c.t.len(s.b) { c.pattern_names(c.t.node(c.t.item(s.b, i)).a, mut names) }
+        .FuncDecl => if c.t.funs[s.a.to_u64()].body != 0 { names.push((c.t.funs[s.a.to_u64()].name, s.pos)) }
+        .ClassDecl => names.push((c.t.classes[s.a.to_u64()].name, s.pos))
+        .Enum | .Namespace => names.push((s.a, s.pos))
+        _ => {}
+    }
+    let r = c.regs(2)
+    c.load(n.a, r, NO_INDEX - 1)
+    for (atom, _) in names {
+        c.load(atom, r + 1, NO_INDEX - 1)
+        c.op(.Def, r, atom, r + 1)
+    }
+}

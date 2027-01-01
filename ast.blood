@@ -1,0 +1,435 @@
+/// The syntax tree: flat, copyable nodes that name each other by index. Node 0 means "none".
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Nk {
+    None
+    // Expressions. What `a`, `b`, `c` and `d` hold is noted beside each.
+    Num         // number
+    Str         // atom
+    Big         // atom
+    Tpl         // list: atom, expr, atom, ... atom
+    Tagged      // tag, list of pieces, list of exprs
+    Regex       // pattern atom, flags atom
+    Ident       // atom
+    This
+    Super
+    NewTarget
+    ImportMeta
+    Null
+    True
+    False
+    Array       // list; 0 is a hole
+    Object      // list of Prop and Spread
+    Prop        // key (atom, or node when computed), value, PF_ flags
+    Spread      // expr
+    Func        // function
+    Class       // class
+    Not
+    Neg
+    Plus
+    BitNot
+    Typeof
+    Void
+    Delete
+    Update      // 1 or -1 as u32, target, 1 when prefix
+    Bin         // Bop, left, right
+    And
+    Or
+    Coalesce
+    Assign      // Bop + 1 for a compound one, target, value
+    AndAssign
+    OrAssign
+    QQAssign
+    Cond        // test, then, else
+    Call        // callee, args, 1 when optional
+    New         // callee, args
+    Member      // object, atom, 1 when optional
+    Index       // object, expr, 1 when optional
+    Private     // object, atom, 1 when optional
+    PrivateIn   // atom, object
+    Chain       // expr
+    Seq         // list
+    Yield       // expr
+    YieldStar   // expr
+    Await       // expr
+    ImportCall  // expr
+    // Statements.
+    Var         // 0 var, 1 let, 2 const, 3 using, 4 await using; list of Decl
+    Decl        // target, init
+    Expr        // expr
+    If          // test, then, else
+    For         // init, test, update, body
+    ForIn       // left, right, body
+    ForOf       // left, right, body, 1 when awaited
+    While       // test, body
+    Do          // body, test
+    Return      // expr
+    Break       // label atom or 0
+    Continue    // label atom or 0
+    Throw       // expr
+    Try         // block, param, catch block, finally block
+    Switch      // value, list of Case
+    Case        // test, list, 1 when default
+    Block       // list
+    Label       // atom, statement
+    Empty
+    FuncDecl    // function
+    ClassDecl   // class
+    Enum        // atom, list of EnumMember, 1 when exported from a namespace
+    EnumMember  // atom, init
+    Namespace   // atom, function
+    NsExport    // namespace atom, statement
+    ExportDefault // expr
+    FieldInit   // key (atom, or the atom of a variable when computed), value, PF_ flags
+    StaticBlock // block
+    With        // object, body
+    Debugger
+}
+
+@derive(Copy)
+pub struct Node { pub k: Nk, pub pos: u32, pub end: u32, pub a: u32, pub b: u32, pub c: u32, pub d: u32 }
+
+pub const PF_COMPUTED: u32 = 1
+pub const PF_STATIC: u32 = 2
+pub const PF_GET: u32 = 4
+pub const PF_SET: u32 = 8
+pub const PF_PRIVATE: u32 = 16
+pub const PF_METHOD: u32 = 32
+/// `{ a = 1 }`, legal only as a pattern.
+pub const PF_COVER: u32 = 64
+pub const PF_SHORT: u32 = 128
+pub const PF_FIELD: u32 = 256
+
+// What `d` holds for Array, Object and Assign nodes.
+/// It was written in parentheses, so it is no pattern.
+pub const N_PAREN: u32 = 1
+/// A comma follows the last `...x`.
+pub const N_REST_COMMA: u32 = 2
+/// `__proto__: x` appears twice, which only a pattern may do.
+pub const N_TWO_PROTOS: u32 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Bop { Add, Sub, Mul, Div, Mod, Exp, Shl, Shr, UShr, BitAnd, BitOr, BitXor, Lt, Gt, Le, Ge, Eq, Ne, SEq, SNe, In, InstanceOf }
+
+/// The operator in the first field of a `.Bin`; above it stands where that is in the source.
+pub fn Bop.of(n: u32) -> Bop {
+    let all: [Bop; 22] = [.Add, .Sub, .Mul, .Div, .Mod, .Exp, .Shl, .Shr, .UShr, .BitAnd, .BitOr, .BitXor, .Lt, .Gt, .Le, .Ge, .Eq, .Ne, .SEq, .SNe, .In, .InstanceOf]
+    all[(n & 31).to_u64()]
+}
+
+@derive(Copy, Eq, Show)
+pub enum FunKind { Normal, Method, Ctor, DerivedCtor, FieldInit, Module, Namespace }
+
+pub struct Fun {
+    pub name: u32
+    /// Patterns: a target, an Assign (default) or a Spread (rest).
+    pub params: Vec<u32>
+    /// A Block, or one expression when `expr_body`.
+    pub body: u32
+    pub kind: FunKind
+    pub arrow: bool
+    pub is_async: bool
+    pub is_gen: bool
+    pub expr_body: bool
+    /// A function expression with a name written in it, which it can call itself by.
+    pub own: bool
+    /// Made when its block begins, or behind the position `due` when nothing before that can need it.
+    pub decl: bool
+    pub due: u32
+    /// Not strict: `this` may be the global object, and a stray assignment makes a global.
+    pub sloppy: bool
+    /// Declared in a block of sloppy code, and known by a variable of the whole function as well.
+    pub wide: bool
+    pub parent: u32
+    pub start: u32
+    pub end: u32
+    /// PF_GET or PF_SET for an accessor.
+    pub accessor: u32
+    pub vars: Vec<u32>
+    /// TypeScript parameter properties, assigned to `this` at the top of the constructor.
+    pub props: Vec<u32>
+}
+
+pub struct Class {
+    pub name: u32
+    pub parent: u32
+    /// The constructor's function, or NO_INDEX.
+    pub ctor: u32
+    pub members: Vec<u32>
+    /// Functions that set the instance fields and the static ones, or NO_INDEX.
+    pub fields: u32
+    pub statics: u32
+    pub privates: Vec<u32>
+    /// How each private name was declared: PF_GET, PF_SET, PF_STATIC.
+    pub seen: Vec<u32>
+    pub start: u32
+    pub end: u32
+}
+
+@derive(Copy)
+pub struct Ref { pub fun: u32, pub pos: u32, pub name: u32 }
+
+@derive(Copy)
+pub struct Import { pub spec: u32, pub name: u32, pub local: u32, pub pos: u32, pub used: bool }
+
+/// `export { local as name }`, or with a `spec` the same from another module (`local` is its name there).
+@derive(Copy)
+pub struct Export { pub name: u32, pub local: u32, pub spec: u32, pub pos: u32 }
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    /// A list is its length, then its items.
+    pub lists: Vec<u32>
+    pub nums: Vec<f64>
+    pub tpls: Vec<(u32, u32)>
+    pub funs: Vec<Fun>
+    pub classes: Vec<Class>
+    pub refs: Vec<Ref>
+    /// For each name a number, and for each number where its mentions begin in `refs` and end; there they stand in source order.
+    pub names: Map<u32, u32>
+    pub spans: Vec<(u32, u32)>
+    /// Where a name is given a value after its declaration: number and position in one, sorted.
+    pub wrote: Vec<u64>
+    /// Where assignments happen, in source order.
+    pub writes: Vec<u32>
+    pub imports: Vec<Import>
+    pub exports: Vec<Export>
+    pub stars: Vec<u32>
+    /// Modules to load, in order.
+    pub requests: Vec<u32>
+    pub attrs: Vec<(u32, Vec<(u32, u32)>)>
+    pub types: Set<u32>
+    pub has_await: bool
+    /// Where code may name any variable around it: direct calls of `eval`, with the function they are in.
+    pub evals: Vec<(u32, u32)>
+}
+
+/// Whether function `fun` itself calls `eval` directly.
+pub fn Tree.has_eval(t: Tree, fun: u32) -> bool {
+    for (_, f) in t.evals { if f == fun { return true } }
+    false
+}
+
+pub fn Tree.evals_in(t: Tree, start: u32, end: u32) -> bool {
+    for (at, _) in t.evals { if at >= start && at < end { return true } }
+    false
+}
+
+@inline
+pub fn Tree.node(t: Tree, n: u32) -> Node { t.nodes[n.to_u64()] }
+
+@inline
+pub fn Tree.len(t: Tree, list: u32) -> u32 { t.lists[list.to_u64()] }
+
+@inline
+pub fn Tree.item(t: Tree, list: u32, i: u32) -> u32 { t.lists[(list + 1 + i).to_u64()] }
+
+/// The names a pattern binds, with their positions.
+pub fn Tree.names_in(t: Tree, n: u32, mut out: Vec<(u32, u32)>) {
+    let x = t.node(n)
+    match x.k {
+        .Ident => out.push((x.a, x.pos))
+        .Assign | .Prop => t.names_in(x.b, mut out)
+        .Spread => t.names_in(x.a, mut out)
+        .Array | .Object => for i in 0..t.len(x.a) {
+            let y = t.item(x.a, i)
+            if y != 0 { t.names_in(y, mut out) }
+        }
+        _ => {}
+    }
+}
+
+/// Whether another function mentions `atom` between two positions, so its variable must live in a cell.
+pub fn Tree.captured(t: Tree, atom: u32, fun: u32, start: u32, end: u32) -> bool {
+    if t.evals.len() != 0 && t.evals_in(start, end) { return true }
+    let (i, to) = t.first_ref(atom, start)
+    while i < to {
+        if t.refs[i].pos >= end { return false }
+        if t.refs[i].fun != fun { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether functions inside `fun` can have the value of a variable instead of the variable: nothing gives it another one after it was
+/// declared, which is done at `from`, and all functions that mention it are made later than that. `body` if functions declared in the
+/// same block are, too, as for parameters.
+pub fn Tree.steady(t: Tree, atom: u32, fun: u32, from: u32, body: bool, start: u32, end: u32) -> bool {
+    if t.evals.len() != 0 && t.evals_in(start, end) { return false }
+    let name = t.names.lookup(atom) ?? return true
+    let (lo, hi) = (0u64, t.wrote.len())
+    let least = name.to_u64() << 32 | start.to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.wrote[mid] < least { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < t.wrote.len() && t.wrote[lo] < (name.to_u64() << 32 | end.to_u64()) { return false }
+    let (i, to) = t.first_ref(atom, start)
+    while i < to && t.refs[i].pos < end {
+        let f = t.refs[i].fun
+        if f != fun && !body { f = t.child_of(f, fun) }
+        if f != fun && !body && t.funs[f.to_u64()].decl {
+            if t.funs[f.to_u64()].due <= from { return false }
+        } else if f != fun && t.refs[i].pos < from { return false }
+        i += 1
+    }
+    true
+}
+
+/// The function directly inside `fun` that holds `f`, or is it.
+fn Tree.child_of(t: Tree, f: u32, fun: u32) -> u32 {
+    let g = f
+    while g != 0 && t.funs[g.to_u64()].parent != fun { g = t.funs[g.to_u64()].parent }
+    g
+}
+
+/// The same for the name of a declared function that is made late: it never stands for anything else, and those that mention it are
+/// made later still.
+pub fn Tree.steady_decl(t: Tree, atom: u32, fun: u32, own: u32, start: u32, end: u32) -> bool {
+    let name = t.names.lookup(atom) ?? return true
+    let (lo, hi) = (0u64, t.wrote.len())
+    let least = name.to_u64() << 32 | start.to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.wrote[mid] < least { lo = mid + 1 } else { hi = mid }
+    }
+    // The declaration itself counts as one.
+    if lo + 1 < t.wrote.len() && t.wrote[lo + 1] < (name.to_u64() << 32 | end.to_u64()) { return false }
+    let due = t.funs[own.to_u64()].due
+    let (i, to) = t.first_ref(atom, start)
+    while i < to && t.refs[i].pos < end {
+        let f = t.refs[i].fun
+        if f != fun {
+            f = t.child_of(f, fun)
+            if t.funs[f.to_u64()].decl { if t.funs[f.to_u64()].due <= due { return false } } else if t.refs[i].pos < due { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+/// How often a name is given a value between two positions, not counting its own declaration with `let`, `const` or `class`.
+pub fn Tree.writes_to(t: Tree, atom: u32, start: u32, end: u32) -> u32 {
+    let name = t.names.lookup(atom) ?? return 0
+    let (lo, hi) = (0u64, t.wrote.len())
+    let least = name.to_u64() << 32 | start.to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.wrote[mid] < least { lo = mid + 1 } else { hi = mid }
+    }
+    let n: u32 = 0
+    while lo < t.wrote.len() && t.wrote[lo] < (name.to_u64() << 32 | end.to_u64()) {
+        n += 1
+        lo += 1
+    }
+    n
+}
+
+/// Where `atom` is mentioned between two positions.
+pub fn Tree.places(t: Tree, atom: u32, start: u32, end: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let (i, to) = t.first_ref(atom, start)
+    while i < to && t.refs[i].pos < end {
+        out.push(t.refs[i].pos)
+        i += 1
+    }
+    out
+}
+
+/// The first mention at or behind a position, and the end of those there are.
+fn Tree.first_ref(t: Tree, atom: u32, start: u32) -> (u64, u64) {
+    let (from, to) = t.spans[(t.names.lookup(atom) ?? return (0, 0)).to_u64()]
+    let (lo, hi) = (from.to_u64(), to.to_u64())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.refs[mid].pos < start { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, to.to_u64())
+}
+
+/// Puts the mentions of each name together. While parsing, a span holds how many there are.
+pub fn Tree.settle(mut t: Tree) {
+    let at: u32 = 0
+    for i in 0..t.spans.len() {
+        let n = t.spans[i].0
+        t.spans[i] = (at, at)
+        at += n
+    }
+    let all = std.mem.take(mut t.refs)
+    let out = Vec.filled<Ref>(all.len(), Ref { fun: 0, pos: 0, name: 0 })
+    for r in all {
+        let (from, to) = t.spans[r.name.to_u64()]
+        // Nearly in order already: only what was read twice is not.
+        let k = to
+        while k > from && out[(k - 1).to_u64()].pos > r.pos {
+            out[k.to_u64()] = out[(k - 1).to_u64()]
+            k -= 1
+        }
+        out[k.to_u64()] = r
+        t.spans[r.name.to_u64()] = (from, to + 1)
+    }
+    t.refs = move out
+    t.wrote.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+}
+
+pub fn Tree.mentioned(t: Tree, atom: u32, start: u32, end: u32) -> bool {
+    if t.evals.len() != 0 && t.evals_in(start, end) { return true }
+    let (i, to) = t.first_ref(atom, start)
+    i < to && t.refs[i].pos < end
+}
+
+/// How often a name is mentioned between two positions.
+pub fn Tree.mentions(t: Tree, atom: u32, start: u32, end: u32) -> u32 {
+    let (i, to) = t.first_ref(atom, start)
+    let n: u32 = 0
+    while i < to && t.refs[i].pos < end {
+        n += 1
+        i += 1
+    }
+    n
+}
+
+/// Whether an assignment happens between two positions.
+pub fn Tree.writes_in(t: Tree, start: u32, end: u32) -> bool {
+    let (lo, hi) = (0u64, t.writes.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.writes[mid] < start { lo = mid + 1 } else { hi = mid }
+    }
+    lo < t.writes.len() && t.writes[lo] < end
+}
+
+/// What a source is taken to be.
+@derive(Copy, Eq)
+pub enum Goal {
+    Module
+    /// Its variables are the global object's, and its value is that of the last statement that has one.
+    Script
+    /// The same, but what `let`, `const` and `class` make is gone when it ends.
+    Eval
+    /// The inside of a function whose parameters are given.
+    Body
+}
+
+pub struct How {
+    pub goal: Goal
+    /// For the prelude, which does without the slower checks.
+    pub trusted: bool
+    pub params: Vec<u32>
+    /// For code given to `eval` directly: the variables around the call.
+    pub site: Option<EvalSite>
+    /// Whether to note where statements begin and variables live, for a debugger.
+    pub look: bool
+    /// JavaScript alone: nothing of TypeScript is understood.
+    pub plain: bool
+    /// Whether `%Name(…)` asks the machine something, as V8 has it.
+    pub natives: bool
+    /// All of it is strict, as after `--use_strict`.
+    pub strict: bool
+    /// A debugger was there when this was compiled: every variable can be seen at any time, and what is declared is there from the
+    /// beginning, whether the program could tell or not.
+    pub open: bool
+}
+
+pub fn How.module(trusted: bool) -> How { How { goal: .Module, trusted, params: [], site: .None, look: false, plain: false, natives: false, strict: false, open: false } }

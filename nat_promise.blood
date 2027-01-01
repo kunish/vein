@@ -1,0 +1,733 @@
+/// Promises and the queue of work that runs between them.
+/// A promise object: `a` 0 pending, 1 kept, 2 broken; `b` 1 once someone listens, and 2 once the functions made with it were used; `elems` the value, then
+/// reactions in threes: what to do when kept, when broken, and the promise that follows. Most have no such list, see `Heap.unfold`.
+namespace vein
+
+/// Remembers what `Promise` is before any program runs.
+pub fn Vm.note_promise(mut vm: Vm, c: u32) {
+    let then = vm.quiet_get(.Obj(vm.protos[P_PROMISE]), A_THEN)
+    let at = vm.h.find(c, SYM_SPECIES)
+    if at == NONE { return }
+    if then is .Obj(t) && vm.h.slot(c.to_u64(), (at & 0xffffff).to_u64()) is .Obj(q) && vm.h.slot(q.to_u64(), 0) is .Obj(g) { vm.promise_funs = [c, t, g] }
+}
+
+/// Whether `o` is a promise that no program has changed, nor what all of them have in common: then nothing has to be asked of it.
+pub fn Vm.own_promise(mut vm: Vm, o: u32) -> bool {
+    if vm.realm != 0 || vm.promise_funs[0] == NONE || !(vm.h.objs[o.to_u64()].kind is .Promise) { return false }
+    let proto = vm.protos[P_PROMISE]
+    if vm.h.objs[o.to_u64()].shape != vm.h.root_shape(proto) { return false }
+    let c = vm.promise_funs[0].to_u64()
+    let shape = vm.h.objs[c].shape
+    if vm.promise_seen.0 != vm.h.epoch || vm.promise_seen.1 != shape {
+        let found = [vm.h.find(proto, A_CONSTRUCTOR), vm.h.find(proto, A_THEN), vm.h.find(c.to_u32(), SYM_SPECIES)]
+        for at in found { if at == NONE { return false } }
+        if (found[0] | found[1]) >> 24 & P_ACCESSOR.to_u32() != 0 || found[2] >> 24 & P_ACCESSOR.to_u32() == 0 { return false }
+        if vm.h.shapes[shape.to_u64()].dict { vm.h.shapes[shape.to_u64()].seen = true }
+        for k in 0..3u64 { vm.promise_at[k] = found[k] & 0xffffff }
+        vm.promise_seen = (vm.h.epoch, shape)
+        vm.jit.own_epoch = NONE.to_u64()
+    }
+    let at = vm.promise_at
+    let yes = vm.h.slot(proto.to_u64(), at[0].to_u64()) is .Obj(x) && x == vm.promise_funs[0] && vm.h.slot(proto.to_u64(), at[1].to_u64()) is .Obj(y) && y == vm.promise_funs[1] && vm.h.slot(c, at[2].to_u64()) is .Obj(q) && vm.h.slot(q.to_u64(), 0) is .Obj(z) && z == vm.promise_funs[2]
+    if yes && vm.jit.own_epoch != vm.h.epoch.to_u64() && at[0].to_u64() < NEAR {
+        // Machine code asks this for itself then.
+        vm.jit.own_at = proto.to_u64() * 64 + vm.lay.near.to_u64() + at[0].to_u64() * 16
+        vm.jit.own_ctor = vm.promise_funs[0].to_u64()
+        vm.jit.own_shape = vm.h.objs[o.to_u64()].shape.to_u64()
+        vm.jit.own_epoch = vm.h.epoch.to_u64()
+    }
+    yes
+}
+
+pub fn Vm.new_promise(mut vm: Vm) -> u32 {
+    let q = vm.h.obj(.Promise, vm.protos[P_PROMISE])
+    vm.h.objs[q.to_u64()].flags = F_BARE
+    vm.h.objs[q.to_u64()].b = 0
+    q
+}
+
+/// Of an object that became one, which may have properties or get them where a plain one of its layout would.
+fn Vm.init_promise(mut vm: Vm, q: u32) {
+    vm.h.touch(q.to_u64())
+    vm.h.rest[q.to_u64()].elems.clear()
+    vm.h.rest[q.to_u64()].elems.push(.Undef)
+    vm.h.objs[q.to_u64()].a = 0
+    vm.h.objs[q.to_u64()].b = 0
+}
+
+/// The value of a promise that is settled.
+@inline
+pub fn Vm.outcome(vm: Vm, q: u32) -> Value { if vm.h.objs[q.to_u64()].flags & F_BARE != 0 { vm.h.objs[q.to_u64()].near[0] } else { vm.h.rest[q.to_u64()].elems[0] } }
+
+pub const T_INIT: u64 = 0
+const T_BEFORE: u64 = 1
+const T_AFTER: u64 = 2
+const T_SETTLED: u64 = 3
+
+/// Tells whoever follows promises what happens to `q`.
+pub fn Vm.trace(mut vm: Vm, mut p: Prog, what: u64, q: Value, parent: Value) needs { Host } {
+    let f = vm.trace_promises[what]
+    let who = q
+    if q is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Array { who = vm.h.rest[o.to_u64()].elems[0] }
+    if !(f is .Obj(_)) || !(who is .Obj(_)) || !(vm.exit is .None) { return }
+    let (exc, res, mark) = (vm.exc, vm.res, vm.pins.len())
+    for v in [exc, res, who, parent] { vm.pins.push(v) }
+    if (try vm.call(mut p, f, .Undef, [who, parent])) is .Err(_) && vm.exit is .None {
+        // Nobody is there to catch it: whoever embeds this is told.
+        let tell = vm.helper(mut p, "hookThrew")
+        if vm.callable(tell) { let e = vm.exc; let _ = try vm.call(mut p, tell, .Undef, [e]) }
+    }
+    vm.pins.truncate(mark)
+    vm.exc = exc
+    vm.res = res
+}
+
+fn Vm.settle(mut vm: Vm, q: u32, state: u32, v: Value) {
+    let i = q.to_u64()
+    if vm.h.objs[i].a != 0 { return }
+    vm.h.touch(i)
+    // Most of the time nobody waits yet, or only one.
+    let list: Vec<Value> = []
+    let bare = vm.h.objs[i].flags & F_BARE != 0
+    let one = bare && vm.h.objs[i].b & ONE_WAITS != 0
+    let (on, off, next) = if one { (vm.h.objs[i].near[0], vm.h.objs[i].near[1], vm.h.objs[i].near[2]) } else { (Value.Undef, Value.Undef, Value.Undef) }
+    if bare { vm.h.objs[i].near[0] = v } else if vm.h.rest[i].elems.len() == 1 { vm.h.rest[i].elems[0] = v } else {
+        list = std.mem.take(mut vm.h.rest[i].elems)
+    }
+    vm.h.objs[i].a = state
+    if state == 2 && vm.h.objs[i].b & 1 == 0 { if vm.hooks.promise is .Undef { vm.orphans.push(q) } else {
+        // Node would be told right here, in calls of its own; without room for them it only complains.
+        vm.events.push((if vm.frames.len() + 10 > vm.most || vm.depth + 2 > MAX_DEPTH { 8 } else { 0 }, q, vm.frame))
+    } }
+    if bare {
+        if one { vm.schedule(on, off, next, state, v) }
+        return
+    }
+    let k: u64 = 1
+    let frame = Value.Undef
+    while k + 2 < list.len() {
+        // Three that are no reaction hold what the next one carries.
+        if list[k] is .Hole && list[k + 2] is .Hole {
+            frame = list[k + 1]
+            k += 3
+            continue
+        }
+        vm.carry(frame, if list[k] is .Obj(g) && vm.h.objs[g.to_u64()].kind is .Gen || state == 1 { list[k] } else { list[k + 1] })
+        frame = .Undef
+        vm.schedule(list[k], list[k + 1], list[k + 2], state, v)
+        k += 3
+    }
+    if list.len() == 0 { return }
+    // The same memory again, for the value alone.
+    list.truncate(1)
+    list[0] = v
+    vm.h.rest[i].elems = move list
+}
+
+/// The job queued next, about `f`, is to run with `frame`.
+fn Vm.carry(mut vm: Vm, frame: Value, f: Value) { if !(frame is .Undef) { vm.enqueue(job(JOB_FRAME, 0, NONE, frame, .Undef, .Undef), f) } }
+
+fn Vm.schedule(mut vm: Vm, on: Value, off: Value, next: Value, state: u32, v: Value) {
+    // An activation in place of a handler is an `await` to continue.
+    if on is .Obj(g) && vm.h.objs[g.to_u64()].kind is .Gen { return vm.enqueue_wake(g, state - 1, v, next) }
+    let f = if state == 1 { on } else { off }
+    vm.enqueue(job(JOB_REACT, state - 1, NONE, f, v, next), f)
+}
+
+/// Settles `q` as `v` would: at once for a plain value, later for a promise or thenable.
+pub fn Vm.resolve(mut vm: Vm, mut p: Prog, q: u32, v: Value) needs { Host } {
+    if vm.tracing { vm.trace(mut p, T_SETTLED, .Obj(q), .Undef) }
+    if v is .Obj(o) {
+        if o == q {
+            let e = vm.new_error(mut p, vm.protos[P_TYPE_ERROR], "Chaining cycle detected for promise #<Promise>")
+            return vm.settle(q, 2, .Obj(e))
+        }
+        let shape = vm.h.objs[o.to_u64()].shape
+        let plain = vm.h.objs[o.to_u64()].kind is .Plain
+        if plain && vm.thenless.0 == shape && vm.thenless.1 == vm.h.epoch { return vm.settle(q, 1, v) }
+        let f = if vm.own_promise(o) { Value.Obj(vm.promise_funs[1]) } else { try { vm.get(mut p, v, A_THEN)? } catch { Thrown { .. } => return vm.settle(q, 2, vm.exc) } }
+        if plain && f is .Undef && vm.h.objs[o.to_u64()].shape == shape && vm.always_absent(o, A_THEN) { vm.thenless = (shape, vm.h.epoch) }
+        if vm.callable(f) {
+            vm.carry(vm.frame, f)
+            return vm.enqueue(job(JOB_THENABLE, 0, q, v, f, .Undef), f)
+        }
+    }
+    vm.settle(q, 1, v)
+}
+
+pub fn Vm.reject(mut vm: Vm, mut p: Prog, q: u32, v: Value) needs { Host } {
+    if vm.tracing { vm.trace(mut p, T_SETTLED, .Obj(q), .Undef) }
+    vm.settle(q, 2, v)
+}
+
+pub fn Vm.react(mut vm: Vm, q: u32, on: Value, off: Value, next: Value) {
+    let i = q.to_u64()
+    if vm.h.objs[i].a == 2 && vm.h.objs[i].b & 1 == 0 && !(vm.hooks.promise is .Undef) { vm.events.push((1, q, vm.frame)) }
+    vm.h.objs[i].b |= 1
+    if vm.h.objs[i].a == 0 {
+        vm.h.touch(i)
+        if vm.h.objs[i].flags & F_BARE != 0 {
+            if vm.frame is .Undef && vm.h.objs[i].b & ONE_WAITS == 0 {
+                vm.h.objs[i].near[0] = on
+                vm.h.objs[i].near[1] = off
+                vm.h.objs[i].near[2] = next
+                vm.h.objs[i].b |= ONE_WAITS
+                return
+            }
+            vm.h.unfold(i)
+        }
+        if !(vm.frame is .Undef) { for x in [Value.Hole, vm.frame, .Hole] { vm.h.rest[i].elems.push(x) } }
+        vm.h.rest[i].elems.push(on)
+        vm.h.rest[i].elems.push(off)
+        vm.h.rest[i].elems.push(next)
+    } else {
+        vm.carry(vm.frame, if on is .Obj(g) && vm.h.objs[g.to_u64()].kind is .Gen || vm.h.objs[i].a == 1 { on } else { off })
+        // It may just have been settled, see `just_set`.
+        let v: Value = match vm.outcome(q) {
+            .Undef => .Undef
+            .Num(x) => .Num(x)
+            .Obj(x) => .Obj(x)
+            .Str(x) => .Str(x)
+            x => x
+        }
+        vm.schedule(on, off, next, vm.h.objs[i].a, v)
+    }
+}
+
+/// Has activation `g` go on when `q` is settled.
+fn Vm.wait_for(mut vm: Vm, q: u32, g: u32, known: Value) {
+    let i = q.to_u64()
+    if vm.h.objs[i].a != 0 || vm.h.objs[i].flags & F_BARE == 0 || vm.h.objs[i].b & ONE_WAITS != 0 || known is .Obj(_) || !(vm.frame is .Undef) { return vm.react(q, .Obj(g), .Hole, known) }
+    vm.h.touch(i)
+    vm.h.objs[i].near[0] = .Obj(g)
+    vm.h.objs[i].near[1] = .Hole
+    vm.h.objs[i].near[2] = .Hole
+    vm.h.objs[i].b |= ONE_WAITS | 1
+}
+
+/// Whether `await` can wait for this very promise: nobody has changed anything about promises since `own_promise` last looked. False does not
+/// say that somebody has.
+@inline
+fn Vm.own_quick(vm: Vm, o: u32) -> bool {
+    let i = o.to_u64()
+    vm.h.objs[i].kind is .Promise && vm.h.objs[i].shape.to_u64() == vm.jit.own_shape && vm.h.epoch.to_u64() == vm.jit.own_epoch && vm.realm == 0 && vm.h.objs[vm.protos[P_PROMISE].to_u64()].near[vm.promise_at[0].to_u64()] is .Obj(c) && c == vm.promise_funs[0]
+}
+
+/// `v` itself when it is an ordinary promise, or a new one following it.
+pub fn Vm.as_promise(mut vm: Vm, mut p: Prog, v: Value, parent: Value) -> u32 needs { Host } fails { Thrown } {
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Promise {
+        if vm.own_promise(o) { return o }
+        let c = vm.get(mut p, v, A_CONSTRUCTOR)?
+        if c == vm.quiet_get(.Obj(vm.protos[P_PROMISE]), A_CONSTRUCTOR) { return o }
+    }
+    let q = vm.new_promise()
+    if vm.tracing {
+        vm.pins.push(.Obj(q))
+        vm.trace(mut p, T_INIT, .Obj(q), parent)
+        vm.resolve(mut p, q, v)
+        vm.pins.truncate(vm.pins.len() - 1)
+        return q
+    }
+    vm.resolve(mut p, q, v)
+    q
+}
+
+fn n_X_promiseInit(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    // Turns a plain object, already given its prototype by `new`, into a promise.
+    let v = vm.arg(a, 0)
+    if v is .Obj(o) {
+        if vm.h.odd[o.to_u64()] == 0 && vm.h.objs[o.to_u64()].count == 0 && vm.h.objs[o.to_u64()].flags == 0 && vm.h.objs[o.to_u64()].kind is .Plain {
+            // Nothing in it yet: as good as one of `new_promise`.
+            vm.h.objs[o.to_u64()].kind = .Promise
+            vm.h.objs[o.to_u64()].flags = F_BARE
+            vm.h.objs[o.to_u64()].a = 0
+            vm.h.objs[o.to_u64()].b = 0
+        } else {
+            vm.h.turn(o.to_u64(), .Promise)
+            vm.init_promise(o)
+        }
+        if vm.tracing { vm.trace(mut p, T_INIT, v, .Undef) }
+        return v
+    }
+    let q = Value.Obj(vm.new_promise())
+    if vm.tracing {
+        vm.pins.push(q)
+        vm.trace(mut p, T_INIT, q, .Undef)
+        vm.pins.truncate(vm.pins.len() - 1)
+    }
+    q
+}
+
+/// What `Promise.resolve` gives, or null if somebody has changed what that depends on.
+fn n_X_promiseOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let v = vm.arg(a, 0)
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Promise { return if vm.own_promise(o) { v } else { .Null } }
+    .Obj(vm.as_promise(mut p, v, .Undef)?)
+}
+
+fn n_X_promiseThen(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let q = if vm.arg(a, 0) is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Promise { q } else if vm.arg(a, 3) is .Null { return .Null } else { let msg = "Method Promise.prototype.then called on incompatible receiver ${vm.describe(mut p, vm.arg(a, 0))}"; fail vm.type_error(mut p, msg) }
+    let next = vm.arg(a, 3)
+    // Null: only if it is one that nobody has changed.
+    if next is .Null {
+        if !vm.own_promise(q) { return .Null }
+        next = .Undef
+    }
+    if next is .Undef {
+        next = .Obj(vm.new_promise())
+        if vm.tracing {
+            vm.pins.push(next)
+            vm.trace(mut p, T_INIT, next, .Obj(q))
+            vm.pins.truncate(vm.pins.len() - 1)
+        }
+    }
+    vm.react(q, vm.arg(a, 1), vm.arg(a, 2), next)
+    vm.tell_now(mut p, next)
+    next
+}
+
+/// `%promiseLast(promise, f)`: what `finally` gives for a promise that nobody has changed, or null. The function stands in a cell: so it is
+/// known from others that are called with what the promise came to.
+fn n_X_promiseLast(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let q = if vm.arg(a, 0) is .Obj(q) && !vm.tracing && vm.queues.len() == 0 && vm.own_promise(q) { q } else { return .Null }
+    let next = vm.new_promise()
+    let f = Value.Cell(vm.h.cell(vm.arg(a, 1)))
+    vm.react(q, f, f, .Obj(next))
+    vm.tell_now(mut p, .Obj(next))
+    .Obj(next)
+}
+
+/// The promise before that of a `finally`, `q`, has come to `v`.
+fn Vm.last_words(mut vm: Vm, mut p: Prog, f: Value, q: u32, mode: u32, v: Value) needs { Host } fails { Thrown } {
+    let was = vm.doing
+    vm.doing = q
+    let r = try vm.call(mut p, f, .Undef, [])
+    vm.doing = was
+    match move r {
+        .Ok(x) => {
+            let known = if v is .Obj(o) { mode != 0 || vm.thenless.0 == vm.h.objs[o.to_u64()].shape && vm.thenless.1 == vm.h.epoch && vm.h.objs[o.to_u64()].kind is .Plain } else { true }
+            let own = vm.promise_funs[0]
+            if !(x is .Obj(_)) && known && vm.own_promise(q) && own != NONE && !vm.tracing { return vm.enqueue(job(JOB_LATER, mode, NONE, .Hole, v, .Obj(q)), .Hole) }
+            // All the way: a promise for what it gave, and one after that.
+            vm.pins.push(x)
+            let made = vm.helper(mut p, "afterwards")
+            match try vm.call(mut p, made, .Undef, [x, v, .Bool(mode != 0)]) {
+                .Ok(y) => {
+                    vm.pins.push(y)
+                    vm.resolve(mut p, q, y)
+                }
+                .Err(_) => vm.last_failed(mut p, q)?
+            }
+        }
+        .Err(_) => vm.last_failed(mut p, q)?
+    }
+}
+
+fn Vm.last_failed(mut vm: Vm, mut p: Prog, q: u32) needs { Host } fails { Thrown } {
+    if vm.exit is .Some(_) { return }
+    if vm.due.hit == 1 || vm.due.hit == 2 { fail Thrown {} }
+    let e = vm.exc
+    vm.pins.push(e)
+    vm.settle_bad(mut p, q, e)?
+}
+
+/// See `tellRejections`. `keep` is still wanted afterwards.
+fn Vm.tell_now(mut vm: Vm, mut p: Prog, keep: Value) needs { Host } {
+    // That a rejection is handled after all is told at once, while the one who did it is still running.
+    if vm.events.len() != 0 && vm.events[vm.events.len() - 1].0 == 1 && vm.depth + 3 < MAX_DEPTH && vm.frames.len() + 10 < vm.most {
+        let tell = vm.helper(mut p, "tellRejections")
+        if vm.callable(tell) {
+            let (exc, res, mark) = (vm.exc, vm.res, vm.pins.len())
+            for v in [exc, res, keep] { vm.pins.push(v) }
+            let _ = try vm.call(mut p, tell, .Undef, [])
+            vm.pins.truncate(mark)
+            vm.exc = exc
+            vm.res = res
+        }
+    }
+}
+
+/// `%promiseJoin(value, index, state)`: the promise that `Promise.all` and its like would make of a value tells `state` how it ends, see
+/// `joined`. False, and nothing has been done, if that is not as simple as it is for a plain value or a promise nobody changed.
+fn n_X_promiseJoin(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.tracing || vm.realm != 0 { return .Bool(false) }
+    let v = vm.arg(a, 0)
+    let q = if v is .Obj(o) {
+        if !vm.own_promise(o) { return .Bool(false) }
+        o
+    } else {
+        let q = vm.new_promise()
+        if !vm.own_promise(q) { return .Bool(false) }
+        vm.settle(q, 1, v)
+        q
+    }
+    vm.react(q, vm.arg(a, 1), vm.arg(a, 1), vm.arg(a, 2))
+    vm.tell_now(mut p, .Obj(q))
+    .Bool(true)
+}
+
+/// One of those that `Promise.all` and its like wait for has ended. `s` is `[name, how many are left, what they gave, the promise for all, what
+/// to do, what makes an error of all errors]`, the fifth 0 for `all`, 1 for `allSettled`, 2 for `race` and 3 for `any`.
+fn Vm.joined(mut vm: Vm, mut p: Prog, s: u64, at: f64, mode: u32, v: Value) needs { Host } {
+    let l = vm.h.rest[s].elems.clone()
+    let (left, out, q, how) = (if l[1] is .Num(n) { n } else { 0.0 }, if l[2] is .Obj(o) { o } else { return }, if l[3] is .Obj(q) { q } else { return }, if l[4] is .Num(n) { n } else { 0.0 })
+    if how == 2.0 || how == 0.0 && mode != 0 || how == 3.0 && mode == 0 { return vm.settle_once(mut p, q, mode, v) }
+    let x = v
+    if how == 1.0 {
+        let o = vm.h.obj(.Plain, vm.protos[P_OBJECT])
+        let (status, word, k) = (vm.h.atoms.intern("status"), vm.s(if mode == 0 { "fulfilled" } else { "rejected" }), vm.h.atoms.intern(if mode == 0 { "value" } else { "reason" }))
+        vm.h.put(o, status, word, P_ALL)
+        vm.h.put(o, k, v, P_ALL)
+        x = .Obj(o)
+    }
+    let i = out.to_u64()
+    vm.h.touch(i)
+    if at.to_u64() < vm.h.rest[i].elems.len() { vm.h.rest[i].elems[at.to_u64()] = x }
+    vm.h.touch(s)
+    vm.h.rest[s].elems[1] = .Num(left - 1.0)
+    if left != 1.0 { return }
+    if how == 3.0 {
+        // The job holds on to all of it.
+        let e = try { vm.call(mut p, l[5], .Undef, [.Obj(out)])? } catch { Thrown { .. } => vm.exc }
+        return vm.settle_once(mut p, q, 1, e)
+    }
+    vm.settle_once(mut p, q, 0, .Obj(out))
+}
+
+/// Settles `q` in place of the functions made with it, which work only once.
+fn Vm.settle_once(mut vm: Vm, mut p: Prog, q: u32, mode: u32, v: Value) needs { Host } {
+    if vm.h.objs[q.to_u64()].b & 2 != 0 {
+        let hook = vm.h.atoms.intern("settledAgain")
+        let tell = vm.quiet_get(.Obj(vm.hidden), hook)
+        if vm.callable(tell) { let _ = try vm.call(mut p, tell, .Undef, [.Num(if mode == 0 { 3.0 } else { 2.0 }), .Obj(q), v]) }
+        return
+    }
+    vm.h.objs[q.to_u64()].b |= 2
+    if mode == 0 { vm.resolve(mut p, q, v) } else { vm.reject(mut p, q, v) }
+}
+
+fn n_X_promiseResolve(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(q) { if vm.arg(a, 2) is .Bool(true) { vm.settle_once(mut p, q, 0, vm.arg(a, 1)) } else { vm.resolve(mut p, q, vm.arg(a, 1)) } }
+    .Undef
+}
+
+fn n_X_promiseReject(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(q) { if vm.arg(a, 2) is .Bool(true) { vm.settle_once(mut p, q, 1, vm.arg(a, 1)) } else { vm.reject(mut p, q, vm.arg(a, 1)) } }
+    .Undef
+}
+
+/// `[state, value]`, or undefined when it is no promise.
+fn n_X_promiseState(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Promise { return vm.array([.Num(vm.h.objs[q.to_u64()].a.to_f64()), if vm.h.objs[q.to_u64()].a != 0 { vm.outcome(q) } else { .Undef }]) }
+    .Undef
+}
+
+/// Runs queued jobs until none are left. Fails when one throws outside any promise.
+pub fn Vm.drain(mut vm: Vm, mut p: Prog) needs { Host } fails { Thrown } {
+    let outer = vm.frame
+    if !(outer is .Undef) { vm.pins.push(outer) }
+    vm.frame = .Undef
+    let frames = vm.pins.len()
+    let r = try vm.drain_all(mut p)
+    if !(outer is .Undef) { vm.pins.truncate(frames - 1) }
+    vm.frame = outer
+    r?
+}
+
+/// Whether the next job is what is most frequent: an ordinary function is called with what a promise came to, for another one. And nothing
+/// else is to be done before.
+@inline
+fn Vm.react_next(vm: Vm) -> bool {
+    let k = vm.job_at
+    if k >= vm.jobs.len() || k >= 4096 || vm.jobs[k].what != JOB_REACT || vm.jit.quiet == 0 || vm.h.debt > vm.h.limit || vm.due.on { return false }
+    let f = if vm.jobs[k].x is .Obj(f) { f } else { return false }
+    let q = if vm.jobs[k].z is .Obj(q) { q } else { return false }
+    vm.h.objs[f.to_u64()].kind is .Func && vm.h.objs[q.to_u64()].kind is .Promise
+}
+
+/// Begins that job, unless the function is something special: then nothing has happened.
+fn Vm.react_go(mut vm: Vm, mut p: Prog) -> bool needs { Host } {
+    let k = vm.job_at
+    let (f, q, v) = (vm.jobs[k].x, vm.jobs[k].z, vm.jobs[k].y)
+    let at = vm.top(mut p) + 1
+    if at + 8 >= vm.regs.len() { return false }
+    let o = if f is .Obj(o) { o } else { return false }
+    vm.regs[at] = f
+    vm.regs[at + 1] = .Undef
+    vm.regs[at + 2] = v
+    if !vm.hop_as(mut p, o, at, 1, 0, false, .Nested) { return false }
+    vm.pins[vm.going_pin] = q
+    vm.doing = if q is .Obj(x) { x } else { NONE }
+    vm.job_at = k + 1
+    if vm.job_at == vm.jobs.len() {
+        vm.jobs.clear()
+        vm.job_at = 0
+    }
+    true
+}
+
+/// The function a promise called gives `v`. False when the next one of that kind is running now, as with `over`.
+fn Vm.reacted(mut vm: Vm, mut p: Prog, v: Value, ret: u64) -> bool needs { Host } {
+    vm.ip = ret
+    vm.res = .Undef
+    let (q, going) = (vm.doing, vm.going)
+    vm.going = NOT_GOING
+    if v is .Obj(_) {
+        vm.pins[vm.going_pin + 1] = v
+        vm.doing = NONE
+        vm.resolve(mut p, q, v)
+    } else {
+        if vm.tracing { vm.trace(mut p, T_SETTLED, .Obj(q), .Undef) }
+        vm.settle(q, 1, v)
+    }
+    // Somebody may have begun to listen in the meantime.
+    if vm.tracing { vm.trace(mut p, T_AFTER, .Obj(q), .Undef) }
+    if !vm.react_next() || vm.exit is .Some(_) { return true }
+    vm.frame = .Undef
+    vm.going = going
+    if vm.react_go(mut p) { return false }
+    vm.going = NOT_GOING
+    true
+}
+
+/// What is left to do when no other followed: `open` if the function for `q` has not given anything yet but `r`.
+fn Vm.react_end(mut vm: Vm, mut p: Prog, q: u32, open: bool, move r: Result<Value, Thrown>) needs { Host } fails { Thrown } {
+    match move r {
+        .Ok(x) => if open {
+            vm.pins.push(x)
+            vm.resolve(mut p, q, x)
+            if vm.tracing { vm.trace(mut p, T_AFTER, .Obj(q), .Undef) }
+        }
+        .Err(_) => {
+            if vm.exit is .Some(_) { return }
+            if vm.due.hit == 1 || vm.due.hit == 2 { fail Thrown {} }
+            let e = vm.exc
+            vm.pins.push(e)
+            vm.settle_bad(mut p, q, e)?
+            if vm.tracing { vm.trace(mut p, T_AFTER, .Obj(q), .Undef) }
+        }
+    }
+}
+
+fn Vm.drain_all(mut vm: Vm, mut p: Prog) needs { Host } fails { Thrown } {
+    while vm.job_at < vm.jobs.len() && vm.exit is .None {
+        if vm.jobs[vm.job_at].what == JOB_RESUME && vm.jit.quiet != 0 && vm.job_at < 4096 && vm.h.debt <= vm.h.limit {
+            // The most frequent one, as below.
+            let (g, mode, v) = (vm.jobs[vm.job_at].who, vm.jobs[vm.job_at].mode, vm.jobs[vm.job_at].x)
+            vm.job_at += 1
+            let mark = vm.pins.len()
+            vm.pins.push(.Obj(g))
+            vm.pins.push(v)
+            let was = vm.open()
+            let pump = vm.jit.pump
+            vm.jit.pump = g.to_u64()
+            let r = try vm.wake(mut p, g, mode, v)
+            vm.jit.pump = pump
+            vm.safe = was
+            vm.pins.truncate(mark)
+            vm.frame = .Undef
+            r?
+            continue
+        }
+        if vm.react_next() {
+            let mark = vm.pins.len()
+            vm.pins.push(.Undef)
+            vm.pins.push(.Undef)
+            let (doing, going, pin, ip, was) = (vm.doing, vm.going, vm.going_pin, vm.ip, vm.open())
+            vm.going = vm.frames.len()
+            vm.going_pin = mark
+            if vm.react_go(mut p) {
+                let r = try vm.run(mut p)
+                let q = vm.doing
+                // One that waits for something gives its promise without coming to an end.
+                let open = vm.going != NOT_GOING
+                vm.doing = doing
+                vm.going = going
+                vm.going_pin = pin
+                vm.ip = ip
+                let s = try vm.react_end(mut p, q, open, move r)
+                vm.safe = was
+                vm.pins.truncate(mark)
+                vm.frame = .Undef
+                s?
+                continue
+            }
+            vm.going = going
+            vm.going_pin = pin
+            vm.safe = was
+            vm.pins.truncate(mark)
+        }
+        let j = vm.jobs[vm.job_at]
+        vm.job_at += 1
+        if vm.job_at > 4096 && vm.job_at * 2 > vm.jobs.len() {
+            vm.jobs.drop_front(vm.job_at)
+            vm.job_at = 0
+        }
+        if j.what == JOB_FRAME {
+            vm.frame = j.x
+            continue
+        }
+        // The job in hand is no longer in the queue, so it is held here.
+        let mark = vm.pins.len()
+        if j.who != NONE { vm.pins.push(.Obj(j.who)) }
+        vm.pins.push(j.x)
+        vm.pins.push(j.y)
+        if j.what == JOB_REACT { vm.pins.push(j.z) }
+        let was = vm.open()
+        let r = try {
+            if vm.h.debt > vm.h.limit {
+                if vm.settled() && (!vm.due.on || vm.h.debt > vm.due.limit) { vm.tidy(mut p, false) }
+                if vm.due.on { vm.pause(mut p)? }
+            }
+            vm.job(mut p, j)?
+        }
+        vm.safe = was
+        vm.pins.truncate(mark)
+        vm.frame = .Undef
+        r?
+    }
+    if vm.job_at >= vm.jobs.len() {
+        vm.jobs.clear()
+        vm.job_at = 0
+    }
+}
+
+/// One job. The caller holds on to what it is made of.
+fn Vm.job(mut vm: Vm, mut p: Prog, j: Job) needs { Host } fails { Thrown } {
+    match j.what {
+        JOB_CALL => { let _ = vm.call(mut p, j.x, .Undef, [j.y])? }
+        JOB_RESUME => {
+            let (g, mode, v, known) = (j.who, j.mode, j.x, j.y)
+            if !vm.tracing || !(known is .Obj(_)) {
+                let was = vm.jit.pump
+                vm.jit.pump = g.to_u64()
+                let r = try vm.wake(mut p, g, mode, v)
+                vm.jit.pump = was
+                r?
+                return
+            }
+            vm.trace(mut p, T_BEFORE, known, .Undef)
+            let r = try vm.wake(mut p, g, mode, v)
+            vm.trace(mut p, T_SETTLED, known, .Undef)
+            vm.trace(mut p, T_AFTER, known, .Undef)
+            r?
+        }
+        JOB_REACT => {
+            let (f, v, mode, next) = (j.x, j.y, j.mode, j.z)
+            if !vm.callable(f) {
+                if f is .Cell(c) && next is .Obj(q) { return vm.last_words(mut p, vm.h.cells[c.to_u64()], q, mode, v)? }
+                if f is .Num(i) && next is .Obj(s) && vm.h.objs[s.to_u64()].kind is .Array { return vm.joined(mut p, s.to_u64(), i, mode, v) }
+                if next is .Obj(q) {
+                    if vm.tracing { vm.trace(mut p, T_BEFORE, next, .Undef) }
+                    if mode == 0 { vm.settle_like(mut p, q, v) } else { vm.settle_bad(mut p, q, v)? }
+                    if vm.tracing { vm.trace(mut p, T_AFTER, next, .Undef) }
+                }
+                return
+            }
+            let told = vm.tracing
+            if told {
+                vm.trace(mut p, T_BEFORE, next, .Undef)
+            }
+            let was = vm.doing
+            vm.doing = if next is .Obj(q) { q } else { NONE }
+            let r = try vm.call(mut p, f, .Undef, [v])
+            vm.doing = was
+            match move r {
+                .Ok(x) => {
+                    vm.pins.push(x)
+                    if next is .Obj(q) { vm.settle_like(mut p, q, x) }
+                }
+                .Err(_) => {
+                    if vm.exit is .Some(_) { return }
+                    if vm.due.hit == 1 || vm.due.hit == 2 { fail Thrown {} }
+                    let e = vm.exc
+                    vm.pins.push(e)
+                    if next is .Obj(q) { vm.settle_bad(mut p, q, e)? } else { fail Thrown {} }
+                }
+            }
+            if vm.tracing { vm.trace(mut p, T_AFTER, next, .Undef) }
+        }
+        JOB_LATER => vm.enqueue(job(JOB_REACT, j.mode, NONE, .Hole, j.y, j.z), .Hole)
+        JOB_THENABLE => {
+            let (q, v, f) = (j.who, j.x, j.y)
+            let told = vm.tracing
+            if told {
+                vm.trace(mut p, T_BEFORE, .Obj(q), .Undef)
+            }
+            let own = v is .Obj(o) && f is .Obj(g) && g == vm.promise_funs[1] && vm.own_promise(o) || v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Promise && f is .Obj(g) && vm.h.objs[g.to_u64()].kind is .Func && f == vm.quiet_get(.Obj(vm.protos[P_PROMISE]), A_THEN) && vm.quiet_get(v, A_CONSTRUCTOR) == vm.quiet_get(.Obj(vm.protos[P_PROMISE]), A_CONSTRUCTOR) && vm.inner_file(p, p.funs[vm.h.objs[g.to_u64()].a.to_u64()].file)
+            if own && !told && v is .Obj(o) {
+                vm.react(o, .Hole, .Hole, .Obj(q))
+                return
+            }
+            let made = vm.helper(mut p, "resolvers")
+            let pair = vm.call(mut p, made, .Undef, [.Obj(q)])?
+            vm.pins.push(pair)
+            let (yes, no) = (vm.get_at(mut p, pair, 0)?, vm.get_at(mut p, pair, 1)?)
+            for x in [yes, no] { vm.pins.push(x) }
+            let r = try vm.call(mut p, f, v, [yes, no])
+            if r is .Err(_) {
+                if vm.exit is .Some(_) { return }
+                let _ = vm.call(mut p, no, .Undef, [vm.exc])?
+            }
+            if vm.tracing { vm.trace(mut p, T_AFTER, .Obj(q), .Undef) }
+        }
+        _ => {}
+    }
+}
+
+/// A derived promise is ours, or a capability `[promise, resolve, reject]` made by a subclass.
+fn Vm.settle_like(mut vm: Vm, mut p: Prog, q: u32, v: Value) needs { Host } {
+    if vm.h.objs[q.to_u64()].kind is .Promise { return vm.resolve(mut p, q, v) }
+    if vm.h.objs[q.to_u64()].kind is .Array { let _ = try vm.call(mut p, vm.h.rest[q.to_u64()].elems[1], .Undef, [v]) }
+}
+
+fn Vm.settle_bad(mut vm: Vm, mut p: Prog, q: u32, v: Value) needs { Host } fails { Thrown } {
+    if vm.h.objs[q.to_u64()].kind is .Promise { return vm.reject(mut p, q, v) }
+    if vm.h.objs[q.to_u64()].kind is .Array { let _ = vm.call(mut p, vm.h.rest[q.to_u64()].elems[2], .Undef, [v])? }
+}
+
+/// Continues an async function after an `await`.
+fn Vm.wake(mut vm: Vm, mut p: Prog, g: u32, mode: u32, v: Value) needs { Host } fails { Thrown } {
+    if vm.h.rest[g.to_u64()].num == 4.0 {
+        // An async generator that has come to its end, and somebody wanted it to return this.
+        vm.h.rest[g.to_u64()].num = 3.0
+        vm.answer(mut p, g, mode == 0, v, true)
+        vm.answer_rest(mut p, g)
+        return
+    }
+    let home = vm.realm
+    let there = if vm.h.rest[g.to_u64()].elems.len() != 0 && vm.h.rest[g.to_u64()].elems[0] is .Obj(me) { vm.realm_of(me) } else { home }
+    if there == home { return vm.wake_here(mut p, g, mode, v)? }
+    vm.enter_realm(there)
+    let r = try vm.wake_here(mut p, g, mode, v)
+    vm.enter_realm(home)
+    r?
+}
+
+fn Vm.wake_here(mut vm: Vm, mut p: Prog, g: u32, mode: u32, v: Value) needs { Host } fails { Thrown } {
+    let ip = vm.ip
+    let r = try vm.resume(mut p, g, mode, v, 0, .Nested)
+    if r is .Err(_) {
+        // Thrown into the function itself: let its own handlers see it first.
+        match vm.unwind(mut p) {
+            .Go => {}
+            .Done(_) => {
+                vm.ip = ip
+                return
+            }
+            .Out => {
+                vm.ip = ip
+                fail Thrown {}
+            }
+        }
+    }
+    let _ = vm.run(mut p)?
+    vm.ip = ip
+}
+
+/// `%frame()`: what is carried along; `%frame(x)` puts another in its place, and gives the one there was.
+fn n_X_frame(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let was = vm.frame
+    if a.n != 0 { vm.frame = vm.arg(a, 0) }
+    was
+}

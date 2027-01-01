@@ -1,0 +1,23 @@
+/// The runtime as a WebAssembly library: one call runs one program.
+namespace vein
+
+/// Runs a program and copies what it wrote into `out`, as pieces that each start with 1 (output) or 2 (errors)
+/// and end with 0. The last piece starts with 3 and holds the exit status. Gives how many bytes there were,
+/// which can be more than fitted.
+@export("vein_run")
+pub fn web_run(src: [u8], wall: f64, zone: f64, mut out: [u8]) -> u32 {
+    let (code, bytes) = perform([("/main.ts", std.text.from_utf8_lossy(src))], wall, zone)
+    bytes.push(3)
+    for b in std.bytes.of_str("$code") { bytes.push(b) }
+    bytes.push(0)
+    for i in 0..std.num.min(bytes.len(), out.len()) { out[i] = bytes[i] }
+    bytes.len().to_u32()
+}
+
+/// Runs the first of some files in a world made of them.
+pub fn perform(files: Vec<(str, str)>, wall: f64, zone: f64) -> (i32, Vec<u8>) {
+    let entry = files[0].0.clone()
+    let s = stage(files, wall, zone)
+    let code = provide { Host.Stage(s) } { command([entry]) }
+    (code, finish(move s))
+}

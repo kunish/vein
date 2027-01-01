@@ -1,0 +1,3 @@
+class Sub extends Promise { static n = 0; constructor(f: any) { super(f); Sub.n++ } }
+const c = async (name: string, f: () => any) => { Sub.n = 0; const v = await f(); console.log(name, v, Sub.n) }
+;(async () => { await c('await', () => Sub.resolve(1)); await c('then', () => Sub.resolve(1).then((x) => x)); await c('ret', () => Promise.resolve().then(() => Sub.resolve(2))); await c('subret', () => Sub.resolve().then(() => Sub.resolve(2))); await c('async', async () => { const x = await Sub.resolve(3); return x }); await c('asyncret', async () => Sub.resolve(3)); await c('all', () => Promise.all([Sub.resolve(3)])); await c('fin', () => Sub.resolve(1).finally(() => 1)); await c('res', () => new Promise((r) => r(Sub.resolve(1)))) })()

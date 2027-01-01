@@ -1,0 +1,174 @@
+/// How an expression is called in messages such as "a.b is not a function": the way V8 prints it, not the way it was written.
+namespace vein
+
+const BETWEEN: str = "(intermediate value)"
+
+/// What an expression is wanted for: to be called or spread, for a loop to go over, or to be taken apart by a pattern.
+@derive(Copy, Eq)
+pub enum Said { Callee, Loop, Parts }
+
+/// The printed form of the expression `src`; empty when it can not be read on its own.
+fn Vm.say_callee(mut vm: Vm, src: str, whole: bool, why: Said) -> str {
+    let s = src.clone()
+    // Where a callee was in parentheses only the last one may be part of it.
+    let deep = 0i64
+    let cut = false
+    for b in std.bytes.of_str(s) { if b == 40 { deep += 1 } else if b == 41 { deep -= 1 } }
+    while deep < 0 {
+        let t = s.trim()
+        if !t.ends_with(")") { return "" }
+        s = t[0..t.len() - 1].clone()
+        deep += 1
+        cut = true
+    }
+    while deep > 0 {
+        let t = s.trim()
+        if !t.starts_with("(") { return "" }
+        s = t[1..t.len()].clone()
+        deep -= 1
+        cut = true
+    }
+    let atoms = std.mem.replace(mut vm.h.atoms, Atoms.empty())
+    let how = How { goal: .Script, trusted: true, params: [], site: .None, look: false, plain: false, natives: false, strict: false, open: false }
+    let t = try { parse(std.bytes.of_str("($s\n)"), how, move atoms, mut vm.h.atoms)? } catch { SyntaxFault { .. } => return "" }
+    let body = t.node(t.funs[0].body)
+    if t.len(body.a) != 1 { return "" }
+    let first = t.node(t.lists[body.a.to_u64() + 1])
+    if !(first.k is .Expr) { return "" }
+    let n = first.a
+    if t.node(n).k is .Chain && !cut && !whole { n = t.node(n).a }
+    // V8 finds the expression again by its position, which it can not for all of them.
+    let k = t.node(n).k
+    if why is .Loop | .Parts && k is .And | .Or | .Coalesce | .Chain { return "" }
+    if why is .Parts && k is .Bin | .Assign | .AndAssign | .OrAssign | .QQAssign | .Update | .Member | .Index | .Private | .Seq { return "" }
+    vm.h.atoms.say(t, n)
+}
+
+/// What stands for an expression, or for the lack of a name for it.
+fn Atoms.say(a: Atoms, t: Tree, n: u32) -> str {
+    let s = a.say_bare(t, n)
+    if s == "" { BETWEEN } else { s }
+}
+
+fn Atoms.say_name(a: Atoms, atom: u32) -> str { a.names[atom.to_u64()].clone() }
+
+fn Atoms.say_bare(a: Atoms, t: Tree, at: u32) -> str {
+    let n = t.node(at)
+    match n.k {
+        .Num => number_text(t.nums[n.a.to_u64()])
+        .Str => "\"${a.say_name(n.a)}\""
+        .Tpl => {
+            let count = t.len(n.a)
+            if count == 1 { return "\"${a.say_name(t.lists[n.a.to_u64() + 1])}\"" }
+            let s = ""
+            for i in 0..count { if i % 2 == 1 { s.push(a.say(t, t.lists[n.a.to_u64() + 1 + i.to_u64()])) } }
+            s
+        }
+        .Regex => "/${a.say_name(n.a)}/${a.say_name(n.b)}"
+        .Ident => a.say_name(n.a)
+        .This => "this"
+        .NewTarget => ".new.target"
+        .Null => "null"
+        .True => "true"
+        .False => "false"
+        .Array => {
+            let s = "["
+            for i in 0..t.len(n.a) {
+                if i != 0 { s.push(",") }
+                let e = t.lists[n.a.to_u64() + 1 + i.to_u64()]
+                s.push(if e == 0 { BETWEEN } else { a.say(t, e) })
+            }
+            "$s]"
+        }
+        .Object => {
+            let s = "{"
+            for _ in 0..t.len(n.a) { s.push(BETWEEN) }
+            "$s}"
+        }
+        .Spread => "(...${a.say(t, n.a)})"
+        .Neg => if t.node(n.a).k is .Num { "-${a.say(t, n.a)}" } else { "(-${a.say(t, n.a)})" }
+        .Not => "(!${a.say(t, n.a)})"
+        .Plus => "(+${a.say(t, n.a)})"
+        .BitNot => "(~${a.say(t, n.a)})"
+        .Typeof => "(typeof ${a.say(t, n.a)})"
+        .Void => "(void ${a.say(t, n.a)})"
+        .Delete => "(delete ${a.say(t, n.a)})"
+        .Update => {
+            let sign = if n.a == 1 { "++" } else { "--" }
+            if n.c == 1 { "($sign${a.say(t, n.b)})" } else { "(${a.say(t, n.b)}$sign)" }
+        }
+        .Bin => {
+            let what = Bop.of(n.a)
+            let sign = bop_text(what)
+            if what is .Ne { return "(!(${a.say(t, n.b)} == ${a.say(t, n.c)}))" }
+            if what is .SNe { return "(!(${a.say(t, n.b)} === ${a.say(t, n.c)}))" }
+            let flat = !(what is .Exp | .Lt | .Gt | .Le | .Ge | .Eq | .SEq | .In | .InstanceOf)
+            "(${if flat { a.say_left(t, n, sign) } else { a.say(t, n.b) }} $sign ${a.say(t, n.c)})"
+        }
+        .And => "(${a.say_side(t, n, "&&")})"
+        .Or => "(${a.say_side(t, n, "||")})"
+        .Coalesce => "(${a.say_side(t, n, "??")})"
+        .Seq => {
+            let s = "("
+            for i in 0..t.len(n.a) {
+                if i != 0 { s.push(" , ") }
+                s.push(a.say(t, t.lists[n.a.to_u64() + 1 + i.to_u64()]))
+            }
+            "$s)"
+        }
+        .Assign => a.say(t, n.b)
+        .AndAssign | .OrAssign | .QQAssign => a.say(t, n.a)
+        .Cond => "$BETWEEN$BETWEEN$BETWEEN"
+        .Call => "${a.say(t, n.a)}${if n.c == 1 { "?." } else { "" }}(...)"
+        .Tagged => "${a.say(t, n.a)}(...)"
+        .Member | .Private => "${a.say(t, n.a)}${if n.c == 1 { "?." } else { "." }}${a.say_name(n.b)}"
+        .Index => {
+            let k = t.node(n.b)
+            if k.k is .Str { return "${a.say(t, n.a)}${if n.c == 1 { "?." } else { "." }}${a.say_name(k.a)}" }
+            if k.k is .Tpl && t.len(k.a) == 1 { return "${a.say(t, n.a)}${if n.c == 1 { "?." } else { "." }}${a.say_name(t.lists[k.a.to_u64() + 1])}" }
+            "${a.say(t, n.a)}${if n.c == 1 { "?." } else { "" }}[${a.say(t, n.b)}]"
+        }
+        .ImportCall => "ImportCall(${a.say(t, n.a)})"
+        _ => ""
+    }
+}
+
+/// The left side of an operator: a chain of the same one is printed without more parentheses.
+fn Atoms.say_left(a: Atoms, t: Tree, n: Node, sign: str) -> str {
+    let l = t.node(n.b)
+    if l.k is .Bin && l.a & 31 == n.a & 31 && l.d & N_PAREN == 0 { return "${a.say_left(t, l, sign)} $sign ${a.say(t, l.c)}" }
+    a.say(t, n.b)
+}
+
+fn Atoms.say_side(a: Atoms, t: Tree, n: Node, sign: str) -> str {
+    let l = t.node(n.a)
+    let left = if l.k == n.k { a.say_side(t, l, sign) } else { a.say(t, n.a) }
+    "$left $sign ${a.say(t, n.b)}"
+}
+
+fn bop_text(b: Bop) -> str {
+    match b {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Mod => "%"
+        .Exp => "**"
+        .Shl => "<<"
+        .Shr => ">>"
+        .UShr => ">>>"
+        .BitAnd => "&"
+        .BitOr => "|"
+        .BitXor => "^"
+        .Lt => "<"
+        .Gt => ">"
+        .Le => "<="
+        .Ge => ">="
+        .Eq => "=="
+        .Ne => "!="
+        .SEq => "==="
+        .SNe => "!=="
+        .In => "in"
+        .InstanceOf => "instanceof"
+    }
+}

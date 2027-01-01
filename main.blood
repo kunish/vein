@@ -1,0 +1,147 @@
+namespace vein
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let code = provide { std.Unsafe } { provide { C } { provide { System } { command(std.os.args()) } } }
+    if code != 0 { std.sys.Process.exit((code & 255).to_u8()) }
+}
+
+/// Where a worker's thread starts. `at` is the block of memory it shares with the thread that started it (see `boot/worker.js`).
+@target(os: "linux")
+@export("vein_thread")
+pub fn thread(at: u64) -> u64 {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { C } { provide { System } { loop (job: u64 = at) { if job == 0 { break 0 } else { continue(work(job)) } } } } } }
+}
+
+/// Node inside another program (`native/v8.cc` has the C++ side): `count` words at `words`, where the library lies, and what is to be
+/// done, a text for `boot/embed.js`. Answers with the exit code.
+@target(os: "linux")
+@export("vein_node")
+pub fn node(count: u64, words: u64, home: u64, job: u64) -> u64 {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { C } { provide { System } {
+        let args: Vec<str> = []
+        for i in 0..count { args.push(words_at(Host.peek(words + 8 * i, 8))) }
+        run_node_with(args, words_at(home), 0, home, job).to_u32().to_u64()
+    } } } }
+}
+
+fn words_at(at: u64) -> str needs { Host } {
+    let (n, _) = Host.ccall(Host.symbol("", "strlen"), [at])
+    std.text.from_utf8_lossy(Host.fetch(at, n))
+}
+
+/// The hub's list of threads that wait for a worker to run. Each entry: the next one, the block of its next worker, a semaphore.
+pub const HUB_IDLE: u64 = 168
+
+/// One worker from beginning to end; then waits for the next, whose block it answers with. Memory a thread has taken from Blood
+/// stays its own, and only a thread Blood has started gives it back at its end: a new one for every worker would leak.
+fn work(at: u64) -> u64 needs { Host } {
+    let exe = Host.real("/proc/self/exe") ?? ""
+    let given = Host.peek(Host.peek(at + W_HUB, 8) + HUB_HOME, 8)
+    let code = run_node([exe.clone()], if given != 0 { words_at(given) } else { home_of(exe) ?? "" }, at)
+    // The one who started it hears of the end last, when nothing here is left to do.
+    if Host.peek(at + W_STATE, 4) < 2 { Host.poke(at + W_CODE, 4, code.to_u32().to_u64()) }
+    let (hub, write) = (Host.peek(at + W_HUB, 8), Host.symbol("", "write"))
+    let (idle, _) = Host.ccall(Host.symbol("", "calloc"), [1, 64])
+    Host.poke(idle + 56, 8, 1)
+    let _ = Host.ccall(Host.symbol("", "sem_init"), [idle + 16, 0, 0])
+    let _ = Host.ccall(Host.symbol("", "pthread_mutex_lock"), [hub])
+    Host.poke(idle, 8, Host.peek(hub + HUB_IDLE, 8))
+    Host.poke(hub + HUB_IDLE, 8, idle)
+    let fd = Host.peek(at + W_PARENT, 4)
+    Host.poke(at + W_STATE, 4, 3)
+    if fd != 0 { let _ = Host.ccall(write, [fd, idle + 56, 8]) }
+    let _ = Host.ccall(Host.symbol("", "pthread_mutex_unlock"), [hub])
+    let wait = Host.symbol("", "sem_wait")
+    // Only the semaphore says that the other side is done with the entry: seeing the block there already is not enough to free it.
+    loop { let (r, _) = Host.ccall(wait, [idle + 16]); if r == 0 && Host.peek(idle + 8, 8) != 0 { break } }
+    let job = Host.peek(idle + 8, 8)
+    let _ = Host.ccall(Host.symbol("", "free"), [idle])
+    job
+}
+
+/// Where the library lies when the program is Node: beside it, or where it says at its own end after it has been copied away
+/// (`vein-home:`, the path, the path's length in four bytes; `dev.sh` writes that).
+fn home_of(exe: str) -> Option<str> needs { Host } {
+    let near = directory(directory(exe))
+    if exe.ends_with("/node") && (try { Host.stat("$near/boot/main.js")? }) is .Ok(_) { return .Some(near) }
+    let (at, _) = Host.ccall(Host.symbol("", "calloc"), [1025, 1])
+    Host.put(at, std.bytes.of_str("/proc/self/exe"))
+    let (fd, _) = Host.ccall(Host.symbol("", "open"), [at, 0x80000])
+    if (fd & 0x8000_0000) != 0 { return .None }
+    let (size, _) = Host.ccall(Host.symbol("", "lseek"), [fd, 0, 2])
+    if size < 1024 { return .None }
+    let (n, _) = Host.ccall(Host.symbol("", "pread"), [fd, at, 1024, size - 1024])
+    let room = Host.fetch(at, 1024)
+    let _ = Host.ccall(Host.symbol("", "free"), [at])
+    let _ = Host.ccall(Host.symbol("", "close"), [fd])
+    if n != 1024 { return .None }
+    let len = room[1020].to_u64() | room[1021].to_u64() << 8
+    if len == 0 || len > 1000 || room[1022] != 0 || room[1023] != 0 { return .None }
+    let text = std.text.from_utf8_lossy(room[1020 - len - 10..1020])
+    if text.starts_with("vein-home:") { .Some(text[10..text.len()].clone()) } else { .None }
+}
+
+fn command(args: Vec<str>) -> i32 needs { Host } {
+    // Under the name `node` it is Node: Node's own library on bindings of ours, kept beside the program.
+    let exe = Host.real("/proc/self/exe") ?? ""
+    if args.len() > 4 && args[0] == "--node-image" { return make_image(args[1..].to_vec(), .Some((exe.clone(), args[1].clone()))) }
+    if home_of(exe) is .Some(home) {
+        let list: Vec<str> = [exe.clone()]
+        for a in args { list.push(a.clone()) }
+        return run_node(list, home, 0)
+    }
+    if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+        Host.write(false, std.bytes.of_str("vein ${VERSION}: runs TypeScript.\n\n  vein file.ts [arguments]\n  vein -e 'code'\n  vein --check files...    only look for syntax errors\n  vein --jitless file.ts   without making machine code\n  vein --version\n"))
+        return 0
+    }
+    if args[0] == "--version" || args[0] == "-v" {
+        Host.write(false, std.bytes.of_str("vein ${VERSION}\n"))
+        return 0
+    }
+    if args[0] == "--check" { return check_files(args) }
+    if args[0] == "--image" { return make_image(args, .None) }
+    let jitless = args[0] == "--jitless"
+    let args = if jitless { args[1..].to_vec() } else { args }
+    if args.len() == 0 { return 9 }
+    let list: Vec<str> = ["vein"]
+    let eval = args[0] == "-e" && args.len() > 1
+    let path = if eval { join_path(Host.cwd(), "[eval].ts") } else { join_path(Host.cwd(), args[0]) }
+    if !eval { path = find_file(path) ?? path }
+    if !eval { path = Host.real(path) ?? path }
+    list.push(path.clone())
+    for i in (if eval { 2u64 } else { 1 })..args.len() { list.push(args[i].clone()) }
+    let r = try { Runtime.ready(list)? } catch {
+        Broken { msg } => {
+            Host.write(true, std.bytes.of_str("vein: the prelude is broken\n$msg\n"))
+            return 70
+        }
+    }
+    if eval { r.given = .Some(args[1].clone()) }
+    if jitless { r.vm.jit_off() }
+    let code = r.main(path)
+    // The process gives its memory back as a whole.
+    let _ = Host.ccall(Host.symbol("", "exit"), [(code & 255).to_u64()])
+    code
+}
+
+fn check_files(args: Vec<str>) -> i32 needs { Host } {
+    let bad = 0i32
+    for i in 1..args.len() {
+        // Each file starts afresh, so they can not disturb each other.
+        let path = join_path(Host.cwd(), args[i])
+        let text = match try { Host.read(path)? } {
+            .Ok(b) => std.text.from_utf8_lossy(b)
+            .Err(HostError { code, msg }) => {
+                Host.write(true, std.bytes.of_str("$path: $msg ($code)\n\n"))
+                bad = 1
+                continue
+            }
+        }
+        let r = Runtime.checker()
+        if try { r.add(path, text)? } is .Err(Broken { msg }) {
+            Host.write(true, std.bytes.of_str("$msg\n\n"))
+            bad = 1
+        }
+    }
+    bad
+}

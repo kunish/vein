@@ -1,0 +1,713 @@
+/// Statements, declarations and modules.
+namespace vein
+
+pub fn Parser.block(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let pos = p.pos()
+    p.want(.LBrace)?
+    let items: Vec<u32> = []
+    while !(p.k() is .RBrace) { items.push(p.statement()?) }
+    p.i += 1
+    let l = p.list(items)
+    p.add(.Block, pos, l, 0, 0, 0)
+}
+
+/// What an `if` chooses from. A function declared there without braces is in a block of its own.
+fn Parser.branch(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let s = p.inner()?
+    let n = p.tree.node(s)
+    if !(n.k is .FuncDecl) { return s }
+    let l = p.list([s])
+    p.add(.Block, n.pos, l, 0, 0, 0)
+}
+
+pub fn Parser.statement(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let t = p.tok()
+    match t.k {
+        .LBrace => p.block()?
+        .Semi => {
+            p.i += 1
+            p.add(.Empty, t.pos, 0, 0, 0, 0)
+        }
+        .Ident => {
+            if !t.esc { return p.word_statement(t)? }
+            if !(p.ahead(1).k is .Colon) { return p.expression_statement()? }
+            p.label()?
+        }
+        .At => {
+            p.decorator()?
+            0
+        }
+        _ => p.expression_statement()?
+    }
+}
+
+/// The body of `if`, a loop or a label, where declarations are not allowed.
+pub fn Parser.inner(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let (t, n) = (p.tok(), p.ahead(1))
+    if t.k is .Ident && !t.esc {
+        if t.v == A_CLASS || t.v == A_CONST { fail p.unexpected() }
+        if t.v == A_FUNCTION && p.strict || (t.v == A_ASYNC && n.k is .Ident && n.v == A_FUNCTION && !n.nl) { return p.error("In strict mode code, functions can only be declared at top level or inside a block.", t.pos)? }
+        if t.v == A_USING && n.k is .Ident && !n.nl && p.ahead(2).k is .Assign { fail p.unexpected() }
+        if t.v == A_AWAIT && n.k is .Ident && n.v == A_USING && p.ahead(2).k is .Ident && !p.ahead(2).nl { fail p.unexpected() }
+        if t.v == A_LET && n.k is .Ident | .LBrack | .LBrace { return p.error("Lexical declaration cannot appear in a single-statement context", t.pos)? }
+    }
+    p.statement()?
+}
+
+pub fn Parser.label(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let pos = p.pos()
+    let atom = p.name()?
+    p.i += 1
+    let s = p.inner()?
+    p.add(.Label, pos, atom, s, 0, 0)
+}
+
+pub fn Parser.expression_statement(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let pos = p.pos()
+    let e = p.expression()?
+    p.semi()?
+    p.add(.Expr, pos, e, 0, 0, 0)
+}
+
+pub fn Parser.paren(mut p: Parser) -> u32 fails { SyntaxFault } {
+    p.want(.LParen)?
+    let e = p.expression()?
+    p.want(.RParen)?
+    e
+}
+
+pub fn Parser.word_statement(mut p: Parser, t: Tok) -> u32 fails { SyntaxFault } {
+    let n = p.ahead(1)
+    let w = t.v
+    if !reserved(w) {
+        if n.k is .Colon { return p.label()? }
+        if w == A_LET && n.k is .Ident | .LBrack | .LBrace && !(n.k is .Ident && (n.v == A_IN || n.v == A_INSTANCEOF)) {
+            p.i += 1
+            let d = p.declarations(1, t.pos)?
+            p.semi()?
+            return d
+        }
+        if w == A_USING && n.k is .Ident && !n.nl && !reserved(n.v) && p.ahead(2).k is .Assign {
+            p.i += 1
+            let d = p.declarations(3, t.pos)?
+            p.semi()?
+            return d
+        }
+        if w == A_AWAIT && n.k is .Ident && n.v == A_USING && p.ahead(2).k is .Ident && !p.ahead(2).nl && p.awaits() {
+            if p.fun == 0 { p.tree.has_await = true }
+            p.i += 2
+            let d = p.declarations(4, t.pos)?
+            p.semi()?
+            return d
+        }
+        if w == A_ASYNC && n.k is .Ident && n.v == A_FUNCTION && !n.nl {
+            p.i += 2
+            return p.function(true, t.pos, true)?
+        }
+        if p.plain {
+            if w == A_AWAIT && !p.awaits() && n.k is .Ident | .Str | .Num && !n.nl && !(n.v == A_IN || n.v == A_INSTANCEOF || n.v == A_OF) { return p.error("await is only valid in async functions and the top level bodies of modules", t.pos)? }
+            return p.expression_statement()?
+        }
+        if p.type_statement(t, n)? { return p.add(.Empty, t.pos, 0, 0, 0, 0) }
+        if w == A_ABSTRACT && n.k is .Ident && n.v == A_CLASS && !n.nl {
+            p.i += 2
+            return p.class(t.pos, true)?
+        }
+        if (w == A_NAMESPACE || w == A_MODULE) && n.k is .Ident && !n.nl {
+            p.i += 1
+            return p.namespace(t.pos)?
+        }
+        return p.expression_statement()?
+    }
+    if w == A_VAR || (w == A_CONST && !(n.k is .Ident && n.v == A_ENUM)) {
+        p.i += 1
+        let d = p.declarations(if w == A_VAR { 0 } else { 2 }, t.pos)?
+        p.semi()?
+        return d
+    }
+    if p.plain && (w == A_CONST || w == A_ENUM) { return p.error("Unexpected reserved word", if w == A_CONST { n.pos } else { t.pos })? }
+    if w == A_CONST || w == A_ENUM {
+        p.i += if w == A_CONST { 2 } else { 1 }
+        return p.enumeration(t.pos)?
+    }
+    if w == A_FUNCTION {
+        p.i += 1
+        return p.function(false, t.pos, true)?
+    }
+    if w == A_CLASS {
+        p.i += 1
+        return p.class(t.pos, true)?
+    }
+    if w == A_IMPORT && n.k is .LParen | .Dot { return p.expression_statement()? }
+    if w == A_IMPORT { return p.error("Cannot use import statement outside a module", t.pos)? }
+    if w == A_THIS || w == A_NEW || w == A_NULL || w == A_TRUE || w == A_FALSE || w == A_TYPEOF || w == A_VOID || w == A_DELETE || w == A_SUPER { return p.expression_statement()? }
+    p.i += 1
+    if w == A_IF {
+        let check = p.paren()?
+        let a = p.branch()?
+        let b = if p.eat_word(A_ELSE) { p.branch()? } else { 0 }
+        return p.add(.If, t.pos, check, a, b, 0)
+    }
+    if w == A_FOR { return p.for_(t.pos)? }
+    if w == A_WITH {
+        if p.strict { return p.error("Strict mode code may not include a with statement", t.pos)? }
+        let o = p.paren()?
+        let b = p.inner()?
+        return p.add(.With, t.pos, o, b, 0, 0)
+    }
+    if w == A_WHILE {
+        let check = p.paren()?
+        let b = p.inner()?
+        return p.add(.While, t.pos, check, b, 0, 0)
+    }
+    if w == A_DO {
+        let b = p.inner()?
+        p.want_word(A_WHILE)?
+        let check = p.paren()?
+        let _ = p.eat(.Semi)
+        return p.add(.Do, t.pos, b, check, 0, 0)
+    }
+    if w == A_RETURN {
+        if p.fun == 0 || p.tree.funs[p.fun.to_u64()].kind is .FieldInit | .Namespace { return p.error("Illegal return statement", t.pos)? }
+        let e = if p.k() is .Semi | .RBrace | .Eof || p.tok().nl { 0 } else { p.expression()? }
+        p.semi()?
+        return p.add(.Return, t.pos, e, p.last_end(), 0, 0)
+    }
+    if w == A_BREAK || w == A_CONTINUE {
+        let label = if p.at_name() && !p.tok().nl { p.name()? } else { 0 }
+        p.semi()?
+        return p.add(if w == A_BREAK { .Break } else { .Continue }, t.pos, label, 0, 0, 0)
+    }
+    if w == A_THROW {
+        if p.tok().nl { return p.error("Illegal newline after throw", t.pos)? }
+        let e = p.expression()?
+        p.semi()?
+        return p.add(.Throw, t.pos, e, 0, 0, 0)
+    }
+    if w == A_TRY {
+        let b = p.block()?
+        let (param, handler, last): (u32, u32, u32) = (0, 0, 0)
+        if p.eat_word(A_CATCH) {
+            if p.eat(.LParen) {
+                param = p.binding()?
+                p.annotation()?
+                p.want(.RParen)?
+            }
+            handler = p.block()?
+        }
+        if p.eat_word(A_FINALLY) { last = p.block()? }
+        if handler == 0 && last == 0 { return p.error("Missing catch or finally after try", p.pos())? }
+        return p.add(.Try, t.pos, b, param, handler, last)
+    }
+    if w == A_SWITCH { return p.switch(t.pos)? }
+    if w == A_DEBUGGER {
+        p.semi()?
+        return p.add(.Debugger, t.pos, 0, 0, 0, 0)
+    }
+    p.i -= 1
+    fail p.unexpected()
+}
+
+pub fn Parser.switch(mut p: Parser, pos: u32) -> u32 fails { SyntaxFault } {
+    let e = p.paren()?
+    p.want(.LBrace)?
+    let cases: Vec<u32> = []
+    while !p.eat(.RBrace) {
+        let at = p.pos()
+        let default_ = p.eat_word(A_DEFAULT)
+        if !default_ { p.want_word(A_CASE)? }
+        let check = if default_ { 0 } else { p.expression()? }
+        p.want(.Colon)?
+        let body: Vec<u32> = []
+        while !(p.k() is .RBrace || p.is(A_CASE) || p.is(A_DEFAULT)) { 
+            if p.is(A_USING) && p.ahead(1).k is .Ident && !p.ahead(1).nl && p.ahead(2).k is .Assign { fail p.unexpected() }
+            if p.is(A_AWAIT) && p.ahead(1).k is .Ident && p.ahead(1).v == A_USING && p.ahead(2).k is .Ident && !p.ahead(2).nl { fail p.unexpected() }
+            body.push(p.statement()?)
+        }
+        let l = p.list(body)
+        cases.push(p.add(.Case, at, check, l, if default_ { 1 } else { 0 }, 0))
+    }
+    let l = p.list(cases)
+    p.add(.Switch, pos, e, l, 0, 0)
+}
+
+/// `kind` (0 var, 1 let, 2 const) has been read; the caller takes the semicolon.
+pub fn Parser.declarations(mut p: Parser, kind: u32, pos: u32) -> u32 fails { SyntaxFault } {
+    let items: Vec<u32> = []
+    loop {
+        let at = p.pos()
+        let target = p.binding()?
+        if kind == 0 { p.collect_vars(target) }
+        if !p.plain { let _ = p.eat(.Bang) }
+        p.annotation()?
+        let init: u32 = 0
+        if p.eat(.Assign) {
+            init = p.assign()?
+            p.name_function(init, target)
+        } else if !p.ambient && !p.is(A_OF) && !p.is(A_IN) {
+            if !(p.tree.node(target).k is .Ident) { return p.error("Missing initializer in destructuring declaration", at)? }
+            if kind >= 2 { return p.error("Missing initializer in const declaration", at)? }
+        }
+        items.push(p.add(.Decl, at, target, init, 0, 0))
+        if !p.eat(.Comma) { break }
+    }
+    let l = p.list(items)
+    p.add(.Var, pos, kind, l, 0, 0)
+}
+
+pub fn Parser.collect_vars(mut p: Parser, n: u32) {
+    let t = p.tree.node(n)
+    match t.k {
+        .Ident => {
+            let f = p.fun.to_u64()
+            if !p.tree.funs[f].vars.contains(t.a) { p.tree.funs[f].vars.push(t.a) }
+            // It may be a parameter, or what a `catch` caught.
+            p.wrote(t.a, t.pos)
+        }
+        .Assign => p.collect_vars(t.b)
+        .Spread => p.collect_vars(t.a)
+        .Prop => p.collect_vars(t.b)
+        .Array | .Object => for i in 0..p.tree.len(t.a) {
+            let x = p.tree.item(t.a, i)
+            if x != 0 { p.collect_vars(x) }
+        }
+        _ => {}
+    }
+}
+
+pub fn Parser.for_(mut p: Parser, pos: u32) -> u32 fails { SyntaxFault } {
+    let wait = p.is(A_AWAIT)
+    if wait {
+        if !p.awaits() { fail p.unexpected() }
+        if p.fun == 0 { p.tree.has_await = true }
+        p.i += 1
+    }
+    p.want(.LParen)?
+    let init: u32 = 0
+    let t = p.tok()
+    if p.eat(.Semi) {
+        return p.for_rest(pos, 0)?
+    }
+    p.no_in = true
+    // `for (using x of xs)`, but `for (using of xs)` is about a variable called `using`.
+    let at: u64 = if p.is(A_AWAIT) && p.ahead(1).k is .Ident && p.ahead(1).v == A_USING { 1 } else { 0 }
+    let (word, name) = (if at == 1 { p.ahead(1) } else { t }, p.ahead(at + 1))
+    let using = word.k is .Ident && word.v == A_USING && !word.esc && name.k is .Ident && !name.nl && name.v != A_IN && (name.v != A_OF || at == 1 || p.ahead(2).k is .Assign)
+    if using {
+        p.i += at + 1
+        if at == 1 && !p.awaits() { fail p.unexpected() }
+        if at == 1 && p.fun == 0 { p.tree.has_await = true }
+        init = p.declarations(3 + at.to_u32(), t.pos)?
+        if p.is(A_IN) { return p.error("Invalid left-hand side in for-in loop", t.pos)? }
+    }
+    let decl = using || (p.is(A_VAR) || p.is(A_CONST) || (p.is(A_LET) && p.ahead(1).k is .Ident | .LBrack | .LBrace)) && !(p.is(A_LET) && p.ahead(1).k is .Ident && (p.ahead(1).v == A_IN || p.ahead(1).v == A_OF && !(p.ahead(2).k is .Ident)))
+    if using {} else if decl {
+        p.i += 1
+        init = p.declarations(if t.v == A_VAR { 0 } else if t.v == A_LET { 1 } else { 2 }, t.pos)?
+    } else {
+        init = p.expression()?
+    }
+    p.no_in = false
+    if p.is(A_OF) || p.is(A_IN) {
+        let of = p.is(A_OF)
+        if !decl {
+            p.check_pattern(init)?
+            p.tree.writes.push(p.pos())
+        }
+        if decl {
+            let n = p.tree.node(init)
+            if p.tree.len(n.b) != 1 { return p.error("Invalid left-hand side in for-${if of { "of" } else { "in" }} loop: Must have a single binding.", n.pos)? }
+            if p.tree.node(p.tree.item(n.b, 0)).b != 0 { return p.error("for-${if of { "of" } else { "in" }} loop variable declaration may not have an initializer.", n.pos)? }
+        } else if of && !wait && t.k is .Ident && t.v == A_ASYNC && !t.esc && p.last_end() == t.end {
+            return p.error("The left-hand side of a for-of loop may not be 'async'.", t.pos)?
+        }
+        if wait && !of { fail p.unexpected() }
+        p.i += 1
+        let e = if of { p.assign()? } else { p.expression()? }
+        p.want(.RParen)?
+        let b = p.inner()?
+        return p.add(if of { .ForOf } else { .ForIn }, pos, init, e, b, if wait { 1 } else { 0 })
+    }
+    if wait { fail p.unexpected() }
+    p.want(.Semi)?
+    p.for_rest(pos, init)?
+}
+
+pub fn Parser.for_rest(mut p: Parser, pos: u32, init: u32) -> u32 fails { SyntaxFault } {
+    let check = if p.k() is .Semi { 0 } else { p.expression()? }
+    p.want(.Semi)?
+    let update = if p.k() is .RParen { 0 } else { p.expression()? }
+    p.want(.RParen)?
+    let b = p.inner()?
+    p.add(.For, pos, init, check, update, b)
+}
+
+// TypeScript's own statements.
+
+/// Skips `interface`, `type` and `declare` statements. False when this is something else.
+pub fn Parser.type_statement(mut p: Parser, t: Tok, n: Tok) -> bool fails { SyntaxFault } {
+    if n.nl || !(n.k is .Ident | .LBrace) { return false }
+    if t.v == A_INTERFACE && n.k is .Ident {
+        p.i += 1
+        p.tree.types.insert(p.word()?)
+        if p.k() is .Lt { p.skip_type_params()? }
+        if p.eat_word(A_EXTENDS) {
+            loop {
+                p.skip_type()?
+                if !p.eat(.Comma) { break }
+            }
+        }
+        if !(p.k() is .LBrace) { fail p.unexpected() }
+        p.skip_group()
+        return true
+    }
+    if t.v == A_TYPE && n.k is .Ident && !reserved(n.v) && p.ahead(2).k is .Assign | .Lt {
+        p.i += 1
+        p.tree.types.insert(p.word()?)
+        if p.k() is .Lt { p.skip_type_params()? }
+        p.want(.Assign)?
+        p.skip_type()?
+        p.semi()?
+        return true
+    }
+    if t.v == A_DECLARE && n.k is .Ident {
+        p.i += 1
+        if n.v == A_GLOBAL || ((n.v == A_MODULE || n.v == A_NAMESPACE) && p.ahead(1).k is .Str | .Ident) {
+            while !(p.k() is .LBrace | .Eof | .Semi) { p.i += 1 }
+            if p.k() is .LBrace { p.skip_group() } else { p.semi()? }
+            return true
+        }
+        let ambient = std.mem.replace(mut p.ambient, true)
+        let vars = p.tree.funs[p.fun.to_u64()].vars.clone()
+        let _ = p.statement()?
+        p.tree.funs[p.fun.to_u64()].vars = vars
+        p.ambient = ambient
+        return true
+    }
+    false
+}
+
+pub fn Parser.enumeration(mut p: Parser, pos: u32) -> u32 fails { SyntaxFault } {
+    let at = p.pos()
+    let name = p.name()?
+    p.mention(name, at)
+    p.want(.LBrace)?
+    let items: Vec<u32> = []
+    while !(p.k() is .RBrace) {
+        let m = p.pos()
+        let (key, flags) = p.key()?
+        if flags != 0 { return p.error("Computed enum member names are not supported", m)? }
+        let init = if p.eat(.Assign) { p.assign()? } else { 0 }
+        items.push(p.add(.EnumMember, m, key, init, 0, 0))
+        if !p.eat(.Comma) { break }
+    }
+    p.want(.RBrace)?
+    let l = p.list(items)
+    p.add(.Enum, pos, name, l, 0, 0)
+}
+
+/// `namespace A.B { .. }`: a function run at once, whose exports go on an object.
+pub fn Parser.namespace(mut p: Parser, pos: u32) -> u32 fails { SyntaxFault } {
+    let at = p.pos()
+    let name = p.name()?
+    p.mention(name, at)
+    let f = p.new_fun(.Namespace, pos)
+    let outer = std.mem.replace(mut p.fun, f)
+    let items: Vec<u32> = []
+    let space = std.mem.replace(mut p.space, name)
+    if p.eat(.Dot) {
+        let inner = p.namespace(p.pos())?
+        items.push(p.add(.NsExport, pos, name, inner, 0, 0))
+        p.mention(name, pos)
+    } else {
+        p.want(.LBrace)?
+        while !p.eat(.RBrace) {
+            let here = p.pos()
+            if p.eat_word(A_EXPORT) {
+                let s = p.statement()?
+                p.mention(name, here)
+                items.push(if p.tree.node(s).k is .Empty { s } else { p.add(.NsExport, here, name, s, 0, 0) })
+            } else {
+                items.push(p.statement()?)
+            }
+        }
+    }
+    p.space = space
+    p.fun = outer
+    let l = p.list(items)
+    let b = p.add(.Block, pos, l, 0, 0, 0)
+    p.tree.funs[f.to_u64()].body = b
+    p.tree.funs[f.to_u64()].end = p.last_end()
+    // Nothing but types inside: nothing to run.
+    let runs = false
+    for i in items { if !(p.tree.node(i).k is .Empty) { runs = true } }
+    if !runs { return p.add(.Empty, pos, 0, 0, 0, 0) }
+    p.add(.Namespace, pos, name, f, 0, 0)
+}
+
+// Modules.
+
+pub fn Parser.module_item(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let t = p.tok()
+    let n = p.ahead(1)
+    if t.k is .Ident && t.v == A_IMPORT && !(n.k is .LParen | .Dot) {
+        p.i += 1
+        p.import_(t.pos)?
+        return p.add(.Empty, t.pos, 0, 0, 0, 0)
+    }
+    if t.k is .Ident && t.v == A_EXPORT {
+        p.i += 1
+        return p.export_(t.pos)?
+    }
+    p.statement()?
+}
+
+pub fn Parser.request(mut p: Parser, spec: u32) {
+    if p.tree.requests.contains(spec) { return }
+    p.tree.requests.push(spec)
+    let at = p.spec_at
+    p.tree.attrs.push((at, p.attrs.clone()))
+}
+
+pub fn Parser.from_clause(mut p: Parser) -> u32 fails { SyntaxFault } {
+    p.want_word(A_FROM)?
+    p.spec()?
+}
+
+pub fn Parser.spec(mut p: Parser) -> u32 fails { SyntaxFault } {
+    if !(p.k() is .Str) { fail p.unexpected() }
+    let v = p.tok().v
+    p.spec_at = p.tok().pos
+    p.attrs = []
+    p.i += 1
+    if p.eat_word(A_WITH) {
+        p.want(.LBrace)?
+        let seen: Vec<u32> = []
+        while !(p.k() is .RBrace) {
+            let t = p.tok()
+            if !(t.k is .Ident | .Str) { fail p.unexpected() }
+            if seen.contains(t.v) { return p.error("Import attributes has a duplicate key '${p.atoms.names[t.v.to_u64()]}'", t.pos)? }
+            seen.push(t.v)
+            p.i += 1
+            p.want(.Colon)?
+            if !(p.k() is .Str) { fail p.unexpected() }
+            p.attrs.push((t.v, p.tok().v))
+            p.i += 1
+            if !p.eat(.Comma) { break }
+        }
+        p.want(.RBrace)?
+    }
+    // The same name with other attributes is another request.
+    if p.attrs.len() != 0 {
+        let s = p.atoms.names[v.to_u64()].clone()
+        for (k, w) in p.attrs { s = "$s\0${p.atoms.names[k.to_u64()]}\0${p.atoms.names[w.to_u64()]}" }
+        return p.atoms.intern(s)
+    }
+    v
+}
+
+/// The name a request was written with.
+pub fn asked_for(name: str) -> str { std.text.split(name, "\0")[0].clone() }
+
+/// A name in braces after import or export: a word or a string.
+pub fn Parser.module_name(mut p: Parser) -> u32 fails { SyntaxFault } {
+    if !(p.k() is .Ident | .Str) { fail p.unexpected() }
+    let v = p.tok().v
+    p.i += 1
+    v
+}
+
+/// `{ a, b as c, type T }` as (name, alias, position).
+pub fn Parser.names(mut p: Parser, importing: bool, mut odd: u32) -> Vec<(u32, u32, u32)> fails { SyntaxFault } {
+    let out: Vec<(u32, u32, u32)> = []
+    p.want(.LBrace)?
+    while !(p.k() is .RBrace) {
+        let types = !p.plain && p.is(A_TYPE) && p.ahead(1).k is .Ident | .Str && !(p.ahead(1).v == A_AS && p.ahead(1).k is .Ident && !(p.ahead(2).k is .Ident && p.ahead(2).v == A_AS))
+        if types { p.i += 1 }
+        let pos = p.pos()
+        let first = p.tok()
+        let name = p.module_name()?
+        let renamed = p.eat_word(A_AS)
+        let last = p.tok()
+        let alias = if renamed { p.module_name()? } else { name }
+        // What names a variable of this module has to be a name.
+        if importing && !types {
+            let t = if renamed { last } else { first }
+            if !(t.k is .Ident) || reserved(alias) { return p.error("Unexpected token '${p.atoms.names[alias.to_u64()]}'", t.pos)? }
+            p.check_name(alias, t.pos)?
+            p.bound(alias, t.pos)?
+        }
+        if !(first.k is .Ident) || reserved(name) { odd = first.pos + 1 }
+        if types { p.tree.types.insert(alias) } else { out.push((name, alias, pos)) }
+        if !p.eat(.Comma) { break }
+    }
+    p.want(.RBrace)?
+    out
+}
+
+pub fn Parser.import_(mut p: Parser, pos: u32) fails { SyntaxFault } {
+    if p.k() is .Str {
+        let s = p.spec()?
+        p.request(s)
+        return p.semi()?
+    }
+    let n = p.ahead(1)
+    let types = !p.plain && p.is(A_TYPE) && (n.k is .LBrace | .Star || (n.k is .Ident && (n.v != A_FROM || (p.ahead(2).k is .Ident && p.ahead(2).v == A_FROM))))
+    if types { p.i += 1 }
+    let found: Vec<(u32, u32, u32)> = []
+    let typed_only = false
+    if p.at_name() {
+        let at = p.pos()
+        let local = p.name()?
+        p.bound(local, at)?
+        found.push((A_DEFAULT, local, at))
+        if p.eat(.Comma) { if !(p.k() is .Star | .LBrace) { fail p.unexpected() } } else if !p.is(A_FROM) { fail p.unexpected() }
+    }
+    if p.eat(.Star) {
+        p.want_word(A_AS)?
+        let at = p.pos()
+        let local = p.name()?
+        p.bound(local, at)?
+        found.push((A_STAR, local, at))
+    } else if p.k() is .LBrace {
+        let before = p.ahead(1).k is .RBrace
+        let odd: u32 = 0
+        let names = p.names(true, mut odd)?
+        typed_only = !p.plain && names.len() == 0 && found.len() == 0 && !before
+        for x in names { found.push(x) }
+    }
+    let spec = p.from_clause()?
+    p.semi()?
+    if types || typed_only {
+        for (_, local, _) in found { p.tree.types.insert(local) }
+        return
+    }
+    p.request(spec)
+    for (name, local, at) in found { p.tree.imports.push(Import { spec, name, local, pos: at, used: false }) }
+    let _ = pos
+}
+
+pub fn Parser.export_name(mut p: Parser, name: u32, pos: u32) fails { SyntaxFault } {
+    for e in p.tree.exports { if e.name == name { return p.error("Duplicate export of '${p.atoms.names[name.to_u64()]}'", pos)? } }
+    p.tree.exports.push(Export { name, local: name, spec: 0, pos })
+}
+
+pub fn Parser.export_pattern(mut p: Parser, n: u32) fails { SyntaxFault } {
+    let t = p.tree.node(n)
+    match t.k {
+        .Ident => p.export_name(t.a, t.pos)?
+        .Assign | .Prop => p.export_pattern(t.b)?
+        .Spread => p.export_pattern(t.a)?
+        .Array | .Object => for i in 0..p.tree.len(t.a) {
+            let x = p.tree.item(t.a, i)
+            if x != 0 { p.export_pattern(x)? }
+        }
+        _ => {}
+    }
+}
+
+pub fn Parser.export_(mut p: Parser, pos: u32) -> u32 fails { SyntaxFault } {
+    let empty = p.add(.Empty, pos, 0, 0, 0, 0)
+    if p.eat_word(A_DEFAULT) {
+        let t = p.tok()
+        let n = p.ahead(1)
+        if p.exported(A_DEFAULT) && !p.is(A_INTERFACE) { return p.error("Duplicate export of 'default'", pos)? }
+        p.tree.exports.push(Export { name: A_DEFAULT, local: A_EXPR, spec: 0, pos })
+        let last = p.tree.exports.len() - 1
+        let is_async = t.k is .Ident && t.v == A_ASYNC && n.k is .Ident && n.v == A_FUNCTION && !n.nl
+        if is_async || p.is(A_FUNCTION) {
+            p.i += if is_async { 2 } else { 1 }
+            let named = p.at_name() || (p.k() is .Star && p.ahead(1).k is .Ident)
+            let f = p.function(is_async, t.pos, true)?
+            let fi = p.tree.node(f).a.to_u64()
+            if p.tree.funs[fi].body == 0 {
+                let _ = p.tree.exports.pop() ?? Export { name: 0, local: 0, spec: 0, pos: 0 }
+                return empty
+            }
+            if named { p.tree.exports[last].local = p.tree.funs[fi].name } else {
+                // An unnamed one is hoisted under the name no source can write.
+                p.tree.funs[fi].name = A_EXPR
+            }
+            return f
+        }
+        let _ = !p.plain && p.is(A_ABSTRACT) && n.k is .Ident && n.v == A_CLASS && p.eat_word(A_ABSTRACT)
+        if p.eat_word(A_CLASS) {
+            let c = p.class(t.pos, true)?
+            let ci = p.tree.node(c).a.to_u64()
+            if p.tree.classes[ci].name == A_EMPTY { p.tree.classes[ci].name = A_EXPR } else { p.tree.exports[last].local = p.tree.classes[ci].name }
+            return c
+        }
+        if !p.plain && p.is(A_INTERFACE) && p.type_statement(t, n)? {
+            let _ = p.tree.exports.pop() ?? Export { name: 0, local: 0, spec: 0, pos: 0 }
+            return empty
+        }
+        let e = p.assign()?
+        p.name_value(e, A_DEFAULT)
+        p.semi()?
+        return p.add(.ExportDefault, pos, e, 0, 0, 0)
+    }
+    if p.eat(.Star) {
+        let alias: u32 = 0
+        if p.eat_word(A_AS) { alias = p.module_name()? }
+        let spec = p.from_clause()?
+        p.semi()?
+        p.request(spec)
+        if alias == 0 { p.tree.stars.push(spec) } else { 
+            if p.exported(alias) { return p.error("Duplicate export of '${p.atoms.names[alias.to_u64()]}'", pos)? }
+            p.tree.exports.push(Export { name: alias, local: A_STAR, spec, pos })
+         }
+        return empty
+    }
+    let types = !p.plain && p.is(A_TYPE) && p.ahead(1).k is .LBrace | .Star
+    if types {
+        p.i += 1
+        if p.eat(.Star) { if p.eat_word(A_AS) { let _ = p.module_name()? } } else {
+            let odd: u32 = 0
+            let _ = p.names(false, mut odd)?
+        }
+        if p.is(A_FROM) { let _ = p.from_clause()? }
+        p.semi()?
+        return empty
+    }
+    if p.k() is .LBrace {
+        let odd: u32 = 0
+        let names = p.names(false, mut odd)?
+        let spec: u32 = 0
+        if p.is(A_FROM) {
+            spec = p.from_clause()?
+            p.request(spec)
+        } else if odd != 0 {
+            return p.error("Unexpected token in export", odd - 1)?
+        }
+        p.semi()?
+        for (name, alias, at) in names {
+            if spec == 0 {
+                p.check_name(name, at)?
+                p.mention(name, at)
+            }
+            if p.exported(alias) { return p.error("Duplicate export of '${p.atoms.names[alias.to_u64()]}'", at)? }
+            p.tree.exports.push(Export { name: alias, local: name, spec, pos: at })
+        }
+        return empty
+    }
+    let s = p.statement()?
+    let t = p.tree.node(s)
+    match t.k {
+        .Var => for i in 0..p.tree.len(t.b) { p.export_pattern(p.tree.node(p.tree.item(t.b, i)).a)? }
+        .FuncDecl => {
+            let f = t.a.to_u64()
+            if p.tree.funs[f].body == 0 { return empty }
+            p.export_name(p.tree.funs[f].name, t.pos)?
+        }
+        .ClassDecl => p.export_name(p.tree.classes[t.a.to_u64()].name, t.pos)?
+        .Enum | .Namespace => { if !p.exported(t.a) { p.export_name(t.a, t.pos)? } }
+        .Empty => {}
+        _ => return p.error("Unexpected token 'export'", pos)?
+    }
+    s
+}
+
+pub fn Parser.exported(p: Parser, name: u32) -> bool {
+    for e in p.tree.exports { if e.name == name { return true } }
+    false
+}

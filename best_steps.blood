@@ -1,0 +1,1983 @@
+/// The second compiler, see `best`: from values to steps, and what is done to those.
+namespace vein
+
+/// For `Same` without a value: that nobody has changed what plain assignment does; that this is the first realm.
+const STILL: u64 = 0x1_0000_0000
+const HOME_IS: u64 = 0x2_0000_0000
+
+/// Tells the number of a cell from that of an object, for `KObj`.
+const A_CELL: u64 = 0x1_0000_0000
+
+/// Whether a step only makes a value out of others, so that it can be done earlier and once only.
+fn plain_step(op: N) -> bool {
+    op is .HalfW | .AddW | .SubW | .MulW | .AndW | .OrW | .XorW | .ShlW | .ShrW | .UshrW | .AddF | .SubF | .MulF | .DivF | .NegF | .SqrtF | .AbsF | .MinF | .MaxF | .MinW | .MaxW | .IToF | .UToF | .Box | .ObjP | .MidP | .TextP | .Test | .CharStr
+}
+
+/// The same, but it can find that it can not.
+fn wary_step(op: N) -> bool { op is .AddI | .SubI | .MulI | .ModI | .HalfI | .ModF | .FToI | .FToX | .Trunc | .Round | .Unbox }
+
+/// Only makes sure of something.
+fn guard_step(op: N) -> bool { op is .KindIs | .ShapeIs | .FamilyIs | .Loose | .Word | .Same | .Bound | .Young | .Flat | .Narrow | .FunIs }
+
+fn load_step(op: N) -> bool { op is .Elems | .Len | .Far | .Head | .NumLen | .LoadEl | .LoadSl | .LoadCell | .View | .ViewLen | .LoadT | .TextLen | .Letters | .CharAt }
+
+fn store_step(op: N) -> bool { op is .StoreEl | .StoreSl | .StoreT | .StoreCell | .Room | .Reach | .SetLen | .Grow }
+
+fn const_step(op: N) -> bool { op is .KNum | .KInt | .KBool | .KStr | .KObj | .KUndef | .KNull | .KHole }
+
+fn Best.fixed(mut b: Best, op: N, imm: u64, t: u32) -> u32 {
+    let key = Key { op, a: NONE, b: NONE, c: NONE, imm, t: 0, time: 0 }
+    let had = b.seen.get(key) ?? NONE
+    if had != NONE { return had }
+    b.nods.push(Nod { op, a: NONE, b: NONE, c: NONE, imm, t, blk: 0, x: NONE, part: NONE })
+    let n = b.nods.len().to_u32() - 1
+    b.seen.insert(key, n)
+    n
+}
+
+/// One more step at the end of the running block, or the one that did the same before.
+fn Best.step(mut b: Best, op: N, x: u32, y: u32, z: u32, imm: u64, t: u32, part: u32) -> u32 {
+    let once = plain_step(op) || wary_step(op) || guard_step(op) || load_step(op) || op is .Home
+    let key = Key { op, a: x, b: y, c: z, imm, t, time: if part == NONE { 0 } else { b.parts[part.to_u64()] } }
+    let had = if once { b.seen.get(key) ?? NONE } else { NONE }
+    if had != NONE && b.over(b.nods[had.to_u64()].blk, b.blk) { return had }
+    if t == T_ANY && load_step(op) {
+        // What it is may be known from before.
+        for s in [T_DBL, T_OBJ, T_STR] {
+            key.t = s
+            let had = b.seen.get(key) ?? NONE
+            if had != NONE && b.over(b.nods[had.to_u64()].blk, b.blk) { return had }
+        }
+        key.t = t
+    }
+    // A property is there for certain, whatever it is.
+    let out = if op is .Room | .Reach | .New | .NewCell { b.shot(b.k, 0) } else if op is .LoadSl && t == T_ANY { NONE } else if wary_step(op) || guard_step(op) || op is .Home | .LoadEl | .LoadSl | .LoadCell | .View | .Poll { b.leave_to() } else { NONE }
+    b.nods.push(Nod { op, a: x, b: y, c: z, imm, t, blk: b.blk, x: out, part })
+    let n = b.nods.len().to_u32() - 1
+    b.blks[b.blk.to_u64()].nodes.push(n)
+    if once { b.seen.insert(key, n) }
+    n
+}
+
+/// The snapshot for the running instruction.
+fn Best.leave_to(mut b: Best) -> u32 {
+    if b.snap == NONE { b.snap = b.shot(b.k, if b.blk == 0 { HOISTED } else { ODD_HERE }) }
+    b.snap
+}
+
+/// What the registers have that somebody will still read at instruction `k`, as far as memory does not have it.
+fn Best.shot(mut b: Best, k: u32, odd: u32) -> u32 {
+    let list: Vec<(u32, u32)> = []
+    for r in 0..b.regs.len() {
+        let v = b.cur[r]
+        if v == NONE || !b.alive[(k * b.wide + r.to_u32()).to_u64()] { continue }
+        // Memory has what a register came with, but not what another did.
+        if b.vals[v.to_u64()].kind == 0 && b.vals[v.to_u64()].reg == r.to_u32() { continue }
+        list.push((b.regs[r], b.low[v.to_u64()]))
+    }
+    b.snaps.push(Snap { k, by: k, list, odd, used: false, at: 0, jumps: [] })
+    b.snaps.len().to_u32() - 1
+}
+
+fn Best.is(b: Best, n: u32) -> Nod { b.nods[n.to_u64()] }
+
+fn Best.int_of(b: Best, n: u32) -> Option<i64> { if n != NONE && b.is(n).op is .KInt { .Some(if b.is(n).imm < 0x8000_0000 { b.is(n).imm.to_i64() } else { b.is(n).imm.to_i64() - 0x1_0000_0000 }) } else { .None } }
+
+fn Best.k_int(mut b: Best, x: i64) -> u32 { b.fixed(.KInt, (x & 0xffff_ffff).to_u64(), T_INT) }
+
+fn Best.k_num(mut b: Best, x: f64) -> u32 { b.fixed(.KNum, std.f64.to_bits(x), T_DBL) }
+
+/// Gives up on the running instruction: next time the loop ends there.
+fn Best.stop(mut b: Best) -> u32 {
+    b.failed = true
+    // Unless there will be less of it the next time.
+    if !b.folded { b.bad[(b.k - b.lo).to_u64()] = true }
+    b.fixed(.KInt, 0, T_INT)
+}
+
+/// A step's value as one of a certain kind.
+fn Best.need(mut b: Best, n: u32, t: u32) -> u32 {
+    let s = b.is(n).t
+    if s == t { return n }
+    if t == T_DBL {
+        if s == T_INT { return if b.int_of(n) is .Some(x) { b.k_num(x.to_f64()) } else { b.step(.IToF, n, NONE, NONE, 0, T_DBL, NONE) } }
+        if s == T_ANY { return b.step(.Unbox, n, NONE, NONE, 0, T_DBL, NONE) }
+        return b.stop()
+    }
+    if s == T_ANY && (t == T_OBJ || t == T_STR || t == T_CELL) { return b.step(.Unbox, n, NONE, NONE, 0, t, NONE) }
+    if t == T_ANY { return b.step(.Box, n, NONE, NONE, 0, T_ANY, NONE) }
+    b.stop()
+}
+
+fn Best.val_of(b: Best, v: u32) -> u32 { b.low[v.to_u64()] }
+
+fn Best.dbl(mut b: Best, v: u32) -> u32 { let n = b.val_of(v); b.need(n, T_DBL) }
+
+/// A place in a list.
+fn Best.place(mut b: Best, v: u32) -> u32 {
+    let n = b.val_of(v)
+    if b.is(n).t == T_INT { return n }
+    let d = b.need(n, T_DBL)
+    if b.is(d).op is .KNum { return b.stop() }
+    b.step(.FToX, d, NONE, NONE, 0, T_INT, NONE)
+}
+
+/// How many bits a whole number takes at most that a value is worked out as exactly; 0 if it may be anything.
+fn Best.bits(b: Best, j: Comper, p: Prog, v: u32, deep: u32) -> u32 {
+    if v == NONE { return 0 }
+    let x = b.vals[v.to_u64()]
+    if x.kind == 2 {
+        let i = j.code[x.k.to_u64()]
+        let at = (x.k - b.lo).to_u64()
+        let n = match i.op {
+            .Int => i.b.to_f64()
+            .Num => p.nums[i.b.to_u64()]
+            .AddN | .SubN => p.nums[i.c.to_u64()]
+            _ => 0.5
+        }
+        if i.op is .Int | .Num { return if small(n) || n == n.trunc() && std.f64.abs(n) < 4294967296.0 { width(n) } else { 0 } }
+        if deep < 6 && b.bad[at] == false {
+            if i.op is .Add | .Sub | .Mul {
+                let (s, t) = (b.bits(j, p, b.ub[at], deep + 1), b.bits(j, p, b.uc[at], deep + 1))
+                if s != 0 && t != 0 {
+                    let w = if i.op is .Mul { s + t } else { std.num.max(s, t) + 1 }
+                    if w <= 52 { return w }
+                }
+            }
+            if i.op is .AddN | .SubN && n == n.trunc() && std.f64.abs(n) < 4294967296.0 {
+                let s = b.bits(j, p, b.ub[at], deep + 1)
+                if s != 0 && s < 51 { return std.num.max(s, width(n)) + 1 }
+            }
+            if i.op is .GetIdx && typed_kind(j.notes[x.k.to_u64()]) < 3 { return 8 }
+            if i.op is .GetIdx && typed_kind(j.notes[x.k.to_u64()]) < 5 { return 16 }
+            if i.op is .Call && j.begins[x.k.to_u64()] == NONE && j.nat_at(x.k) is .String_prototype_charCodeAt { return 16 }
+        }
+    }
+    if x.t == T_INT { 32 } else { 0 }
+}
+
+/// Which kind of typed array a note stands for, or NONE.
+fn typed_kind(note: u32) -> u32 { if note >= IC_TYPED && note < IC_TYPED + 9 { note - IC_TYPED } else { NONE } }
+
+fn width(n: f64) -> u32 {
+    let x = std.f64.abs(n)
+    let w: u32 = 1
+    let top = 2.0
+    while top <= x {
+        top = top * 2.0
+        w += 1
+    }
+    w
+}
+
+/// Whether a value is a sum or a product of whole numbers, and worked out exactly.
+fn Best.summed(b: Best, j: Comper, p: Prog, v: u32) -> bool {
+    let k = b.vals[v.to_u64()].k
+    if b.bad[(k - b.lo).to_u64()] || !(j.code[k.to_u64()].op is .Add | .Sub | .Mul | .AddN | .SubN) { return false }
+    let at = (k - b.lo).to_u64()
+    let s = b.bits(j, p, b.ub[at], 1)
+    if j.code[k.to_u64()].op is .AddN | .SubN { return s != 0 && s < 51 && b.bits(j, p, v, 0) != 0 }
+    let t = b.bits(j, p, b.uc[at], 1)
+    s != 0 && t != 0 && (if j.code[k.to_u64()].op is .Mul { s + t } else { std.num.max(s, t) + 1 }) <= 52
+}
+
+/// The lowest 32 bits of a number.
+fn Best.word(mut b: Best, j: Comper, p: Prog, v: u32) -> u32 {
+    let n = b.val_of(v)
+    if const_step(b.is(n).op) && b.is(n).t == T_INT { return n }
+    if b.is(n).op is .KNum { return b.k_int(to_int32(std.f64.from_bits(b.is(n).imm)).to_i64()) }
+    let x = b.vals[v.to_u64()]
+    if x.kind == 2 && b.summed(j, p, v) {
+        let i = j.code[x.k.to_u64()]
+        let at = (x.k - b.lo).to_u64()
+        // Sums and products keep these whatever happens to the others, as long as nothing was rounded.
+        if i.op is .Add | .Sub | .Mul {
+            let (s, t) = (b.word(j, p, b.ub[at]), b.word(j, p, b.uc[at]))
+            return b.step(match i.op {
+                .Add => .AddW
+                .Sub => .SubW
+                _ => .MulW
+            }, s, t, NONE, 0, T_INT, NONE)
+        }
+        if i.op is .AddN | .SubN {
+            let s = b.word(j, p, b.ub[at])
+            let t = b.k_int(to_int32(p.nums[i.c.to_u64()]).to_i64())
+            return b.step(if i.op is .AddN { .AddW } else { .SubW }, s, t, NONE, 0, T_INT, NONE)
+        }
+    }
+    if b.is(n).t == T_INT { return n }
+    if x.kind == 2 && j.code[x.k.to_u64()].op is .Div && !b.bad[(x.k - b.lo).to_u64()] {
+        let at = (x.k - b.lo).to_u64()
+        let m = b.halves(j, b.uc[at])
+        if m != 0 && b.is(b.val_of(b.ub[at])).t == T_INT { return b.step(.HalfW, b.val_of(b.ub[at]), NONE, NONE, m.to_u64(), T_INT, NONE) }
+    }
+    if b.is(n).op is .UToF { return b.is(n).a }
+    let d = b.need(n, T_DBL)
+    b.step(.Trunc, d, NONE, NONE, 0, T_INT, NONE)
+}
+
+/// The object in a step's value, and where that is.
+fn Best.obj(mut b: Best, v: u32) -> u32 {
+    let n = b.val_of(v)
+    let o = b.need(n, T_OBJ)
+    b.step(.ObjP, o, NONE, NONE, 0, T_PTR, NONE)
+}
+
+fn Best.set(mut b: Best, v: u32, n: u32) {
+    // What it was said to be, or something more exact.
+    let t = b.vals[v.to_u64()].t
+    let s = b.is(n).t
+    b.low[v.to_u64()] = n
+    if !(s == t || t == T_ANY || t == T_DBL && s == T_INT) && !b.failed { let _ = b.stop() }
+}
+
+fn Best.wrote(mut b: Best, part: u32) {
+    b.count += 1
+    b.parts[part.to_u64()] = b.count
+}
+
+/// Makes the steps of all blocks. If something turns out not to go, `failed` is set, and what it was is in `bad`.
+fn Best.lower(mut b: Best, j: Comper, p: Prog, l: Lives) {
+    b.nods = []
+    b.quests = []
+    b.snaps = []
+    b.seen = Map.new()
+    b.low = Vec.filled(b.vals.len(), NONE)
+    b.count = 0
+    b.failed = false
+    b.views = Vec.filled(9, 0u32)
+    b.wide = b.regs.len().to_u32()
+    b.alive = []
+    for k in 0..j.code.len().to_u32() + 1 { for r in b.regs { b.alive.push(if k.to_u64() < j.code.len() { l.has(k, r) } else { false }) } }
+    // What each loop writes to.
+    for x in 0..b.blks.len() {
+        if b.blks[x].order == NONE { continue }
+        let w = 0u64
+        for k in b.blks[x].from..b.blks[x].to {
+            let i = j.code[k.to_u64()]
+            match i.op {
+                // What a new object gets nobody else can have looked at.
+                .Set if j.looks[k.to_u64()].to == NONE => w |= 1u64 << slot_part(j.looks[k.to_u64()].slot)
+                .SetIdx => w |= if j.notes[k.to_u64()] == IC_MIXED { 1u64 << M_ITEMS | (if j.grew[k.to_u64()] { 1u64 << M_LISTS } else { 0 }) } else { 1u64 << M_TYPED }
+                .SetCell | .InitCell | .SetUp | .InitUp => w |= 1u64 << M_CELLS
+                .Call => if j.begins[k.to_u64()] == NONE && j.nat_at(k) is .Array_prototype_push | .Array_prototype_pop { w |= 1u64 << M_LISTS | 1u64 << M_ITEMS }
+                _ => {}
+            }
+        }
+        let u = b.blks[x].turn
+        while u != NONE {
+            b.turns[u.to_u64()].writes |= w
+            u = b.turns[u.to_u64()].up
+        }
+    }
+    b.news = []
+    b.held = []
+    for _ in b.blks {
+        b.news.push([])
+        b.held.push([])
+    }
+    for x in b.order.clone() {
+        b.blk = x
+        b.fresh = []
+        b.has = []
+        b.enter(j, p)
+        if b.failed { return }
+        for k in b.blks[x.to_u64()].from..b.blks[x.to_u64()].to {
+            b.k = k
+            b.snap = NONE
+            b.told(j, k)
+            b.one(j, p, k)
+            if b.failed { return }
+        }
+        b.fold(j)
+        b.finish(j)
+        if b.failed { return }
+        b.news[x.to_u64()] = b.fresh.clone()
+        b.held[x.to_u64()] = b.has.clone()
+    }
+    if b.folded { b.failed = true }
+    if b.failed { return }
+    b.meet()
+}
+
+/// At the beginning of the running block.
+fn Best.enter(mut b: Best, j: Comper, p: Prog) {
+    let x = b.blk.to_u64()
+    b.cur = b.blks[x].ins.clone()
+    b.snap = NONE
+    b.k = b.blks[x].from
+    if x == 0 {
+        b.parts = Vec.filled(M_ALL.to_u64(), 0u32)
+        for r in 0..b.regs.len() {
+            let v = b.cur[r].to_u64()
+            // Whether anybody asks for it.
+            if !b.alive[(b.k * b.wide + r.to_u32()).to_u64()] || !b.touched[r] { continue }
+            let t = b.vals[v].t
+            let n = b.step(.Home, NONE, NONE, NONE, b.regs[r].to_u64(), t, NONE)
+            b.low[v] = n
+        }
+        return
+    }
+    let preds = b.blks[x].preds.clone()
+    let turn = NONE
+    for t in 0..b.turns.len() { if b.turns[t].head.to_u64() == x { turn = t.to_u32() } }
+    b.parts = []
+    for m in 0..M_ALL {
+        let first = NONE
+        let differ = false
+        for q in preds {
+            if b.blks[q.to_u64()].parts.len() == 0 { continue }
+            let n = b.blks[q.to_u64()].parts[m.to_u64()]
+            if first == NONE { first = n } else if n != first { differ = true }
+        }
+        if turn != NONE && b.turns[turn.to_u64()].writes >> m & 1 != 0 { differ = true }
+        if differ {
+            b.count += 1
+            first = b.count
+        }
+        b.parts.push(first)
+    }
+    b.gather(preds, turn != NONE)
+    for r in 0..b.cur.len() {
+        let v = b.cur[r]
+        if v == NONE || b.vals[v.to_u64()].kind != 1 || b.vals[v.to_u64()].blk != b.blk { continue }
+        for a in b.vals[v.to_u64()].args.clone() { if a != NONE { b.known_now(b.low[a.to_u64()]) } }
+        b.nods.push(Nod { op: .Phi, a: v, b: NONE, c: NONE, imm: 0, t: b.vals[v.to_u64()].t, blk: b.blk, x: NONE, part: NONE })
+        let n = b.nods.len().to_u32() - 1
+        b.blks[x].nodes.push(n)
+        b.low[v.to_u64()] = n
+    }
+    // Behind a step through a list: what it got.
+    if preds.len() != 1 || x == 0 { return }
+    let k = b.blks[preds[0].to_u64()].jump
+    if k == NONE || !(j.code[k.to_u64()].op is .IterNext) || b.blks[x].from != k + 1 { return }
+    let at = (k - b.lo).to_u64()
+    let now = b.cur.clone()
+    b.step_back(j, k)
+    b.k = k
+    let t = b.vals[b.def[at].to_u64()].t
+    let made = b.item_of(b.val_of(b.ub[at]), b.val_of(b.uc[at]), t)
+    if made == NONE {
+        let (_, e, _) = b.list(b.ub[at])
+        let y = b.place(b.uc[at])
+        made = b.step(.LoadEl, e, y, NONE, 0, t, M_ITEMS)
+    }
+    if b.failed { return }
+    b.set(b.def[at], made)
+    b.cur = now
+    b.snap = NONE
+    b.k = b.blks[x].from
+}
+
+/// The registers as they were before the step through a list at `k`.
+fn Best.step_back(mut b: Best, j: Comper, k: u32) { b.cur[b.rid[(j.code[k.to_u64()].b + 1).to_u64()].to_u64()] = b.uc[(k - b.lo).to_u64()] }
+
+/// Why it leaves for an instruction, see ODD_.
+fn Best.why_out(b: Best, j: Comper, k: u32) -> u32 {
+    if !b.within(k) { return 0 }
+    let learns = j.code[k.to_u64()].op is .Get | .Set | .Def | .GetIdx | .SetIdx | .Call | .CallArr | .CopyProps | .New | .GetGlobal | .Make | .IterInit | .IterNext
+    if learns && j.notes[k.to_u64()] == NONE && j.flaws[k.to_u64()] >> 7 == 0 { ODD_NEW } else if b.flat { 0 } else { ODD_GONE }
+}
+
+/// Whether an instruction belongs to the loop, and only was not taken in: whoever leaves there comes back at once.
+fn Best.within(b: Best, k: u32) -> bool { k >= b.lo && k <= b.hi }
+
+/// At its end: where it goes on, and what is to be written back if that is outside.
+fn Best.finish(mut b: Best, j: Comper) {
+    let x = b.blk.to_u64()
+    b.blks[x].parts = b.parts.clone()
+    b.snap = NONE
+    for t in 0..b.turns.len() {
+        // Whoever goes round has to look whether somebody wants to stop it, or a collection is due.
+        if b.blks[x].yes == b.turns[t].head && b.turns[t].has[x] || b.blks[x].no == b.turns[t].head && b.turns[t].has[x] {
+            b.k = b.blks[b.turns[t].head.to_u64()].from
+            b.snap = b.shot(b.k, 0)
+            let _ = b.step(.Poll, NONE, NONE, NONE, 0, 0, NONE)
+            b.snap = NONE
+        }
+        if b.turns[t].pre.to_u64() == x {
+            b.k = b.blks[b.turns[t].head.to_u64()].from
+            b.turns[t].snap = b.shot(b.k, HOISTED)
+        }
+    }
+    let (yes, no) = (b.blks[x].yes, b.blks[x].no)
+    if yes != NONE && yes & OUT != 0 { b.blks[x].yes_out = b.shot(yes & ~OUT, b.why_out(j, yes & ~OUT)) }
+    if no != NONE && no & OUT != 0 && b.blks[x].jump != NONE && j.code[b.blks[x].jump.to_u64()].op is .IterNext {
+        // It is done once more there.
+        b.step_back(j, b.blks[x].jump)
+        b.blks[x].no_out = b.shot(b.blks[x].jump, ODD_GONE)
+    } else if no != NONE && no & OUT != 0 { b.blks[x].no_out = b.shot(no & ~OUT, b.why_out(j, no & ~OUT)) }
+}
+
+/// What ways bring along to where they meet, in the form that is expected there.
+fn Best.meet(mut b: Best) {
+    for x in b.order.clone() {
+        for n in b.blks[x.to_u64()].nodes.clone() {
+            if !(b.is(n).op is .Phi) { continue }
+            let v = b.is(n).a
+            let args = b.vals[v.to_u64()].args.clone()
+            let t = b.is(n).t
+            let preds = b.blks[x.to_u64()].preds.clone()
+            for q in 0..preds.len() {
+                let from = b.low[args[q].to_u64()]
+                b.blk = preds[q]
+                b.snap = NONE
+                b.k = b.blks[x.to_u64()].from
+                b.parts = b.blks[preds[q].to_u64()].parts.clone()
+                let s = b.is(from).t
+                if held(s) == held(t) || const_step(b.is(from).op) && held(t) == H_ANY { continue }
+                if !(t == T_DBL && s == T_INT || t == T_ANY) {
+                    b.failed = true
+                    return
+                }
+                let made = b.need(from, t)
+                b.fixes.push((n, q.to_u32(), made))
+            }
+        }
+    }
+}
+
+/// What a step for a meeting place gets on way number `q`.
+fn Best.arg(b: Best, n: u32, q: u64) -> u32 {
+    for (m, w, made) in b.fixes { if m == n && w.to_u64() == q { return made } }
+    b.low[b.vals[b.is(n).a.to_u64()].args[q].to_u64()]
+}
+
+/// The question whether a value counts as true.
+fn Best.truth(mut b: Best, n: u32) -> Quest {
+    let q = Quest { kind: Q_SOME, a: n, b: NONE, cc: CC_NE }
+    match b.is(n).op {
+        .KUndef | .KNull | .KHole => return Quest { kind: Q_SURE, a: NONE, b: NONE, cc: CC_NE }
+        .KInt | .KBool => return Quest { kind: Q_SURE, a: NONE, b: NONE, cc: if b.is(n).imm != 0 { CC_E } else { CC_NE } }
+        .Test => return b.quests[b.is(n).imm]
+        _ => {}
+    }
+    match b.is(n).t {
+        T_INT | T_BOOL => q
+        T_DBL => {
+            q.kind = Q_TRUE
+            q
+        }
+        T_OBJ => Quest { kind: Q_SURE, a: NONE, b: NONE, cc: CC_E }
+        T_STR => {
+            let t = b.step(.TextP, n, NONE, NONE, 0, T_PTR, NONE)
+            q.a = b.step(.TextLen, t, NONE, NONE, 0, T_INT, NONE)
+            q
+        }
+        _ => {
+            q.kind = Q_ANY
+            q.b = b.leave_to()
+            q
+        }
+    }
+}
+
+/// The question whether two are `===`.
+fn Best.same(mut b: Best, x: u32, y: u32) -> Quest {
+    let (s, t) = (b.is(x).t, b.is(y).t)
+    let never = Quest { kind: Q_SURE, a: NONE, b: NONE, cc: CC_NE }
+    if s == T_ANY && t != T_ANY { return b.same(y, x) }
+    if t == T_ANY {
+        if s == T_UNDEF || s == T_NULL || s == T_REST {
+            return Quest { kind: Q_TAG, a: y, b: if s == T_UNDEF { V_UNDEF } else if s == T_NULL { V_NULL } else { V_HOLE }, cc: CC_E }
+        }
+        if s == T_INT || s == T_DBL {
+            let d = b.need(x, T_DBL)
+            return Quest { kind: Q_NUM, a: y, b: d, cc: CC_E }
+        }
+        let _ = b.stop()
+        return never
+    }
+    if (s == T_INT || s == T_DBL) && (t == T_INT || t == T_DBL) {
+        if s == T_INT && t == T_INT { return Quest { kind: Q_INT, a: x, b: y, cc: CC_E } }
+        let (c, d) = (b.need(x, T_DBL), b.need(y, T_DBL))
+        return Quest { kind: Q_SAME, a: c, b: d, cc: CC_E }
+    }
+    if s != t {
+        // Of several kinds each, and some of them the same.
+        if s & t != 0 { let _ = b.stop() }
+        return never
+    }
+    if s == T_UNDEF || s == T_NULL { return Quest { kind: Q_SURE, a: NONE, b: NONE, cc: CC_E } }
+    if s == T_STR {
+        let _ = b.stop()
+        return never
+    }
+    Quest { kind: Q_INT, a: x, b: y, cc: CC_E }
+}
+
+/// The question whether one number is below another; or not above it.
+fn Best.below(mut b: Best, x: u32, y: u32, too: bool) -> Quest {
+    let (m, n) = (b.val_of(x), b.val_of(y))
+    let (s, t) = (b.is(m).t, b.is(n).t)
+    // A bound that stays the same is taken for a whole number, too, which costs one look before the loop.
+    if s == T_INT && t != T_INT && b.stays(n) {
+        let d = b.need(n, T_DBL)
+        if !(b.is(d).op is .KNum) {
+            n = b.step(.FToX, d, NONE, NONE, 0, T_INT, NONE)
+            t = T_INT
+        }
+    } else if t == T_INT && s != T_INT && b.stays(m) {
+        let d = b.need(m, T_DBL)
+        if !(b.is(d).op is .KNum) {
+            m = b.step(.FToX, d, NONE, NONE, 0, T_INT, NONE)
+            s = T_INT
+        }
+    }
+    if s == T_INT && t == T_INT {
+        if b.int_of(m) is .Some(c) && b.int_of(n) is .Some(d) { return Quest { kind: Q_SURE, a: NONE, b: NONE, cc: if c < d || too && c == d { CC_E } else { CC_NE } } }
+        return Quest { kind: Q_INT, a: m, b: n, cc: if too { 14 } else { 12 } }
+    }
+    let (c, d) = (b.need(m, T_DBL), b.need(n, T_DBL))
+    Quest { kind: Q_DBL, a: d, b: c, cc: if too { CC_AE } else { CC_A } }
+}
+
+/// Whether the innermost loop leaves a value alone.
+fn Best.stays(b: Best, n: u32) -> bool {
+    let u = b.blks[b.blk.to_u64()].turn
+    u != NONE && !b.turns[u.to_u64()].has[b.is(n).blk.to_u64()] && !b.heeds(u.to_u64())
+}
+
+/// Whether moving something before a loop turned out bad.
+fn Best.heeds(b: Best, t: u64) -> bool { b.heed[(b.blks[b.turns[t].head.to_u64()].from - b.lo).to_u64()] != 0 }
+
+fn otherwise(q: Quest) -> Quest {
+    let r = q
+    r.cc = q.cc ^ 1
+    r
+}
+
+fn Best.yes_no(mut b: Best, v: u32, q: Quest) {
+    if q.kind == Q_SURE {
+        let n = b.fixed(.KBool, if q.cc == CC_E { 1 } else { 0 }, T_BOOL)
+        return b.set(v, n)
+    }
+    b.quests.push(q)
+    // What it asks about has to be there: at most two steps.
+    let n = b.step(.Test, q.a, if q.kind == Q_TAG || q.kind == Q_ANY { NONE } else { q.b }, NONE, b.quests.len() - 1, T_BOOL, NONE)
+    b.set(v, n)
+}
+
+/// The items of the list a value is: where they are, how many there are.
+fn Best.list(mut b: Best, v: u32) -> (u32, u32, u32) {
+    let o = b.obj(v)
+    let x = b.new_at(o)
+    let g = if x != NONE && b.fresh[x.to_u64()].head.kind == K_ARRAY { b.fresh[x.to_u64()].g } else { b.step(.KindIs, o, NONE, NONE, K_ARRAY.to_u64(), 0, NONE) }
+    if x != NONE { b.known_now(b.is(o).a) }
+    let e = b.step(.Elems, o, g, NONE, 0, T_PTR, M_LISTS)
+    let n = b.step(.Len, o, g, NONE, 0, T_INT, M_LISTS)
+    (o, e, n)
+}
+
+/// The numbers of the typed array a value is.
+fn Best.view(mut b: Best, v: u32, t: u32) -> (u32, u32) {
+    let n = b.val_of(v)
+    let o = b.need(n, T_OBJ)
+    let before = b.nods.len()
+    let k = b.views[t.to_u64()]
+    // Each has a place of its own to be written down.
+    let s = NONE
+    for x in 0..before { if b.nods[x].op is .View && b.nods[x].a == o && b.nods[x].imm.to_u32() / 4 == t && b.over(b.nods[x].blk, b.blk) { s = x.to_u32() } }
+    if s == NONE {
+        if k >= 4 {
+            let _ = b.stop()
+            return (o, o)
+        }
+        b.views[t.to_u64()] = k + 1
+        s = b.step(.View, o, NONE, NONE, (t * 4 + k).to_u64(), T_PTR, NONE)
+    }
+    let c = b.step(.ViewLen, s, NONE, NONE, b.is(s).imm, T_INT, NONE)
+    (s, c)
+}
+
+/// The letters of the text a value is: where they are, and how many. Only those of one byte each that lie in one piece.
+fn Best.letters(mut b: Best, v: u32) -> (u32, u32) {
+    let n = b.val_of(v)
+    let s = b.need(n, T_STR)
+    let t = b.step(.TextP, s, NONE, NONE, 0, T_PTR, NONE)
+    let c = b.step(.TextLen, t, NONE, NONE, 0, T_INT, NONE)
+    let g = b.step(.Flat, t, NONE, NONE, 0, 0, NONE)
+    let h = b.step(.Narrow, t, NONE, NONE, 0, 0, NONE)
+    (b.step(.Letters, t, h, g, 0, T_PTR, NONE), c)
+}
+
+/// Remembers which way a jump always goes: the next time the other one is not there at all.
+fn Best.fold(mut b: Best, j: Comper) {
+    let k = b.blks[b.blk.to_u64()].jump
+    if k == NONE || j.code[k.to_u64()].op is .Jmp || !b.folds { return }
+    let q = b.blks[b.blk.to_u64()].quest
+    let at = (k - b.lo).to_u64()
+    let was = b.sure[at]
+    let now = if q.kind != Q_SURE { 0u8 } else if q.cc == CC_E { SURE_YES } else { SURE_NO }
+    if was == SURE_NOT || was == now || was == 0 && b.blks[b.blk.to_u64()].no == NONE { return }
+    b.sure[at] = if was == 0 { now } else { SURE_NOT }
+    b.folded = true
+}
+
+/// The new objects that all ways to the running block know the same of. Round a loop nothing is added to them.
+fn Best.gather(mut b: Best, preds: Vec<u32>, turn: bool) {
+    let first = true
+    let lost: Vec<u32> = []
+    for q in preds {
+        if b.blks[q.to_u64()].parts.len() == 0 { continue }
+        if first {
+            b.fresh = b.news[q.to_u64()].clone()
+            b.has = b.held[q.to_u64()].clone()
+            first = false
+            continue
+        }
+        let (news, held) = (b.news[q.to_u64()].clone(), b.held[q.to_u64()].clone())
+        let both: Vec<Fresh> = []
+        for f in b.fresh {
+            for g in news {
+                if f.n != g.n || f.head != g.head { continue }
+                let h = f
+                h.open = f.open && g.open
+                both.push(h)
+            }
+        }
+        let same: Vec<Has> = []
+        for h in b.has {
+            let there = false
+            for f in both { if f.n == h.n && (f.open || f.head.kind == K_FUNC) { there = true } }
+            if there && held.contains(h) { same.push(h) } else { lost.push(h.y) }
+        }
+        for h in held { if !same.contains(h) { lost.push(h.y) } }
+        b.fresh = both
+        b.has = same
+    }
+    if turn { for f in b.fresh.clone() { b.known_now(f.n) } }
+    // What only one way has put somewhere is there all the same.
+    for y in lost { b.known_now(y) }
+}
+
+/// From now on others may know of what step `n` made, and of all that is in it. What a function has taken with it never changes.
+fn Best.known_now(mut b: Best, n: u32) {
+    let todo: Vec<u32> = [n]
+    while todo.len() != 0 {
+        let m = todo.pop() ?? 0
+        let x = b.newly(m)
+        if x == NONE || !b.fresh[x.to_u64()].open { continue }
+        b.fresh[x.to_u64()].open = false
+        let left: Vec<Has> = []
+        for h in b.has {
+            if h.n == m { todo.push(h.y) }
+            if h.n != m || b.fresh[x.to_u64()].head.kind == K_FUNC { left.push(h) }
+        }
+        b.has = left
+    }
+}
+
+/// The same for the operands of an instruction, unless it is one that says itself what becomes of them.
+fn Best.told(mut b: Best, j: Comper, k: u32) {
+    if b.fresh.len() == 0 { return }
+    match j.code[k.to_u64()].op {
+        .Mov | .Get | .New | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JNotKind | .JNotLike | .JNotObj | .CheckHole | .Not | .JSEq | .JSNe | .SEq | .SNe => return
+        .Set | .Def | .Push | .CopyProps | .GetLen | .IterInit | .IterNext | .IterClose | .Closure | .GetUp | .SetUp | .InitUp | .GetCell | .SetCell | .InitCell | .NewCell | .FreshCell => return
+        .GetIdx if j.notes[k.to_u64()] == IC_MIXED => return
+        .Call | .CallArr if j.begins[k.to_u64()] != NONE => return
+        .Rest | .PushAll | .Drop | .Gift | .Ask | .Take | .Leave => return
+        _ => {}
+    }
+    let at = (k - b.lo).to_u64()
+    for v in [b.ua[at], b.ub[at], b.uc[at], b.ud[at]] { if v != NONE { b.known_now(b.low[v.to_u64()]) } }
+}
+
+/// What is known of what step `n` made, as a place in `fresh`; NONE if it was not made here.
+fn Best.newly(b: Best, n: u32) -> u32 {
+    for k in 0..b.fresh.len() { if b.fresh[k].n == n { return k.to_u32() } }
+    NONE
+}
+
+/// The same for the object whose address step `o` is.
+fn Best.new_at(b: Best, o: u32) -> u32 { if b.is(o).op is .ObjP { b.newly(b.is(o).a) } else { NONE } }
+
+/// The same while nobody else knows of it, and only if it is of a certain kind.
+fn Best.own(b: Best, n: u32, kind: u32) -> u32 {
+    let x = b.newly(n)
+    if x != NONE && b.fresh[x.to_u64()].open && b.fresh[x.to_u64()].head.kind == kind { x } else { NONE }
+}
+
+/// What is at a place of an object that nobody else knows of, or NONE.
+fn Best.content(b: Best, n: u32, slot: u32) -> u32 {
+    for h in b.has { if h.n == n && h.slot == slot { return h.y } }
+    NONE
+}
+
+/// Step `n` has `y` in it from now on, at `slot`.
+fn Best.put_in(mut b: Best, n: u32, slot: u32, y: u32) {
+    let x = b.newly(n)
+    if x == NONE || !b.fresh[x.to_u64()].open { return b.known_now(y) }
+    for k in 0..b.has.len() {
+        if b.has[k].n == n && b.has[k].slot == slot {
+            b.has[k].y = y
+            return
+        }
+    }
+    b.has.push(Has { n, slot, y })
+}
+
+/// A step that writes only into what step `n` made: without that there is no need for it.
+fn Best.only_for(mut b: Best, m: u32, n: u32) {
+    b.inits.insert(m, n)
+    b.into_new.push((n, m))
+}
+
+/// A value that is known, as what the instruction is taken to make.
+fn Best.taken_as(mut b: Best, y: u32, t: u32) -> u32 { if b.is(y).t == T_ANY && t != T_ANY { b.need(y, t) } else { y } }
+
+/// Makes an object or a cell, and says what is known of it.
+fn Best.make(mut b: Best, head: Head) -> u32 {
+    b.heads.push(head)
+    let n = if head.kind == CELL { b.step(.NewCell, NONE, NONE, NONE, b.heads.len() - 1, T_CELL, NONE) } else { b.step(.New, NONE, NONE, NONE, b.heads.len() - 1, T_OBJ, NONE) }
+    let g = b.step(.Sure, NONE, NONE, NONE, 0, 0, NONE)
+    b.fresh.push(Fresh { n, g, head, at: b.heads.len().to_u32() - 1, open: true })
+    n
+}
+
+/// Something new, as number `x` of `fresh`, becomes a larger one. If nothing can have happened since it was made, it was made so.
+fn Best.becomes(mut b: Best, x: u32, h: Head) {
+    let e = b.fresh[x.to_u64()]
+    b.fresh[x.to_u64()].head = h
+    let first = e.at.to_u64()
+    let room = std.num.max(b.heads[first].room, h.count)
+    b.heads[first].room = room
+    let calm = b.is(e.n).blk == b.blk
+    let y = b.blks[b.blk.to_u64()].nodes.len()
+    while calm && y != 0 {
+        y -= 1
+        let m = b.blks[b.blk.to_u64()].nodes[y]
+        if m == e.n { break }
+        if b.is(m).x != NONE || b.is(m).op is .Test | .Poll || b.is(m).op is .Grow | .SetLen && (b.inits.get(m) ?? NONE) == e.n { calm = false }
+    }
+    if calm {
+        b.heads[first] = h
+        b.heads[first].room = room
+        return
+    }
+    let o = b.step(.ObjP, e.n, NONE, NONE, 0, T_PTR, NONE)
+    let m = if h.kind == K_ARRAY { b.step(.SetLen, o, b.k_int(h.count.to_i64()), NONE, 0, 0, M_LISTS) } else {
+        b.heads.push(h)
+        b.step(.Grow, o, NONE, NONE, b.heads.len() - 1, 0, NONE)
+    }
+    b.only_for(m, e.n)
+}
+
+/// Gives a new object one more property.
+fn Best.grow(mut b: Best, j: Comper, k: u32) {
+    let f = j.looks[k.to_u64()]
+    let at = (k - b.lo).to_u64()
+    let n = b.val_of(b.ua[at])
+    let x = b.own(n, K_PLAIN)
+    if x == NONE || b.fresh[x.to_u64()].head.shape != f.shape || b.fresh[x.to_u64()].head.count != f.slot {
+        let _ = b.stop()
+        return
+    }
+    let h = b.fresh[x.to_u64()].head
+    b.becomes(x, Head { kind: K_PLAIN, shape: f.to, family: if f.grown != 0 { f.grown } else { h.family }, count: f.slot + 1, room: 0 })
+    b.fill(j, n, f.slot, b.val_of(b.uc[at]))
+}
+
+/// Writes a property of a new object, while nobody else knows of it.
+fn Best.fill(mut b: Best, j: Comper, n: u32, slot: u32, y: u32) {
+    let o = b.step(.ObjP, n, NONE, NONE, 0, T_PTR, NONE)
+    let (s, d) = b.slot(j, o, b.fresh[b.newly(n).to_u64()].g, slot)
+    b.only_for(b.step(.StoreSl, s, y, NONE, d.to_u64(), 0, slot_part(slot)), n)
+    b.put_in(n, slot, y)
+}
+
+/// The same for an item of a list or a function.
+fn Best.fill_item(mut b: Best, n: u32, k: u32, y: u32) {
+    let o = b.step(.ObjP, n, NONE, NONE, 0, T_PTR, NONE)
+    let e = b.step(.Elems, o, b.fresh[b.newly(n).to_u64()].g, NONE, 0, T_PTR, M_LISTS)
+    b.only_for(b.step(.StoreEl, e, b.k_int(k.to_i64()), y, 0, 0, M_ITEMS), n)
+    b.put_in(n, k, y)
+}
+
+/// What a cell has, taken to be of kind `t`.
+fn Best.in_cell(mut b: Best, c: u32, number: u64, t: u32) -> u32 {
+    if c != NONE && b.own(c, CELL) != NONE {
+        let y = b.content(c, 0)
+        if y != NONE { return b.given(y, t) }
+        b.known_now(c)
+    }
+    b.step(.LoadCell, c, NONE, NONE, number, t, M_CELLS)
+}
+
+/// Whether a register may have a variable's cell. What is in it is not to be taken for a value then.
+fn Best.celled(b: Best, j: Comper, r: u32) -> bool {
+    for i in j.code { if i.a == r && i.op is .NewCell | .FreshCell { return true } }
+    false
+}
+
+/// What a variable had that is read, unless nothing has been given to it yet.
+fn Best.given(mut b: Best, y: u32, t: u32) -> u32 {
+    if b.is(y).t == T_REST { return b.stop() }
+    if b.is(y).t == T_ANY && t == T_ANY { let _ = b.step(.Word, y, NONE, NONE, 0, 0, NONE) }
+    b.taken_as(y, t)
+}
+
+/// The cell or value that function `q` took with it as number `k`, which instruction `at` within it asks for.
+fn Best.up_of(mut b: Best, j: Comper, p: Prog, at: u32, q: u32, k: u32) -> u32 {
+    let x = b.newly(q)
+    if x == NONE {
+        // One that came from elsewhere: what it has around it never changes.
+        let fun = j.within[j.ctx[at.to_u64()].to_u64()].fun
+        let o = b.step(.ObjP, b.need(q, T_OBJ), NONE, NONE, 0, T_PTR, NONE)
+        let g = b.step(.FunIs, o, NONE, NONE, fun.to_u64(), 0, NONE)
+        let e = b.step(.Elems, o, g, NONE, 0, T_PTR, NONE)
+        return b.step(.LoadEl, e, b.k_int(k.to_i64()), g, 0, if p.funs[fun.to_u64()].ups[k.to_u64()] & UP_VALUE != 0 { T_ANY } else { T_CELL }, NONE)
+    }
+    let y = if x != NONE && b.fresh[x.to_u64()].head.kind == K_FUNC { b.content(q, k) } else { NONE }
+    if y == NONE { b.stop() } else { y }
+}
+
+/// The item of a new list that an instruction asks for, if both are known; else NONE, and the list is one like any other.
+fn Best.item_of(mut b: Best, n: u32, k: u32, t: u32) -> u32 {
+    let x = b.own(n, K_ARRAY)
+    if x == NONE { return NONE }
+    if b.int_of(k) is .Some(i) && i >= 0 && i < b.fresh[x.to_u64()].head.count.to_i64() {
+        let y = b.content(n, i.to_u32())
+        if y != NONE && b.is(y).t != T_REST { return b.taken_as(y, t) }
+    }
+    b.known_now(n)
+    NONE
+}
+
+/// Whether a new object has the layout an instruction found.
+fn is_such(f: Found, h: Head) -> bool { f.family == 0 && f.shape == h.shape || f.family != 0 && (if f.family & 0xffff != 0 { f.family == h.family } else { f.family >> 16 == h.family >> 16 }) }
+
+/// Makes sure that the object at `o` has the layout an instruction found, and gives that step.
+fn Best.like(mut b: Best, o: u32, f: Found) -> u32 {
+    let x = b.new_at(o)
+    if x != NONE {
+        let h = b.fresh[x.to_u64()].head
+        if is_such(f, h) { return b.fresh[x.to_u64()].g }
+    }
+    // Asked before, and nothing that depends on the answer may go to where it was not.
+    if f.asked { return b.step(.Sure, NONE, NONE, NONE, 0, 0, NONE) }
+    if f.family != 0 { b.step(.FamilyIs, o, NONE, NONE, f.family.to_u64(), 0, NONE) } else { b.step(.ShapeIs, o, NONE, NONE, f.shape.to_u64(), 0, NONE) }
+}
+
+/// Where property number `slot` is: the step with an address, and how far on.
+fn Best.slot(mut b: Best, j: Comper, o: u32, g: u32, slot: u32) -> (u32, u32) {
+    if slot.to_u64() < NEAR { return (o, j.l.near + slot * 16) }
+    if slot.to_u64() < INNER {
+        let m = b.step(.MidP, o, NONE, NONE, 0, T_PTR, NONE)
+        return (m, (slot - NEAR.to_u32()) * 16)
+    }
+    let f = b.step(.Far, o, g, NONE, 0, T_PTR, M_LISTS)
+    (f, (slot - INNER.to_u32()) * 16)
+}
+
+/// What came from memory was taken to be of the kind that is wanted.
+fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
+    let i = j.code[k.to_u64()]
+    let at = (k - b.lo).to_u64()
+    let (ua, ub, uc, ud, v) = (b.ua[at], b.ub[at], b.uc[at], b.ud[at], b.def[at])
+    let note = j.notes[k.to_u64()]
+    let t = if v == NONE { 0 } else { b.vals[v.to_u64()].t }
+    let l = j.l
+    let made = NONE
+    match i.op {
+        .Nop | .Jmp => return
+        .Mov => {}
+        .Undef => made = b.fixed(.KUndef, 0, T_UNDEF)
+        .Null => made = b.fixed(.KNull, 0, T_NULL)
+        .Hole => made = b.fixed(.KHole, 0, T_REST)
+        .True => made = b.fixed(.KBool, 1, T_BOOL)
+        .False | .Take => made = b.fixed(.KBool, 0, T_BOOL)
+        .Int => made = if i.b < 0x8000_0000 { b.k_int(i.b.to_i64()) } else { b.k_num(i.b.to_f64()) }
+        .Num => {
+            let n = p.nums[i.b.to_u64()]
+            made = if small(n) { b.k_int(n.to_i64()) } else { b.k_num(n) }
+        }
+        .Str => made = b.fixed(.KStr, j.texts[k.to_u64()].to_u64(), T_STR)
+        .JTrue => b.ask_for(b.truth(b.val_of(ua)))
+        .JFalse => b.ask_for(otherwise(b.truth(b.val_of(ua))))
+        .JUndef | .JNotUndef | .JNull | .JNotNull | .JNullish | .JNotNullish => {
+            let n = b.val_of(ua)
+            let s = b.is(n).t
+            let want = if i.op is .JUndef | .JNotUndef { T_UNDEF } else if i.op is .JNull | .JNotNull { T_NULL } else { T_UNDEF | T_NULL }
+            let q = Quest { kind: Q_TAG, a: n, b: if want == T_UNDEF { V_UNDEF } else { V_NULL }, cc: if want == T_UNDEF | T_NULL { CC_BE } else { CC_E } }
+            if s != T_ANY { q = Quest { kind: Q_SURE, a: NONE, b: NONE, cc: if s & want != 0 { CC_E } else { CC_NE } } }
+            b.ask_for(if i.op is .JUndef | .JNull | .JNullish { q } else { otherwise(q) })
+        }
+        .JNotKind => {
+            let n = b.val_of(ua)
+            let c = b.k_int(i.b.to_i64())
+            b.ask_for(otherwise(b.same(n, c)))
+        }
+        .JNotObj => b.ask_for(otherwise(b.same(b.val_of(ua), b.fixed(.KObj, i.b.to_u64(), T_OBJ))))
+        .JNotLike => {
+            let f = j.looks[k.to_u64()]
+            let o = b.obj(ua)
+            if f.holder != NONE && f.sure { let _ = b.step(.Same, NONE, NONE, NONE, 0, 0, NONE) }
+            let x = b.new_at(o)
+            let q = Quest { kind: Q_INT, a: NONE, b: NONE, cc: CC_NE }
+            if x != NONE {
+                let h = b.fresh[x.to_u64()].head
+                q = Quest { kind: Q_SURE, a: NONE, b: NONE, cc: if is_such(f, h) { CC_NE } else { CC_E } }
+            } else {
+                let (at, what) = if f.family == 0 { (j.l.shape, f.shape) } else if f.family & 0xffff != 0 { (j.l.oa, f.family) } else { (j.l.oa + 2, f.family >> 16) }
+                q.a = b.step(.Head, o, NONE, NONE, at.to_u64(), T_INT, NONE)
+                q.b = b.fixed(.KInt, what.to_u64(), T_INT)
+            }
+            b.ask_for(q)
+        }
+        .JLt => b.ask_for(b.below(ua, ub, false))
+        .JLe => b.ask_for(b.below(ua, ub, true))
+        .JNLt => b.ask_for(otherwise(b.below(ua, ub, false)))
+        .JNLe => b.ask_for(otherwise(b.below(ua, ub, true)))
+        .JSEq => b.ask_for(b.same(b.val_of(ua), b.val_of(ub)))
+        .JSNe => b.ask_for(otherwise(b.same(b.val_of(ua), b.val_of(ub))))
+        .Lt => b.yes_no(v, b.below(ub, uc, false))
+        .Le => b.yes_no(v, b.below(ub, uc, true))
+        .Gt => b.yes_no(v, b.below(uc, ub, false))
+        .Ge => b.yes_no(v, b.below(uc, ub, true))
+        .SEq => b.yes_no(v, b.same(b.val_of(ub), b.val_of(uc)))
+        .SNe => b.yes_no(v, otherwise(b.same(b.val_of(ub), b.val_of(uc))))
+        .Not => b.yes_no(v, otherwise(b.truth(b.val_of(ub))))
+        .CheckHole => {
+            let n = b.val_of(ua)
+            if b.is(n).t == T_REST { let _ = b.stop() } else if b.is(n).t == T_ANY { let _ = b.step(.Word, n, NONE, NONE, 0, 0, NONE) }
+        }
+        .ToNumeric | .Plus => {
+            let n = b.val_of(ub)
+            made = if b.is(n).t == T_INT { n } else { b.need(n, T_DBL) }
+        }
+        .Inc | .Dec | .AddN | .SubN | .Add | .Sub | .Mul => {
+            let x = b.val_of(ub)
+            let y = match i.op {
+                .Inc | .Dec => b.k_int(1)
+                .AddN | .SubN => if small(p.nums[i.c.to_u64()]) { b.k_int(p.nums[i.c.to_u64()].to_i64()) } else { b.k_num(p.nums[i.c.to_u64()]) }
+                _ => b.val_of(uc)
+            }
+            let (add, sub) = (i.op is .Inc | .AddN | .Add, i.op is .Dec | .SubN | .Sub)
+            if t == T_INT { made = b.step(if add { .AddI } else if sub { .SubI } else { .MulI }, x, y, NONE, 0, T_INT, NONE) } else {
+                let (c, d) = (b.need(x, T_DBL), b.need(y, T_DBL))
+                made = b.step(if add { .AddF } else if sub { .SubF } else { .MulF }, c, d, NONE, 0, T_DBL, NONE)
+            }
+        }
+        .Div if t == T_INT => made = b.step(.HalfI, b.val_of(ub), NONE, NONE, b.halves(j, uc).to_u64(), T_INT, NONE)
+        .Div => {
+            let (c, d) = (b.dbl(ub), b.dbl(uc))
+            made = b.step(.DivF, c, d, NONE, 0, T_DBL, NONE)
+        }
+        .Neg => {
+            let c = b.dbl(ub)
+            made = b.step(.NegF, c, NONE, NONE, 0, T_DBL, NONE)
+        }
+        .Mod => {
+            if t == T_INT { made = b.step(.ModI, b.val_of(ub), b.val_of(uc), NONE, 0, T_INT, NONE) } else {
+                let (c, d) = (b.dbl(ub), b.dbl(uc))
+                made = b.step(.ModF, c, d, NONE, 0, T_DBL, NONE)
+            }
+        }
+        .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr | .BitAndN | .ShrN | .BitNot => {
+            let x = b.word(j, p, ub)
+            let y = if i.op is .BitNot { b.k_int(-1) } else if i.op is .BitAndN | .ShrN { b.k_int(to_int32(p.nums[i.c.to_u64()]).to_i64()) } else { b.word(j, p, uc) }
+            let op: N = match i.op {
+                .BitAnd | .BitAndN => .AndW
+                .BitOr => .OrW
+                .BitXor | .BitNot => .XorW
+                .Shl => .ShlW
+                .Shr | .ShrN => .ShrW
+                _ => .UshrW
+            }
+            let zero = b.int_of(y) is .Some(0) || op is .ShlW | .ShrW && b.int_of(y) is .Some(n) && n & 31 == 0
+            made = if zero && op is .OrW | .XorW | .ShlW | .ShrW { x } else { b.step(op, x, y, NONE, 0, T_INT, NONE) }
+            if i.op is .UShr && t != T_INT { made = b.step(.UToF, made, NONE, NONE, 0, T_DBL, NONE) }
+        }
+        .GetLen => {
+            let s = b.is(b.val_of(ub)).t
+            if s == T_STR || s == T_ANY && note == IC_LETTER {
+                let n = b.need(b.val_of(ub), T_STR)
+                let x = b.step(.TextP, n, NONE, NONE, 0, T_PTR, NONE)
+                made = b.step(.TextLen, x, NONE, NONE, 0, T_INT, NONE)
+            } else if j.looks[k.to_u64()].shape != NONE {
+                let o = b.obj(ub)
+                let g = b.step(.ShapeIs, o, NONE, NONE, j.looks[k.to_u64()].shape.to_u64(), 0, NONE)
+                let e = b.step(.Same, NONE, NONE, NONE, 0, 0, NONE)
+                made = b.step(.NumLen, o, g, e, 0, T_INT, NONE)
+            } else if b.own(b.val_of(ub), K_ARRAY) != NONE { made = b.k_int(b.fresh[b.own(b.val_of(ub), K_ARRAY).to_u64()].head.count.to_i64()) } else {
+                let (_, _, n) = b.list(ub)
+                made = n
+            }
+        }
+        .GetIdx if note == IC_LETTER => {
+            let (s, n) = b.letters(ub)
+            let x = b.place(uc)
+            let g = b.step(.Bound, x, n, NONE, 0, 0, NONE)
+            let c = b.step(.CharAt, s, x, g, 0, T_INT, NONE)
+            made = b.step(.CharStr, c, NONE, NONE, 0, T_STR, NONE)
+        }
+        .GetIdx if note == IC_MIXED => {
+            made = b.item_of(b.val_of(ub), b.val_of(uc), t)
+            if made == NONE {
+                let (_, e, n) = b.list(ub)
+                let x = b.place(uc)
+                let g = b.step(.Bound, x, n, NONE, 0, 0, NONE)
+                made = b.step(.LoadEl, e, x, g, 0, t, M_ITEMS)
+            }
+        }
+        .GetIdx => {
+            let kind = note - IC_TYPED
+            let (e, n) = b.view(ub, kind)
+            let x = b.place(uc)
+            let g = b.step(.Bound, x, n, NONE, 0, 0, NONE)
+            made = b.step(.LoadT, e, x, g, kind.to_u64(), if kind < 6 { T_INT } else { T_DBL }, M_TYPED)
+        }
+        .SetIdx if note == IC_MIXED => {
+            let (o, e, n) = b.list(ua)
+            let x = b.place(ub)
+            let y = b.val_of(uc)
+            let g = NONE
+            if j.grew[k.to_u64()] {
+                if b.int_of(x) is .Some(i) && i < 0 { let _ = b.stop() }
+                let _ = b.step(.Loose, o, NONE, NONE, (F_CLOSED | F_FROZEN).to_u64(), 0, NONE)
+                b.refers(o, y)
+                let _ = b.step(.Reach, o, n, x, 0, 0, M_LISTS)
+                b.wrote(M_LISTS)
+                let k = b.step(.KindIs, o, NONE, NONE, K_ARRAY.to_u64(), 0, NONE)
+                e = b.step(.Elems, o, k, NONE, 0, T_PTR, M_LISTS)
+            } else {
+                g = b.step(.Bound, x, n, NONE, 0, 0, NONE)
+                let _ = b.step(.Loose, o, NONE, NONE, (F_CLOSED | F_FROZEN).to_u64(), 0, NONE)
+                b.refers(o, y)
+            }
+            let _ = b.step(.StoreEl, e, x, y, 0, 0, M_ITEMS)
+            b.wrote(M_ITEMS)
+            // Whoever reads it again finds just that.
+            if g != NONE { b.finds(Key { op: .LoadEl, a: e, b: x, c: g, imm: 0, t: 0, time: b.parts[M_ITEMS.to_u64()] }, y) }
+        }
+        .SetIdx => {
+            let kind = note - IC_TYPED
+            let (e, n) = b.view(ua, kind)
+            let x = b.place(ub)
+            let y = if kind >= 7 { b.dbl(uc) } else { b.word(j, p, uc) }
+            let g = b.step(.Bound, x, n, NONE, 0, 0, NONE)
+            let _ = g
+            let _ = b.step(.StoreT, e, x, y, kind.to_u64(), 0, M_TYPED)
+            b.wrote(M_TYPED)
+            if kind == 8 { b.seen.insert(Key { op: .LoadT, a: e, b: x, c: g, imm: 8, t: T_DBL, time: b.parts[M_TYPED.to_u64()] }, y) }
+        }
+        .IterInit => {
+            if i.c == 0 {
+                let o = b.obj(ub)
+                let _ = b.like(o, Found { shape: j.looks[k.to_u64()].shape, to: NONE, slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false })
+                let _ = b.step(.Same, NONE, NONE, NONE, 0, 0, NONE)
+                if b.own(b.val_of(ub), K_ARRAY) == NONE { let _ = b.list(ub) }
+            }
+            b.set(v, b.k_int(0))
+            b.cur[b.rid[i.a.to_u64()].to_u64()] = ub
+            b.cur[b.rid[(i.a + 1).to_u64()].to_u64()] = v
+            return
+        }
+        .IterClose => {
+            // Lists have nothing to close.
+            if !(b.is(b.val_of(ub)).t is T_INT | T_DBL) { let _ = b.need(b.val_of(ub), T_DBL) }
+            made = b.fixed(.KUndef, 0, T_UNDEF)
+        }
+        .IterNext => {
+            let q = b.val_of(ub)
+            let c = b.own(q, K_ARRAY)
+            if c != NONE && b.int_of(b.val_of(uc)) is .Some(x) {
+                // Not a step at all, but known beforehand.
+                b.set(v + 1, b.k_int(x + 1))
+                b.cur[b.rid[i.a.to_u64()].to_u64()] = v
+                b.cur[b.rid[(i.b + 1).to_u64()].to_u64()] = v + 1
+                b.low[v.to_u64()] = b.fixed(.KUndef, 0, T_UNDEF)
+                b.ask_for(Quest { kind: Q_SURE, a: NONE, b: NONE, cc: if x < b.fresh[c.to_u64()].head.count.to_i64() { CC_NE } else { CC_E } })
+                return
+            }
+            let (_, _, n) = b.list(ub)
+            let x = b.place(uc)
+            b.set(v + 1, b.step(.AddW, x, b.k_int(1), NONE, 0, T_INT, NONE))
+            b.cur[b.rid[i.a.to_u64()].to_u64()] = v
+            b.cur[b.rid[(i.b + 1).to_u64()].to_u64()] = v + 1
+            b.ask_for(Quest { kind: Q_INT, a: x, b: n, cc: CC_AE })
+            return
+        }
+        .Get => {
+            let f = j.looks[k.to_u64()]
+            let part = slot_part(f.slot)
+            if f.shape == IC_STRING {
+                let _ = b.need(b.val_of(ub), T_STR)
+                let e = b.step(.Same, NONE, NONE, NONE, 0, 0, NONE)
+                made = b.held_by(j, f.holder, f.slot, e, t, part)
+            } else {
+                let o = b.obj(ub)
+                let g = b.like(o, f)
+                if f.holder != NONE {
+                    let e = b.step(.Same, NONE, NONE, NONE, 0, 0, NONE)
+                    made = b.held_by(j, f.holder, f.slot, e, t, part)
+                } else {
+                    if b.own(b.val_of(ub), K_PLAIN) != NONE {
+                        let y = b.content(b.val_of(ub), f.slot)
+                        if y != NONE { made = b.taken_as(y, t) } else { b.known_now(b.val_of(ub)) }
+                    }
+                    if made == NONE {
+                        let (s, d) = b.slot(j, o, g, f.slot)
+                        made = b.step(.LoadSl, s, g, NONE, d.to_u64(), t, part)
+                    }
+                }
+            }
+        }
+        .GetGlobal if j.looks[k.to_u64()].shape != NONE => {
+            let _ = b.step(.Same, NONE, NONE, NONE, HOME_IS, 0, NONE)
+            made = b.fixed(.KObj, j.looks[k.to_u64()].to.to_u64(), T_OBJ)
+        }
+        .GetGlobal => {
+            let f = j.looks[k.to_u64()]
+            let e = b.step(.Same, NONE, NONE, NONE, f.to.to_u64(), 0, NONE)
+            let c = b.fixed(.KObj, f.to.to_u64(), T_OBJ)
+            let o = b.step(.ObjP, c, NONE, NONE, 0, T_PTR, NONE)
+            let g = b.step(.ShapeIs, o, e, NONE, f.family.to_u64(), 0, NONE)
+            made = b.held_by(j, f.holder, f.slot, g, t, slot_part(f.slot))
+        }
+        .Make | .Object => {
+            let f = j.looks[k.to_u64()]
+            let _ = b.step(.Same, NONE, NONE, NONE, HOME_IS, 0, NONE)
+            let n = if i.op is .Make { i.c } else { 0 }
+            made = b.make(Head { kind: K_PLAIN, shape: f.to, family: f.grown, count: n, room: n })
+        }
+        .Array => {
+            let _ = b.step(.Same, NONE, NONE, NONE, HOME_IS, 0, NONE)
+            made = b.make(Head { kind: K_ARRAY, shape: j.looks[k.to_u64()].to, family: 0, count: 0, room: std.num.min(i.b, 1000) })
+        }
+        .Push => {
+            let n = b.val_of(ua)
+            let x = b.own(n, K_ARRAY)
+            if x == NONE || b.fresh[x.to_u64()].head.count >= 1000 {
+                let _ = b.stop()
+                return
+            }
+            let h = b.fresh[x.to_u64()].head
+            h.count += 1
+            b.becomes(x, h)
+            b.fill_item(n, h.count - 1, b.val_of(ub))
+        }
+        .CopyProps => {
+            let f = j.looks[k.to_u64()]
+            let n = b.val_of(ua)
+            let x = b.own(n, K_PLAIN)
+            let h = if x == NONE { Head { kind: 0, shape: 0, family: 0, count: 0, room: 0 } } else { b.fresh[x.to_u64()].head }
+            if x == NONE || h.shape != f.to || h.count != 0 {
+                let _ = b.stop()
+                return
+            }
+            let from = b.need(b.val_of(ub), T_OBJ)
+            let o = b.obj(ub)
+            let g = b.like(o, f)
+            if b.newly(from) == NONE { let _ = b.step(.KindIs, o, NONE, NONE, K_PLAIN.to_u64(), 0, NONE) }
+            let list: Vec<u32> = []
+            for s in 0..f.slot {
+                let y = if b.own(from, K_PLAIN) != NONE { b.content(from, s) } else { NONE }
+                if y == NONE {
+                    b.known_now(from)
+                    let (a, d) = b.slot(j, o, g, s)
+                    y = b.step(.LoadSl, a, g, NONE, d.to_u64(), T_ANY, slot_part(s))
+                }
+                list.push(y)
+            }
+            b.becomes(x, Head { kind: K_PLAIN, shape: f.shape, family: f.grown, count: f.slot, room: 0 })
+            for s in 0..f.slot { b.fill(j, n, s, list[s.to_u64()]) }
+        }
+        .Closure => {
+            let _ = b.step(.Same, NONE, NONE, NONE, HOME_IS, 0, NONE)
+            let ups = p.funs[i.b.to_u64()].ups.clone()
+            let vals = (b.takes.get(k) ?? []).clone()
+            let list: Vec<u32> = []
+            for u in 0..ups.len() {
+                let y = NONE
+                if ups[u] & UP_LOCAL != 0 {
+                    y = b.val_of(vals[u])
+                    if b.is(y).t == T_ANY && b.celled(j, (ups[u] & UP_PLACE) + j.within[j.ctx[k.to_u64()].to_u64()].off) { y = b.need(y, T_CELL) }
+                } else if vals[u] != NONE { y = b.up_of(j, p, k, b.val_of(vals[u]), ups[u] & UP_PLACE) } else {
+                    let r = j.knows(j.start + k, ups[u] & UP_PLACE)
+                    y = if r.cell != NONE { b.fixed(.KObj, r.cell.to_u64() | A_CELL, T_CELL) } else if r.v is .Obj(o) { b.fixed(.KObj, o.to_u64(), T_OBJ) } else if r.v is .Num(x) { if small(x) { b.k_int(x.to_i64()) } else { b.k_num(x) } } else { b.stop() }
+                }
+                list.push(y)
+            }
+            if b.failed { return }
+            let n = ups.len().to_u32()
+            made = b.make(Head { kind: K_FUNC, shape: j.looks[k.to_u64()].to, family: i.b, count: n, room: n })
+            for u in 0..n { b.fill_item(made, u, list[u.to_u64()]) }
+        }
+        .NewCell | .FreshCell => {
+            let y = b.val_of(ua)
+            if i.op is .FreshCell { y = b.in_cell(b.need(y, T_CELL), 0, T_ANY) }
+            if b.failed { return }
+            made = b.make(Head { kind: CELL, shape: 0, family: 0, count: 0, room: 0 })
+            b.only_for(b.step(.StoreCell, made, y, NONE, 0, 0, M_CELLS), made)
+            b.put_in(made, 0, y)
+        }
+        .Def if j.def_of(k) != NONE => b.fill(j, b.val_of(ua), k - j.def_of(k) - 1, b.val_of(uc))
+        .Def => b.grow(j, k)
+        .Set if j.looks[k.to_u64()].to != NONE => {
+            let _ = b.step(.Same, NONE, NONE, NONE, STILL, 0, NONE)
+            b.grow(j, k)
+        }
+        .New => {
+            let w = j.begins[k.to_u64()].to_u64()
+            let f = j.looks[k.to_u64()]
+            let me = j.within[w].me
+            let o = b.need(b.val_of(ub), T_OBJ)
+            if !(b.is(o).op is .KObj && b.is(o).imm == me.to_u64()) { let _ = b.step(.Same, o, NONE, NONE, me.to_u64(), 0, NONE) }
+            if p.funs[j.within[w].fun.to_u64()].flags & FN_CLASS == 0 {
+                // The prototype is still the one it was. That of a class never changes.
+                let c = b.step(.ObjP, b.fixed(.KObj, me.to_u64(), T_OBJ), NONE, NONE, 0, T_PTR, NONE)
+                let g = b.step(.ShapeIs, c, NONE, NONE, f.shape.to_u64(), 0, NONE)
+                let (s, d) = b.slot(j, c, g, f.slot)
+                let q = b.step(.LoadSl, s, g, NONE, d.to_u64(), T_OBJ, slot_part(f.slot))
+                let _ = b.step(.Same, q, NONE, NONE, f.to.to_u64(), 0, NONE)
+            }
+            let _ = b.step(.Same, NONE, NONE, NONE, STILL, 0, NONE)
+            b.low[v.to_u64()] = b.make(Head { kind: K_PLAIN, shape: f.grown, family: 0, count: 0, room: 0 })
+            b.cur[b.rid[(i.b + 1).to_u64()].to_u64()] = v
+            let undef = b.fixed(.KUndef, 0, T_UNDEF)
+            for n in i.c..b.params(j, k) {
+                let arg = v + 1 + (n - i.c)
+                b.low[arg.to_u64()] = undef
+                b.cur[b.rid[(i.b + 2 + n).to_u64()].to_u64()] = arg
+            }
+            return
+        }
+        .Set => {
+            let f = j.looks[k.to_u64()]
+            let o = b.obj(ua)
+            let g = b.like(o, f)
+            let y = b.val_of(uc)
+            if b.own(b.val_of(ua), K_PLAIN) != NONE && f.slot < b.fresh[b.own(b.val_of(ua), K_PLAIN).to_u64()].head.count { return b.fill(j, b.val_of(ua), f.slot, y) }
+            b.known_now(y)
+            b.refers(o, y)
+            let (s, d) = b.slot(j, o, g, f.slot)
+            let part = slot_part(f.slot)
+            let _ = b.step(.StoreSl, s, y, NONE, d.to_u64(), 0, part)
+            b.wrote(part)
+            b.finds(Key { op: .LoadSl, a: s, b: g, c: NONE, imm: d.to_u64(), t: 0, time: b.parts[part.to_u64()] }, y)
+        }
+        .Fixed => made = b.fixed(.KObj, i.b.to_u64(), T_OBJ)
+        .GetUp if b.by_reg(j, k) != NONE => {
+            let y = b.up_of(j, p, k, b.val_of(uc), i.b)
+            made = if b.is(y).t == T_CELL { b.in_cell(b.cell_step(y), b.cell_number(y), t) } else { b.given(y, t) }
+        }
+        .GetUp => {
+            let u = j.knows(j.start + k, i.b)
+            match u.v {
+                .Obj(o) => made = b.fixed(.KObj, o.to_u64(), T_OBJ)
+                .Num(n) => made = if small(n) { b.k_int(n.to_i64()) } else { b.k_num(n) }
+                _ => made = b.step(.LoadCell, NONE, NONE, NONE, u.cell.to_u64(), t, M_CELLS)
+            }
+        }
+        .GetCell => {
+            let c = b.need(b.val_of(ub), T_CELL)
+            made = b.in_cell(b.cell_step(c), b.cell_number(c), t)
+        }
+        .SetUp | .InitUp | .SetCell | .InitCell => {
+            let y = b.val_of(ub)
+            let (c, cell) = (NONE, 0u64)
+            // A variable that has got its value never loses it again.
+            let sure = i.op is .InitUp | .InitCell
+            if i.op is .SetCell | .InitCell || b.by_reg(j, k) != NONE {
+                let q = if i.op is .SetCell | .InitCell { b.val_of(ua) } else { b.up_of(j, p, k, b.val_of(uc), i.a) }
+                q = b.need(q, T_CELL)
+                c = b.cell_step(q)
+                cell = b.cell_number(q)
+            } else {
+                cell = j.knows(j.start + k, i.a).cell.to_u64()
+                sure = sure || j.knows(j.start + k, i.a).set
+            }
+            if b.failed { return }
+            if c != NONE && b.own(c, CELL) != NONE {
+                let was = b.content(c, 0)
+                if i.op is .InitUp | .InitCell || was != NONE && b.is(was).t != T_REST {
+                    if i.op is .SetUp | .SetCell { let _ = b.given(was, T_ANY) }
+                    b.only_for(b.step(.StoreCell, c, y, NONE, 0, 0, M_CELLS), c)
+                    return b.put_in(c, 0, y)
+                }
+                b.known_now(c)
+            }
+            b.known_now(y)
+            if !sure { let _ = b.step(.LoadCell, c, NONE, NONE, cell, T_ANY, M_CELLS) }
+            if heavy(b.is(y).t) && (c == NONE || b.newly(c) == NONE) { let _ = b.step(.Young, c, NONE, NONE, 1 | cell << 1, 0, NONE) }
+            let _ = b.step(.StoreCell, c, y, NONE, cell, 0, M_CELLS)
+            b.wrote(M_CELLS)
+        }
+        .Rest => {
+            let _ = b.step(.Same, NONE, NONE, NONE, HOME_IS, 0, NONE)
+            let list: Vec<u32> = []
+            for q in (b.takes.get(k) ?? []).clone() { list.push(b.val_of(q)) }
+            let n = list.len().to_u32()
+            made = b.make(Head { kind: K_ARRAY, shape: j.looks[k.to_u64()].to, family: 0, count: n, room: n })
+            for u in 0..n { b.fill_item(made, u, list[u.to_u64()]) }
+        }
+        // The next collection does.
+        .Drop | .Gift | .Ask | .Leave => return
+        .PushAll if i.c == 3 => {
+            // What a function is called with: that very list will do.
+            let o = b.obj(ub)
+            let _ = b.like(o, Found { shape: j.looks[k.to_u64()].shape, to: NONE, slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false })
+            let _ = b.step(.Same, NONE, NONE, NONE, 0, 0, NONE)
+            made = b.need(b.val_of(ub), T_OBJ)
+            if b.newly(made) == NONE { let _ = b.step(.KindIs, o, NONE, NONE, K_ARRAY.to_u64(), 0, NONE) }
+        }
+        .Call | .CallArr if j.begins[k.to_u64()] != NONE => {
+            let w = j.begins[k.to_u64()].to_u64()
+            let o = b.need(b.val_of(ub), T_OBJ)
+            let q = b.newly(o)
+            if q != NONE && b.fresh[q.to_u64()].head.kind == K_FUNC && b.fresh[q.to_u64()].head.family == j.within[w].fun && j.within[w].me == NONE {} else if j.within[w].me == NONE {
+                let x = b.step(.ObjP, o, NONE, NONE, 0, T_PTR, NONE)
+                let _ = b.step(.FunIs, x, NONE, NONE, j.within[w].fun.to_u64(), 0, NONE)
+            } else if !(b.is(o).op is .KObj && b.is(o).imm == j.within[w].me.to_u64()) { let _ = b.step(.Same, o, NONE, NONE, j.within[w].me.to_u64(), 0, NONE) }
+            let undef = b.fixed(.KUndef, 0, T_UNDEF)
+            let items: Vec<u32> = []
+            if i.op is .CallArr {
+                let q = b.need(b.val_of(uc), T_OBJ)
+                let x = b.own(q, K_ARRAY)
+                if x != NONE && b.fresh[x.to_u64()].head.count == i.c {
+                    for n in 0..i.c {
+                        let y = b.content(q, n)
+                        if y == NONE || b.is(y).t == T_REST { let _ = b.stop() }
+                        items.push(y)
+                    }
+                } else {
+                    // As many as there always were.
+                    let (_, e, n) = b.list(uc)
+                    let _ = b.step(.Bound, n, b.k_int(i.c.to_i64() + 1), NONE, 0, 0, NONE)
+                    for m in 0..i.c {
+                        let g = b.step(.Bound, b.k_int(m.to_i64()), n, NONE, 0, 0, NONE)
+                        items.push(b.step(.LoadEl, e, b.k_int(m.to_i64()), g, 0, T_ANY, M_ITEMS))
+                    }
+                }
+                if b.failed { return }
+            }
+            let first = b.given_from(j, k)
+            for n in first..b.params(j, k) {
+                let r = b.rid[(i.b + 2 + n).to_u64()].to_u64()
+                let arg = v + (n - first)
+                b.low[arg.to_u64()] = if n.to_u64() < items.len() { items[n.to_u64()] } else { undef }
+                b.cur[r] = arg
+            }
+            return
+        }
+        .Call => {
+            let (id, one) = j.nats[k.to_u64()]
+            let o = b.need(b.val_of(ub), T_OBJ)
+            if !(b.is(o).op is .KObj && b.is(o).imm == one.to_u64()) { let _ = b.step(.Same, o, NONE, NONE, one.to_u64(), 0, NONE) }
+            let what = nat_of(id & ~FURTHER)
+            if what is .String_prototype_charCodeAt {
+                let (s, n) = b.letters(ua)
+                let x = b.place(uc)
+                let g = b.step(.Bound, x, n, NONE, 0, 0, NONE)
+                made = b.step(.CharAt, s, x, g, 0, T_INT, NONE)
+            } else if what is .Array_prototype_push | .Array_prototype_pop {
+                let (o, e, n) = b.list(ua)
+                let _ = b.step(.Loose, o, NONE, NONE, (F_CLOSED | F_FROZEN).to_u64(), 0, NONE)
+                let more = what is .Array_prototype_push
+                let x = b.step(.AddW, n, b.k_int(if more { 1 } else { -1 }), NONE, 0, T_INT, NONE)
+                if more {
+                    let y = b.val_of(uc)
+                    let _ = b.step(.Young, b.is(o).a, NONE, NONE, 0, 0, NONE)
+                    let _ = b.step(.Room, o, n, NONE, 0, 0, M_LISTS)
+                    b.wrote(M_LISTS)
+                    let g = b.step(.KindIs, o, NONE, NONE, K_ARRAY.to_u64(), 0, NONE)
+                    e = b.step(.Elems, o, g, NONE, 0, T_PTR, M_LISTS)
+                    let _ = b.step(.StoreEl, e, n, y, 0, 0, M_ITEMS)
+                    made = x
+                } else {
+                    let g = b.step(.Bound, x, n, NONE, 0, 0, NONE)
+                    made = b.step(.LoadEl, e, x, g, 0, t, M_ITEMS)
+                }
+                b.wrote(M_ITEMS)
+                let _ = b.step(.SetLen, o, x, NONE, if more { 1 } else { 0 }, 0, M_LISTS)
+                b.wrote(M_LISTS)
+                let g = b.step(.KindIs, o, NONE, NONE, K_ARRAY.to_u64(), 0, NONE)
+                b.seen.insert(Key { op: .Len, a: o, b: g, c: NONE, imm: 0, t: T_INT, time: b.parts[M_LISTS.to_u64()] }, x)
+                b.seen.insert(Key { op: .Elems, a: o, b: g, c: NONE, imm: 0, t: T_PTR, time: b.parts[M_LISTS.to_u64()] }, e)
+            } else if what is .Math_imul {
+                let (c, d) = (b.word(j, p, uc), b.word(j, p, ud))
+                made = b.step(.MulW, c, d, NONE, 0, T_INT, NONE)
+            } else if what is .Math_max | .Math_min {
+                if b.vals[v.to_u64()].t == T_INT {
+                    let (c, d) = (b.need(b.val_of(uc), T_INT), b.need(b.val_of(ud), T_INT))
+                    made = b.step(if what is .Math_max { .MaxW } else { .MinW }, c, d, NONE, 0, T_INT, NONE)
+                } else {
+                    let (c, d) = (b.dbl(uc), b.dbl(ud))
+                    made = b.step(if what is .Math_max { .MaxF } else { .MinF }, c, d, NONE, 0, T_DBL, NONE)
+                }
+            } else if what is .Math_sqrt | .Math_abs {
+                let c = b.dbl(uc)
+                made = b.step(if what is .Math_sqrt { .SqrtF } else { .AbsF }, c, NONE, NONE, 0, T_DBL, NONE)
+            } else {
+                let at = (b.vals[uc.to_u64()].k - b.lo).to_u64()
+                let whole = b.vals[uc.to_u64()].kind == 2 && j.code[b.vals[uc.to_u64()].k.to_u64()].op is .Div
+                let m = if whole { b.halves(j, b.uc[at]) } else { 0 }
+                if b.is(b.val_of(uc)).t == T_INT { made = b.val_of(uc) } else if m != 0 && what is .Math_floor && b.is(b.val_of(b.ub[at])).t == T_INT {
+                    made = b.step(.ShrW, b.val_of(b.ub[at]), b.k_int(m.to_i64()), NONE, 0, T_INT, NONE)
+                    if made != NONE { b.set(v, made) }
+                    b.cur[b.rid[i.a.to_u64()].to_u64()] = v
+                    return
+                }
+                if made == NONE { let c = b.dbl(uc)
+                made = b.step(.Round, c, NONE, NONE, if what is .Math_floor { 1 } else if what is .Math_ceil { 2 } else { 3 }, t, NONE) }
+            }
+        }
+        _ => { let _ = b.stop() }
+    }
+    let _ = l
+    if i.op is .Mov {
+        b.cur[b.rid[i.a.to_u64()].to_u64()] = ub
+        return
+    }
+    if v == NONE { return }
+    if made != NONE { b.set(v, made) }
+    b.cur[b.rid[i.a.to_u64()].to_u64()] = v
+}
+
+/// A cell that is always the same one is known by its number: then there is no step for it.
+fn Best.cell_step(b: Best, c: u32) -> u32 { if b.is(c).op is .KObj { NONE } else { c } }
+
+fn Best.cell_number(b: Best, c: u32) -> u64 { if b.is(c).op is .KObj { b.is(c).imm & 0xffff_ffff } else { 0 } }
+
+/// The property of an object that others get it from.
+fn Best.held_by(mut b: Best, j: Comper, holder: u32, slot: u32, e: u32, t: u32, part: u32) -> u32 {
+    let c = b.fixed(.KObj, holder.to_u64(), T_OBJ)
+    let o = b.step(.ObjP, c, NONE, NONE, 0, T_PTR, NONE)
+    let (s, d) = b.slot(j, o, e, slot)
+    b.step(.LoadSl, s, e, NONE, d.to_u64(), t, part)
+}
+
+/// Whoever reads what was just written finds `y`.
+fn Best.finds(mut b: Best, k: Key, y: u32) {
+    let y = if b.is(y).t == T_INT { b.need(y, T_DBL) } else { y }
+    let key = k
+    key.t = b.is(y).t
+    if key.t is T_DBL | T_OBJ | T_STR { b.seen.insert(key, y) }
+    key.t = T_ANY
+    if !const_step(b.is(y).op) { b.seen.insert(key, y) }
+}
+
+fn heavy(t: u32) -> bool { t == T_ANY || t == T_OBJ || t == T_STR }
+
+/// The object at `o` is about to hold `y`.
+fn Best.refers(mut b: Best, o: u32, y: u32) { if heavy(b.is(y).t) && b.new_at(o) == NONE { let _ = b.step(.Young, b.is(o).a, NONE, NONE, 0, 0, NONE) } }
+
+fn Best.ask_for(mut b: Best, q: Quest) { b.blks[b.blk.to_u64()].quest = q }
+
+/// The steps a step uses. Those that only make sure of something are not among them.
+fn Best.uses(b: Best, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let x = b.is(n)
+    if x.op is .Phi { return out }
+    for a in [x.a, x.b, x.c] { if a != NONE && held(b.is(a).t) != H_NONE && !const_step(b.is(a).op) { out.push(a) } }
+    out
+}
+
+fn Best.quest_uses(b: Best, q: Quest) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if q.kind == Q_NONE || q.kind == Q_SURE { return out }
+    if q.a != NONE && !const_step(b.is(q.a).op) { out.push(q.a) }
+    if q.b != NONE && !(q.kind == Q_TAG || q.kind == Q_ANY) && !const_step(b.is(q.b).op) { out.push(q.b) }
+    out
+}
+
+/// Moves what a loop never changes to before it, the innermost loops first.
+fn Best.hoist(mut b: Best) {
+    let deepest: u32 = 0
+    for t in b.turns { deepest = std.num.max(deepest, t.deep) }
+    let deep = deepest
+    while deep != 0 {
+        for t in 0..b.turns.len() {
+            if b.turns[t].deep != deep { continue }
+            let pre = b.turns[t].pre
+            for x in b.order.clone() {
+                if !b.turns[t].has[x.to_u64()] { continue }
+                let every = b.every(x, t.to_u32())
+                let left: Vec<u32> = []
+                for n in b.blks[x.to_u64()].nodes.clone() {
+                    if !b.moves(n, t, every) {
+                        left.push(n)
+                        continue
+                    }
+                    b.nods[n.to_u64()].blk = pre
+                    if b.is(n).x != NONE { b.nods[n.to_u64()].x = b.turns[t].snap }
+                    b.blks[pre.to_u64()].nodes.push(n)
+                }
+                b.blks[x.to_u64()].nodes = left
+            }
+        }
+        deep -= 1
+    }
+}
+
+fn Best.moves(b: Best, n: u32, t: u64, every: bool) -> bool {
+    let x = b.is(n)
+    if !(plain_step(x.op) || wary_step(x.op) || guard_step(x.op) || load_step(x.op)) { return false }
+    if x.x != NONE && (!every || b.heeds(t)) { return false }
+    if x.part != NONE && b.turns[t].writes >> x.part & 1 != 0 { return false }
+    for a in [x.a, x.b, x.c] { if a != NONE && b.turns[t].has[b.is(a).blk.to_u64()] && !const_step(b.is(a).op) { return false } }
+    if x.op is .Test {
+        // A way out it may have is where it was asked.
+        if b.quests[x.imm].kind == Q_ANY { return false }
+    }
+    true
+}
+
+/// Whether what a step does can be done once more from before it without anybody noticing.
+fn Best.again(b: Best, m: u32) -> bool {
+    let op = b.is(m).op
+    plain_step(op) || wary_step(op) || guard_step(op) || load_step(op) || op is .Home | .Phi | .Sure | .New | .NewCell || b.inits.contains(m)
+}
+
+/// Whoever leaves because something was not as expected would have to take along what was made shortly before, and for that it would have
+/// to be made each time. If nothing has happened since that anybody else could see, it leaves from where the first of it was made instead,
+/// and all of that is done once more.
+fn Best.retreat(mut b: Best) {
+    if b.heads.len() == 0 { return }
+    // By block: the way out of the first object made since something happened, at its end.
+    let ends: Vec<u32> = Vec.filled(b.blks.len(), NONE)
+    let done: Vec<bool> = Vec.filled(b.blks.len(), false)
+    let same: Map<(u32, u32), u32> = Map.new()
+    for x in b.order.clone() {
+        let q = b.blks[x.to_u64()].preds.clone()
+        let since = if q.len() == 1 && done[q[0].to_u64()] { ends[q[0].to_u64()] } else { NONE }
+        for m in b.blks[x.to_u64()].nodes.clone() {
+            let n = b.is(m)
+            if !b.again(m) {
+                since = NONE
+                continue
+            }
+            if n.op is .New | .NewCell {
+                if since == NONE { since = n.x }
+                continue
+            }
+            if since == NONE || n.x == NONE || b.snaps[n.x.to_u64()].odd != ODD_HERE { continue }
+            let takes = false
+            for (_, y) in b.snaps[n.x.to_u64()].list { if b.is(y).op is .New | .NewCell { takes = true } }
+            if !takes { continue }
+            let to = same.get((since, n.x)) ?? NONE
+            if to == NONE {
+                let s = b.snaps[since.to_u64()]
+                b.snaps.push(Snap { k: s.k, by: b.snaps[n.x.to_u64()].by, list: s.list.clone(), odd: ODD_HERE, used: false, at: 0, jumps: [] })
+                to = b.snaps.len().to_u32() - 1
+                same.insert((since, n.x), to)
+            }
+            b.nods[m.to_u64()].x = to
+        }
+        ends[x.to_u64()] = since
+        done[x.to_u64()] = true
+    }
+}
+
+/// Finds out what is needed, and what only ways out need.
+fn Best.prune(mut b: Best) {
+    let n = b.nods.len()
+    b.needed = Vec.filled(n, false)
+    b.lazy = Vec.filled(n, false)
+    let todo: Vec<u32> = []
+    for x in b.order {
+        for m in b.blks[x.to_u64()].nodes {
+            let o = b.is(m).op
+            // Something may have been decided by the kind of what was loaded, though nobody reads it: the look at it has to stay.
+            if b.inits.contains(m) { continue }
+            if store_step(o) || guard_step(o) || o is .Poll | .Home | .Unbox | .LoadCell || load_step(o) && b.is(m).x != NONE { todo.push(m) }
+        }
+        todo.append_copy(b.quest_uses(b.blks[x.to_u64()].quest))
+        if b.blks[x.to_u64()].quest.kind == Q_ANY { b.snaps[b.blks[x.to_u64()].quest.b.to_u64()].used = true }
+        for s in [b.blks[x.to_u64()].yes_out, b.blks[x.to_u64()].no_out] { if s != NONE { b.snaps[s.to_u64()].used = true } }
+    }
+    // First what is needed anyway; then what only ways out need, which may show that more is needed.
+    loop {
+        while todo.len() != 0 {
+            let m = todo.pop() ?? 0
+            if const_step(b.is(m).op) || b.needed[m.to_u64()] { continue }
+            b.needed[m.to_u64()] = true
+            b.lazy[m.to_u64()] = false
+            if b.is(m).x != NONE { b.snaps[b.is(m).x.to_u64()].used = true }
+            if b.is(m).op is .Test && b.quests[b.is(m).imm].kind == Q_ANY { b.snaps[b.quests[b.is(m).imm].b.to_u64()].used = true }
+            todo.append_copy(b.uses(m))
+            if b.is(m).op is .Phi { for q in 0..b.blks[b.is(m).blk.to_u64()].preds.len() { todo.push(b.arg(m, q)) } }
+            // What makes an object is of use only with what is written into it.
+            if b.is(m).op is .New | .NewCell { for (n, s) in b.into_new { if n == m { todo.push(s) } } }
+        }
+        for s in 0..b.snaps.len() {
+            if !b.snaps[s].used { continue }
+            for (_, m) in b.snaps[s].list.clone() { b.for_out(m, mut todo, 0) }
+        }
+        if todo.len() == 0 { return }
+    }
+}
+
+/// A way out needs a step: only its parts do have to be there if it can be worked out from them on the way.
+fn Best.for_out(mut b: Best, m: u32, mut todo: Vec<u32>, deep: u32) {
+    let x = b.is(m)
+    if const_step(x.op) || b.needed[m.to_u64()] { return }
+    if deep < 3 && x.op is .AddF | .SubF | .MulF | .IToF | .UToF {
+        b.lazy[m.to_u64()] = true
+        for a in [x.a, x.b] { if a != NONE { b.for_out(a, mut todo, deep + 1) } }
+        return
+    }
+    todo.push(m)
+}
+
+/// What a way out reads: the parts of what is worked out there.
+fn Best.out_uses(b: Best, s: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if s == NONE { return out }
+    let todo: Vec<u32> = []
+    for (_, m) in b.snaps[s.to_u64()].list { todo.push(m) }
+    while todo.len() != 0 {
+        let m = todo.pop() ?? 0
+        if const_step(b.is(m).op) { continue }
+        if b.needed[m.to_u64()] { out.push(m) } else { for a in [b.is(m).a, b.is(m).b] { if a != NONE { todo.push(a) } } }
+    }
+    out
+}
+
+/// The machine registers there are for each sort: rax, rdx, xmm0 and xmm1 are for in between.
+const WHOLE_REGS: u32 = 0x1fc2
+const FLOAT_REGS: u32 = 0xfffc
+/// A place in memory instead, see `Jit.spill`.
+const PLACED: u32 = 0x100
+
+/// Gives each step that has a value a machine register, or a place in memory.
+fn Best.assign(mut b: Best) {
+    let n = b.nods.len()
+    let words = (n + 63) / 64
+    b.line = b.order.clone()
+    for x in 1..b.line.len() {
+        let y = x
+        while y > 1 && b.blks[b.line[y - 1].to_u64()].key > b.blks[b.line[y].to_u64()].key {
+            let t = b.line[y]
+            b.line[y] = b.line[y - 1]
+            b.line[y - 1] = t
+            y -= 1
+        }
+    }
+    // Which are still used behind each block.
+    let ins: Vec<Vec<u64>> = []
+    for _ in b.blks { ins.push(Vec.filled(words, 0u64)) }
+    let outs = ins.clone()
+    loop {
+        let changed = false
+        let y = b.order.len()
+        while y != 0 {
+            y -= 1
+            let x = b.order[y].to_u64()
+            let now = Vec.filled(words, 0u64)
+            for t in [b.blks[x].yes, b.blks[x].no] {
+                if t == NONE || t & OUT != 0 { continue }
+                let to = t.to_u64()
+                for w in 0..words { now[w] |= ins[to][w] }
+                let q = 0u64
+                while b.blks[to].preds[q] != x.to_u32() { q += 1 }
+                for m in b.blks[to].nodes {
+                    if !(b.is(m).op is .Phi) || !b.needed[m.to_u64()] { continue }
+                    let a = b.arg(m, q)
+                    if !const_step(b.is(a).op) { put_bit(mut now, a) }
+                }
+            }
+            for s in [b.blks[x].yes_out, b.blks[x].no_out] { for a in b.out_uses(s) { put_bit(mut now, a) } }
+            outs[x] = now.clone()
+            for a in b.quest_uses(b.blks[x].quest) { put_bit(mut now, a) }
+            if b.blks[x].quest.kind == Q_ANY { for a in b.out_uses(b.blks[x].quest.b) { put_bit(mut now, a) } }
+            let z = b.blks[x].nodes.len()
+            while z != 0 {
+                z -= 1
+                let m = b.blks[x].nodes[z]
+                if !b.needed[m.to_u64()] { continue }
+                now[m.to_u64() / 64] &= ~(1u64 << (m & 63))
+                for a in b.reads(m) { put_bit(mut now, a) }
+            }
+            for w in 0..words {
+                if now[w] != ins[x][w] {
+                    changed = true
+                    ins[x][w] = now[w]
+                }
+            }
+        }
+        if !changed { break }
+    }
+    // Where each is needed, as the blocks will lie: from one place to another, with gaps; and how much it is used.
+    let spans: Vec<Vec<(u32, u32)>> = []
+    for _ in 0..n { spans.push([]) }
+    let heat: Vec<f64> = Vec.filled(n, 0.0)
+    let (from, to): (Vec<u32>, Vec<u32>) = (Vec.filled(n, NONE), Vec.filled(n, 0u32))
+    let pos: u32 = 2
+    for x in b.line {
+        let y = x.to_u64()
+        let begin = pos
+        let deep = if b.blks[y].turn == NONE { 0u32 } else { b.turns[b.blks[y].turn.to_u64()].deep }
+        let hot: f64 = 1.0
+        for _ in 0..deep { hot = hot * 8.0f64 }
+        let met: Vec<u32> = []
+        for w in 0..words {
+            let i = ins[y][w]
+            while i != 0 {
+                let m = w * 64 + i.trailing_zeros()
+                i &= i - 1
+                from[m] = begin
+                to[m] = begin
+                met.push(m.to_u32())
+            }
+        }
+        for m in b.blks[y].nodes {
+            if !b.needed[m.to_u64()] { continue }
+            if !(b.is(m).op is .Phi) { pos += 2 }
+            let k = m.to_u64()
+            for a in b.reads(m) { to[a.to_u64()] = std.num.max(to[a.to_u64()], pos) }
+            for a in b.uses(m) { heat[a.to_u64()] += hot }
+            if from[k] == NONE { met.push(m) }
+            from[k] = std.num.min(from[k], if b.is(m).op is .Phi { begin } else { pos + 1 })
+            to[k] = std.num.max(to[k], from[k])
+            heat[k] += hot
+        }
+        pos += 2
+        for a in b.quest_uses(b.blks[y].quest) {
+            to[a.to_u64()] = std.num.max(to[a.to_u64()], pos)
+            heat[a.to_u64()] += hot
+        }
+        if b.blks[y].quest.kind == Q_ANY { for a in b.out_uses(b.blks[y].quest.b) { to[a.to_u64()] = std.num.max(to[a.to_u64()], pos) } }
+        for w in 0..words {
+            let o = outs[y][w]
+            while o != 0 {
+                let m = w * 64 + o.trailing_zeros()
+                o &= o - 1
+                if from[m] == NONE {
+                    from[m] = begin
+                    met.push(m.to_u32())
+                }
+                to[m] = pos + 1
+            }
+        }
+        for m in met {
+            let k = m.to_u64()
+            let last = spans[k].len()
+            if last != 0 && spans[k][last - 1].1 + 1 >= from[k] { spans[k][last - 1] = (spans[k][last - 1].0, to[k]) } else { spans[k].push((from[k], to[k])) }
+            from[k] = NONE
+            to[k] = 0
+        }
+        pos += 2
+    }
+    b.loc = Vec.filled(n, NONE)
+    let list: Vec<(u32, u32)> = []
+    for m in 0..n { if b.needed[m] && held(b.nods[m].t) != H_NONE && !const_step(b.nods[m].op) && spans[m].len() != 0 { list.push((spans[m][0].0, m.to_u32())) } }
+    list.sort()
+    b.slots = 0
+    b.into = Vec.filled(n, NONE)
+    for x in b.order { for f in b.blks[x.to_u64()].nodes { if b.is(f).op is .Phi && b.needed[f.to_u64()] { for q in 0..b.blks[x.to_u64()].preds.len() { b.into[b.arg(f, q).to_u64()] = f } } } }
+    // Who has each machine register: first those for whole numbers, then the others.
+    let owners: Vec<Vec<u32>> = []
+    for _ in 0..32 { owners.push([]) }
+    for (_, m) in list {
+        let whole = held(b.is(m).t) != H_DBL && held(b.is(m).t) != H_ANY
+        let regs = if whole { WHOLE_REGS } else { FLOAT_REGS }
+        let base = if whole { 0u64 } else { 16u64 }
+        let free = 0u32
+        let (worst, least) = (NONE, heat[m.to_u64()])
+        for r in 0..16u32 {
+            if regs >> r & 1 == 0 { continue }
+            let most = -1.0f64
+            for a in owners[base + r.to_u64()] { if heat[a.to_u64()] > most && meets(spans[a.to_u64()], spans[m.to_u64()]) { most = heat[a.to_u64()] } }
+            if most < 0.0 { free |= 1u32 << r } else if most < least {
+                worst = r
+                least = most
+            }
+        }
+        if free == 0 {
+            // Whoever is used least goes to memory.
+            if worst == NONE {
+                b.loc[m.to_u64()] = PLACED | b.slots
+                b.slots += 1
+                continue
+            }
+            let left: Vec<u32> = []
+            for a in owners[base + worst.to_u64()] {
+                if meets(spans[a.to_u64()], spans[m.to_u64()]) {
+                    b.loc[a.to_u64()] = PLACED | b.slots
+                    b.slots += 1
+                } else { left.push(a) }
+            }
+            owners[base + worst.to_u64()] = left
+            free = 1u32 << worst
+        }
+        // Where it comes from or goes to, if that is free: then nothing has to be moved.
+        let pick = NONE
+        for a in b.friends(m) {
+            let c = b.loc[a.to_u64()]
+            if c != NONE && c & PLACED == 0 && free >> c & 1 != 0 && (held(b.is(a).t) != H_DBL && held(b.is(a).t) != H_ANY) == whole {
+                pick = c
+                break
+            }
+        }
+        if pick == NONE {
+            pick = 0
+            while free >> pick & 1 == 0 { pick += 1 }
+        }
+        b.loc[m.to_u64()] = pick
+        owners[base + pick.to_u64()].push(m)
+    }
+}
+
+/// Whether two are needed at the same time anywhere. Both lists are in order.
+fn meets(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>) -> bool {
+    let (i, k) = (0u64, 0u64)
+    while i < a.len() && k < b.len() {
+        if a[i].0 <= b[k].1 && b[k].0 <= a[i].1 { return true }
+        if a[i].1 < b[k].1 { i += 1 } else { k += 1 }
+    }
+    false
+}
+
+/// All that has to be there for a step: what it uses, and what its way out writes back.
+fn Best.reads(b: Best, m: u32) -> Vec<u32> {
+    let out = b.uses(m)
+    out.append_copy(b.out_uses(b.is(m).x))
+    if b.is(m).op is .Test && b.quests[b.is(m).imm].kind == Q_ANY { out.append_copy(b.out_uses(b.quests[b.is(m).imm].b)) }
+    out
+}
+
+fn Best.friends(b: Best, m: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if b.is(m).op is .Phi { for q in 0..b.blks[b.is(m).blk.to_u64()].preds.len() { let a = b.arg(m, q); if !const_step(b.is(a).op) { out.push(a) } } } else {
+        if b.into[m.to_u64()] != NONE { out.push(b.into[m.to_u64()]) }
+        if b.is(m).a != NONE && !const_step(b.is(b.is(m).a).op) { out.push(b.is(m).a) }
+    }
+    out
+}
+
+/// Places that are surely in the list need no look: the loop goes on only while they are. And what is less than something else can
+/// have one added.
+fn Best.spare_bounds(mut b: Best) {
+    for x in b.order.clone() {
+        for n in b.blks[x.to_u64()].nodes.clone() {
+            let g = b.is(n)
+            let look = g.op is .Bound && b.positive(g.a, 0, [])
+            if !look && !(g.op is .AddI && b.int_of(g.b) is .Some(1)) || !b.is_less(x, g.a, if look { g.b } else { NONE }) { continue }
+            b.nods[n.to_u64()].op = if look { .Sure } else { .AddW }
+            b.nods[n.to_u64()].x = NONE
+        }
+    }
+}
+
+/// Whether the way to block `x` leads through a question that said that `m` is less than `n`, or than anything if that is NONE.
+fn Best.is_less(b: Best, x: u32, m: u32, n: u32) -> bool {
+    let y = x
+    while y != 0 && y != NONE {
+        let d = b.blks[y.to_u64()].dom
+        if b.blks[y.to_u64()].preds.len() == 1 && b.blks[y.to_u64()].preds[0] == d {
+            let q = b.blks[d.to_u64()].quest
+            let (yes, no) = (b.blks[d.to_u64()].yes == y, b.blks[d.to_u64()].no == y)
+            // Less, or not at least as much. Without signs that is the same only if neither is below zero.
+            let less = if yes { q.cc is 12 | 2 } else { q.cc is 13 | 3 }
+            if yes != no && q.kind == Q_INT && q.a == m && less && (if n == NONE { q.cc is 12 | 13 } else { q.b == n }) { return true }
+        }
+        y = d
+    }
+    false
+}
+
+/// Whether a whole number is never below zero.
+fn Best.positive(b: Best, n: u32, deep: u32, move seen: Vec<u32>) -> bool {
+    let x = b.is(n)
+    if x.op is .KInt { return x.imm < 0x8000_0000 }
+    if x.op is .Len | .TextLen | .ViewLen | .CharAt { return true }
+    if deep > 5 || x.t != T_INT { return false }
+    if x.op is .AddI || x.op is .AddW && b.int_of(x.b) is .Some(1) && b.is_less(x.blk, x.a, NONE) { return b.positive(x.a, deep + 1, seen.clone()) && b.positive(x.b, deep + 1, seen) }
+    if !(x.op is .Phi) { return false }
+    // Round a loop it is so if it is so at first.
+    if seen.contains(n) { return true }
+    seen.push(n)
+    for q in 0..b.blks[x.blk.to_u64()].preds.len() { if !b.positive(b.arg(n, q), deep + 1, seen.clone()) { return false } }
+    true
+}
+
+/// All of it for one loop: from `lo` to `hi`, beginning with `head`. None if nothing comes of it.
+/// How much less one instruction costs in there, about.
+fn saved(op: Op) -> u32 {
+    match op {
+        .Jmp | .Mov | .Undef | .Null | .True | .False | .Int | .Num | .Str | .Fixed | .Nop | .Ask | .Drop | .Gift | .Hole | .Ret | .RetUndef => 0
+        .GetIdx | .SetIdx => 3
+        .Get | .Set | .Def | .GetUp | .SetUp | .GetCell | .SetCell => 2
+        .Call | .CallArr | .New => 4
+        _ => 1
+    }
+}
+
+/// Whether it may pay at all from an instruction on: without something new that nobody keeps, or a lot to work out, it does not.
+fn Comper.may_pay(j: Comper, from: u32) -> bool {
+    let (sum, fresh) = (0u32, 0u32)
+    for k in from.to_u64()..std.num.min(j.code.len(), from.to_u64() + 120) {
+        let op = j.code[k].op
+        if op is .Closure | .Object | .Array | .Make | .Rest | .NewCell || op is .New && j.begins[k] != NONE { fresh += 1 } else if op is .Call | .New | .CallArr && j.begins[k] == NONE && j.nats[k].0 == NONE || j.looped(k.to_u32()) { break } else if op is .GetIdx | .SetIdx && typed_kind(j.notes[k]) < 9 { sum += 3 } else if op is .Mul | .Div | .Sub | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr | .BitAndN | .ShrN | .AddN | .SubN | .Add { sum += 1 }
+    }
+    fresh != 0 || sum >= 12
+}
+
+/// About how much is saved each time by code that runs once, for what it costs to go in there and out again.
+fn Best.worth(b: Best, j: Comper) -> u32 {
+    let sum = 0u32
+    for x in b.blks[1..] {
+        if x.order == NONE { continue }
+        for k in x.from..x.to {
+            sum += saved(j.code[k.to_u64()].op)
+        }
+    }
+    // Nobody needs these any more.
+    for n in 0..b.nods.len() { if b.nods[n].op is .New | .NewCell && !b.needed[n] { sum += 14 } }
+    sum
+}
+
+fn Comper.better_loop(j: Comper, p: Prog, l: Lives, lo: u32, hi: u32, head: u32, flat: bool) -> Option<Best> {
+    let bad: Vec<bool> = Vec.filled((hi - lo + 1).to_u64(), false)
+    let careful = (j.flaws[head.to_u64()] >> 4 & 3).to_u32()
+    if careful == 3 || j.flaws[head.to_u64()] >> 6 & 1 != 0 { return .None }
+    let heed: Vec<u8> = []
+    for k in lo..hi + 1 { heed.push(j.flaws[k.to_u64()] >> 4 & 3) }
+    let sure: Vec<u8> = Vec.filled(bad.len(), 0u8)
+    let folds = true
+    for n in 0..16 {
+        if n == 12 {
+            folds = false
+            sure = Vec.filled(bad.len(), 0u8)
+        }
+        let b = Best { flat, lo, hi, head, bad: bad.clone(), failed: false, regs: [], rid: [], blks: [], order: [], turns: [], vals: [], ua: [], ub: [], uc: [], ud: [], def: [], low: [], nods: [], quests: [], snaps: [], seen: Map.new(), blk: 0, k: 0, cur: [], snap: NONE, parts: [], count: 0, views: [], needed: [], lazy: [], loc: [], line: [], at: [], slots: 0, alive: [], wide: 0, touched: [], fixes: [], into: [], careful, heed: heed.clone(), tally: 0, heads: [], fresh: [], news: [], has: [], held: [], inits: Map.new(), into_new: [], sure: sure.clone(), folds, folded: false, takes: Map.new() }
+        if !b.cut(j, p) || !b.find_turns() {
+            if !folds || !(sure.contains(SURE_YES) || sure.contains(SURE_NO)) { return .None }
+            // Without looking at which ways are never taken it may be a loop.
+            folds = false
+            sure = Vec.filled(bad.len(), 0u8)
+            continue
+        }
+        b.name(j, p, l)
+        if b.regs.len() * j.code.len() > 400000 || b.vals.len() > 6000 { return .None }
+        b.wants(j)
+        b.types(j, p)
+        b.touch()
+        b.lower(j, p, l)
+        if b.failed {
+            bad = b.bad.clone()
+            sure = b.sure.clone()
+            continue
+        }
+        b.spare_bounds()
+        b.hoist()
+        b.retreat()
+        b.prune()
+        b.assign()
+        if b.slots > 60 { return .None }
+        if flat && b.worth(j) < FLAT_WORTH { return .None }
+        return .Some(b)
+    }
+    .None
+}
+
+/// Which registers of the beginning are used at all.
+fn Best.touch(mut b: Best) {
+    b.touched = Vec.filled(b.regs.len(), false)
+    for list in [b.ua.clone(), b.ub.clone(), b.uc.clone(), b.ud.clone()] { for v in list { if v != NONE && b.vals[v.to_u64()].kind == 0 { b.touched[b.vals[v.to_u64()].reg.to_u64()] = true } } }
+    for (_, list) in b.takes.entries() { for v in list { if v != NONE && b.vals[v.to_u64()].kind == 0 { b.touched[b.vals[v.to_u64()].reg.to_u64()] = true } } }
+    for v in 0..b.vals.len() { for a in b.vals[v].args.clone() { if a != NONE && b.vals[a.to_u64()].kind == 0 { b.touched[b.vals[a.to_u64()].reg.to_u64()] = true } } }
+}

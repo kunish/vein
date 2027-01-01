@@ -1,0 +1,120 @@
+/// Numbers as JavaScript prints them.
+namespace vein
+
+/// The shortest digits of a positive finite number, and where the decimal point goes.
+pub fn shortest_digits(x: f64) -> (str, i64) {
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    let digits = ""
+    let point: i64 = 0
+    let seen = false
+    let exp: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '.' {
+            seen = true
+        } else if c == 'e' {
+            exp = std.num.parse_i64(if s.byte(i + 1) == '+' { s[i + 2..] } else { s[i + 1..] }) ?? 0
+            break
+        } else {
+            if !(digits.len() == 0 && c == '0') { digits.push(s[i..i + 1]) } else if seen { point -= 1 }
+            if !seen && digits.len() != 0 { point += 1 }
+        }
+        i += 1
+    }
+    let n = digits.len()
+    while n > 1 && digits.byte(n - 1) == '0' { n -= 1 }
+    (digits[0..n].clone(), point + exp)
+}
+
+pub fn zeros(n: i64) -> str {
+    let s = ""
+    let i: i64 = 0
+    while i < n {
+        s.push("0")
+        i += 1
+    }
+    s
+}
+
+pub fn number_text(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if x == 0.0 { return "0" }
+    if x < 0.0 { return "-${number_text(-x)}" }
+    if std.f64.is_infinite(x) { return "Infinity" }
+    if x < 9007199254740992.0 && std.f64.trunc(x) == x { return "${x.to_u64()}" }
+    if x >= 0.000001 && x < 1.0e15 {
+        // Written out with a point, these look the same everywhere.
+        let s = ""
+        std.text.push_f64_shortest(mut s, x)
+        if !s.contains("e") && !s.ends_with(".0") { return s }
+    }
+    let (d, point) = shortest_digits(x)
+    let n = d.len().to_i64()
+    if n <= point && point <= 21 { return "$d${zeros(point - n)}" }
+    if point > 0 && point <= 21 { return "${d[0..point.to_u64()]}.${d[point.to_u64()..]}" }
+    if point > -6 && point <= 0 { return "0.${zeros(-point)}$d" }
+    let e = point - 1
+    let sign = if e < 0 { "-" } else { "+" }
+    let size = if e < 0 { -e } else { e }
+    if n == 1 { "${d}e$sign$size" } else { "${d[0..1]}.${d[1..]}e$sign$size" }
+}
+
+const TENS: [f64; 16] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15]
+
+/// `12`, `-3.25`: digits few enough for a division to give the very number. None for everything else.
+pub fn quick_decimal(s: str) -> Option<f64> {
+    let (n, minus) = (s.len(), s.len() != 0 && s.byte(0) == '-')
+    let i: u64 = if minus { 1 } else { 0 }
+    if n > 17 || n <= i { return .None }
+    let (m, digits, after, seen): (u64, u64, u64, bool) = (0, 0, 0, false)
+    while i < n {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            m = m * 10 + (c - '0').to_u64()
+            digits += 1
+            if seen { after += 1 }
+        } else if c == '.' && !seen { seen = true } else { return .None }
+        i += 1
+    }
+    if digits == 0 || digits > 15 { return .None }
+    let x = m.to_f64()
+    if after != 0 { x = x / TENS[after] }
+    .Some(if minus { -x } else { x })
+}
+
+/// A number read digit by digit, in 2, 4, 8, 16 or 32: it is rounded once, at the end.
+pub struct Digits { m: u64, more: bool, by: f64 }
+
+pub fn Digits.new() -> Digits { Digits { m: 0, more: false, by: 1.0 } }
+
+pub fn Digits.add(mut d: Digits, x: u32, radix: u32) {
+    if d.m < 0x100_0000_0000_0000 { d.m = d.m * radix.to_u64() + x.to_u64() } else {
+        if x != 0 { d.more = true }
+        d.by *= radix.to_f64()
+    }
+}
+
+pub fn Digits.value(d: Digits) -> f64 { (d.m | (if d.more { 1 } else { 0 })).to_f64() * d.by }
+
+/// Wraps to 32 bits, as the bitwise operators do.
+@inline
+pub fn to_int32(x: f64) -> i32 {
+    if x > -2147483649.0 && x < 2147483648.0 { return x.to_i32() }
+    wrap_i32(to_uint32(x))
+}
+
+pub fn to_uint32(x: f64) -> u32 {
+    if x >= 0.0 && x < 4294967296.0 { return x.to_u32() }
+    if !(std.f64.is_finite(x)) { return 0 }
+    let m = std.f64.trunc(x) % 4294967296.0
+    if m < 0.0 { m += 4294967296.0 }
+    m.to_u32()
+}
+
+@overflow(wrap)
+pub fn shl(x: f64, y: f64) -> f64 { ((to_int32(x)) << (to_uint32(y) & 31).to_i32()).to_f64() }
+
+@inline
+pub fn wrap_i32(x: u32) -> i32 { x.to_i32() }

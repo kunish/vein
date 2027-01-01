@@ -1,0 +1,1124 @@
+/// Object, Function and Array natives.
+namespace vein
+
+@inline
+pub fn Vm.arg(vm: Vm, a: Args, i: u32) -> Value { if i < a.n { vm.just_set(a.at + i.to_u64()) } else { .Undef } }
+
+/// What a register holds that machine code has only just filled. It did so in two halves: taken as one, the processor would wait
+/// until both have arrived.
+@inline
+pub fn Vm.just_set(vm: Vm, at: u64) -> Value {
+    match vm.regs[at] {
+        .Undef => .Undef
+        .Num(x) => .Num(x)
+        .Obj(x) => .Obj(x)
+        .Str(x) => .Str(x)
+        _ => vm.regs[at]
+    }
+}
+
+fn n_Function_prototype_bind(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if !vm.callable(a.this) { fail vm.type_error(mut p, "Bind must be called on a function") }
+    let o = vm.h.obj(.Bound, vm.proto_of(a.this))
+    let items: Vec<Value> = [a.this, vm.arg(a, 0)]
+    for i in 1..std.num.max(1u32, a.n) { items.push(vm.arg(a, i)) }
+    let extra = (items.len() - 2).to_f64()
+    vm.h.touch(o.to_u64())
+    vm.h.rest[o.to_u64()].elems = items
+    let len = vm.get(mut p, a.this, A_LENGTH)?
+    let n = if len is .Num(x) { std.f64.max(0.0, x - extra) } else { 0.0 }
+    vm.h.add_prop(o, A_LENGTH, .Num(n), P_CONF)
+    let name = vm.get(mut p, a.this, A_NAME)?
+    // Mostly it is the one from before.
+    let v = if name is .Str(s) && s == vm.bound_name.0 { Value.Str(vm.bound_name.1) } else {
+        let text = if name is .Str(s) { vm.h.text(s) } else { "" }
+        vm.s("bound $text")
+    }
+    if name is .Str(s) && v is .Str(t) { vm.bound_name = (s, t) }
+    vm.h.add_prop(o, A_NAME, v, P_CONF)
+    .Obj(o)
+}
+
+fn n_Function_prototype_toString(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if !vm.callable(a.this) { fail vm.type_error(mut p, "Function.prototype.toString requires that 'this' be a Function") }
+    vm.s(vm.source_of(mut p, a.this))
+}
+
+/// What a function says of itself.
+fn Vm.source_of(mut vm: Vm, mut p: Prog, v: Value) -> str {
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Func {
+        let f = p.funs[vm.h.objs[o.to_u64()].a.to_u64()]
+        // The inside of a function, compiled on its own.
+        if p.files[f.file.to_u64()].how.goal is .Body && p.files[f.file.to_u64()].fun.to_u64() == vm.h.objs[o.to_u64()].a.to_u64() {
+            let list = ""
+            for n in p.files[f.file.to_u64()].how.params { list = if list == "" { vm.h.atoms.names[n.to_u64()].clone() } else { "$list, ${vm.h.atoms.names[n.to_u64()]}" } }
+            return "function ($list) {\n${p.files[f.file.to_u64()].src}\n}"
+        }
+        if p.files[f.file.to_u64()].path != "vein:prelude" { return p.files[f.file.to_u64()].src[f.pos.to_u64()..f.end.to_u64()] }
+    }
+    let n = vm.quiet_text(v, A_NAME)
+    "function $n() { [native code] }"
+}
+
+fn n_Function_prototype_hasInstance(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if !vm.callable(a.this) { return .Bool(false) }
+    .Bool(vm.inherits(mut p, vm.arg(a, 0), a.this)?)
+}
+
+fn n_Object(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let v = vm.arg(a, 0)
+    if a.nt is .Obj(_) {
+        let proto = vm.proto_from(mut p, a.nt, P_OBJECT)?
+        if proto != vm.protos[P_OBJECT] { return .Obj(vm.h.obj(.Plain, proto)) }
+    }
+    if v is .Undef | .Null { return .Obj(vm.plain()) }
+    .Obj(vm.to_object(mut p, v)?)
+}
+
+fn nf_listing(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } fails { Thrown } {
+    let v = vm.arg(a, 0)
+    let o = vm.to_object(mut p, v)?
+    let out: Vec<Value> = []
+    let names = n is .Object_getOwnPropertyNames | .Object_getOwnPropertySymbols
+    if n is .Object_getOwnPropertyNames {
+        // When each property is to be seen, they are its keys.
+        let l = vm.listed(o)
+        if l != NONE && vm.lists[l.to_u64()].keys.len() == vm.h.slot_len(o.to_u64()) {
+            let at = l.to_u64()
+            out = vm.h.room(vm.lists[at].keys.len())
+            for (_, a) in vm.lists[at].keys { out.push(.Str(vm.h.atom_str(a))) }
+            return vm.array(move out)
+        }
+    }
+    if names || vm.h.objs[o.to_u64()].kind is .Proxy {
+        for k in vm.key_list(mut p, o)? {
+            let symbol = vm.h.atoms.kinds[k.to_u64()] is .Symbol
+            if symbol != (n is .Object_getOwnPropertySymbols) { continue }
+            if !names {
+                match vm.own(mut p, o, k)? {
+                    .None => continue
+                    .Data(_, f) | .Pair(_, f) => if f & P_ENUM == 0 { continue }
+                }
+            }
+            if names || n is .Object_keys {
+                out.push(vm.atom_value(k))
+                continue
+            }
+            let x = vm.get(mut p, .Obj(o), k)?
+            let key = vm.atom_value(k)
+            out.push(if n is .Object_values { x } else { vm.pair(key, x) })
+        }
+        return vm.array(move out)
+    }
+    let l = vm.listed(o)
+    if l != NONE && vm.lists[l.to_u64()].plain {
+        let at = l.to_u64()
+        out = vm.h.room(vm.lists[at].keys.len())
+        for k in 0..vm.lists[at].keys.len() {
+            let (s, a) = vm.lists[at].keys[k]
+            let x = vm.h.slot(o.to_u64(), (s & 0xffffff).to_u64())
+            if n is .Object_values { out.push(x) } else {
+                let key: Value = .Str(vm.h.atom_str(a))
+                out.push(if n is .Object_entries { vm.pair(key, x) } else { key })
+            }
+        }
+        return vm.array(move out)
+    }
+    for (k, f) in vm.own_keys(mut p, o)? {
+        if vm.h.atoms.kinds[k.to_u64()] is .Symbol || f & P_ENUM == 0 { continue }
+        // A getter may have taken away a later key.
+        if !(n is .Object_keys) && vm.own(mut p, o, k)? is .None { continue }
+        match n {
+            .Object_values => out.push(vm.get(mut p, .Obj(o), k)?)
+            .Object_entries => {
+                let x = vm.get(mut p, .Obj(o), k)?
+                let key = vm.atom_value(k)
+                out.push(vm.pair(key, x))
+            }
+            _ => out.push(vm.atom_value(k))
+        }
+    }
+    vm.array(move out)
+}
+
+/// `Object.assign` between two ordinary objects where nothing can notice how it is done. False if it is not so; then nothing has happened.
+fn Vm.assign_plain(mut vm: Vm, o: u32, from: u32) -> bool {
+    let (i, q) = (o.to_u64(), from.to_u64())
+    if o == from || !(vm.h.objs[i].kind is .Plain) || !(vm.h.objs[q].kind is .Plain) || !(vm.h.dicts[q] is .None) || vm.h.objs[i].flags & (F_CLOSED | F_FROZEN | F_PROTO) != 0 { return false }
+    let up = vm.h.proto(o)
+    if up != NONE && (up != vm.protos[P_OBJECT] || vm.h.proto(up) != NONE) { return false }
+    let keys = vm.h.shape_keys(vm.h.objs[q].shape)
+    for (k, f) in keys {
+        if f != P_ALL || !(vm.h.atoms.kinds[k.to_u64()] is .Text | .Symbol) { return false }
+        if up != NONE && vm.h.find(up, k) != NONE { return false }
+        let at = vm.h.find(o, k)
+        if at != NONE && (at >> 24).to_u8() & (P_WRITE | P_ACCESSOR) != P_WRITE { return false }
+        // Indices go first, whenever they came.
+        if vm.h.atoms.index[k.to_u64()] != NO_INDEX { return false }
+    }
+    // Symbols after names: what order they come in shows nowhere else.
+    for n in 0..keys.len() {
+        let (k, _) = keys[n]
+        let v = vm.h.slot(q, n)
+        let at = vm.h.find(o, k)
+        if at != NONE {
+            vm.h.touch(i)
+            vm.h.slot_put(i, (at & 0xffffff).to_u64(), v)
+        } else { vm.h.add_prop(o, k, v, P_ALL) }
+    }
+    true
+}
+
+fn n_Object_assign(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = vm.to_object(mut p, vm.arg(a, 0))?
+    for i in 1..std.num.max(1u32, a.n) {
+        let src = vm.arg(a, i)
+        if src is .Undef | .Null { continue }
+        let from = vm.to_object(mut p, src)?
+        if vm.assign_plain(o, from) { continue }
+        for k in vm.key_list(mut p, from)? {
+            let v: Value = match vm.own(mut p, from, k)? {
+                .None => continue
+                .Data(v, f) if f & P_ENUM != 0 && !(vm.h.objs[from.to_u64()].kind is .Proxy) => v
+                .Data(_, f) | .Pair(_, f) => {
+                    if f & P_ENUM == 0 { continue }
+                    vm.get(mut p, .Obj(from), k)?
+                }
+            }
+            vm.set_how(mut p, .Obj(o), k, v, false)?
+        }
+    }
+    .Obj(o)
+}
+
+fn nf_lock(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } fails { Thrown } {
+    let v = vm.arg(a, 0)
+    let asking = n is .Object_isFrozen | .Object_isSealed | .Object_isExtensible
+    let o = if v is .Obj(o) { o } else { return if asking { .Bool(!(n is .Object_isExtensible)) } else { v } }
+    let i = o.to_u64()
+    if n is .Object_isExtensible { return .Bool(vm.extensible(mut p, o)?) }
+    if n is .Object_preventExtensions {
+        if !vm.prevent(mut p, o)? { fail vm.type_error(mut p, "'preventExtensions' on proxy: trap returned falsish") }
+        return v
+    }
+    let freeze = n is .Object_freeze | .Object_isFrozen
+    if asking {
+        if vm.extensible(mut p, o)? { return .Bool(false) }
+        for k in vm.key_list(mut p, o)? {
+            match vm.own(mut p, o, k)? {
+                .None => {}
+                .Data(_, f) => if f & P_CONF != 0 || freeze && f & P_WRITE != 0 { return .Bool(false) }
+                .Pair(_, f) => if f & P_CONF != 0 { return .Bool(false) }
+            }
+        }
+        return .Bool(true)
+    }
+    if vm.h.objs[i].kind is .Proxy | .Module | .Typed {
+        if vm.h.objs[i].kind is .Typed && freeze && vm.h.rest[i].num > 0.0 { fail vm.type_error(mut p, "Cannot freeze array buffer views with elements") }
+        if !vm.prevent(mut p, o)? { fail vm.type_error(mut p, "'preventExtensions' on proxy: trap returned falsish") }
+        for k in vm.key_list(mut p, o)? {
+            let d = Desc { has: P_CONF, flags: 0, value: .None, get: .None, set: .None }
+            if freeze {
+                match vm.own(mut p, o, k)? {
+                    .None => continue
+                    .Data(_, _) => d.has |= P_WRITE
+                    .Pair(_, _) => {}
+                }
+            }
+            if !vm.define_desc(mut p, o, k, d)? { fail vm.type_error(mut p, "Cannot redefine property: ${vm.name_of(k)}") }
+        }
+        return v
+    }
+    if vm.h.objs[i].kind is .Func | .Native { vm.ripen(mut p, o) }
+    // A sealed array is one whose elements have unusual attributes; a frozen one only needs its mark.
+    if !freeze { vm.loosen(o) }
+    if vm.h.objs[i].kind is .Args {
+        for k in 0..vm.h.rest[i].elems.len() {
+            let x = vm.h.rest[i].elems[k]
+            if x is .Hole { continue }
+            vm.h.rest[i].elems[k] = .Hole
+            let key = vm.int_atom(k.to_u32())
+            vm.h.add_prop(o, key, x, P_ALL)
+        }
+    }
+    let bad: u8 = if freeze { P_CONF | P_WRITE } else { P_CONF }
+    if vm.h.objs[i].kind is .Plain && vm.h.dicts[i] is .None && vm.h.objs[i].flags & F_PROTO == 0 {
+        let to = vm.h.locked(vm.h.objs[i].shape, bad)
+        if to != NONE {
+            vm.h.reshape(i, to)
+            vm.h.objs[i].flags |= if freeze { F_FROZEN | F_CLOSED } else { F_CLOSED }
+            return v
+        }
+    }
+    for (k, f) in vm.h.keys(o) { if vm.h.atoms.kinds[k.to_u64()] is .Text | .Symbol { vm.h.set_flags(o, k, if f & P_ACCESSOR != 0 { f & ~P_CONF } else { f & ~bad }) } }
+    if vm.h.objs[i].kind is .Slow && freeze { vm.h.objs[i].a = 1 }
+    vm.h.objs[i].flags |= if freeze { F_FROZEN | F_CLOSED } else { F_CLOSED }
+    if vm.h.objs[i].flags & F_PROTO != 0 { vm.h.epoch += 1 }
+    v
+}
+
+/// The next object up the prototype chain, asking a proxy.
+pub fn Vm.proto_step(mut vm: Vm, mut p: Prog, o: u32) -> u32 needs { Host } fails { Thrown } { if vm.h.objs[o.to_u64()].kind is .Proxy { vm.proxy_proto(mut p, o)? } else { vm.h.proto(o) } }
+
+pub fn Vm.extensible(mut vm: Vm, mut p: Prog, o: u32) -> bool needs { Host } fails { Thrown } {
+    if vm.h.objs[o.to_u64()].kind is .Module { return false }
+    if !(vm.h.objs[o.to_u64()].kind is .Proxy) { return vm.h.objs[o.to_u64()].flags & (F_CLOSED | F_FROZEN) == 0 }
+    let f = vm.trap(mut p, o, "isExtensible")?
+    let t = vm.target(o)
+    if f is .Undef { return vm.extensible(mut p, t)? }
+    let r = vm.call(mut p, f, vm.h.rest[o.to_u64()].elems[1], [.Obj(t)])?
+    let yes = vm.truthy(r)
+    if yes != vm.extensible(mut p, t)? { fail vm.type_error(mut p, "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '${!yes}')") }
+    yes
+}
+
+pub fn Vm.prevent(mut vm: Vm, mut p: Prog, o: u32) -> bool needs { Host } fails { Thrown } {
+    if !(vm.h.objs[o.to_u64()].kind is .Proxy) {
+        vm.h.objs[o.to_u64()].flags |= F_CLOSED
+        return true
+    }
+    let f = vm.trap(mut p, o, "preventExtensions")?
+    let t = vm.target(o)
+    if f is .Undef { return vm.prevent(mut p, t)? }
+    let r = vm.call(mut p, f, vm.h.rest[o.to_u64()].elems[1], [.Obj(t)])?
+    if !vm.truthy(r) { return false }
+    if vm.extensible(mut p, t)? { fail vm.type_error(mut p, "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible") }
+    true
+}
+
+fn n_X_prevent(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Bool(if vm.arg(a, 0) is .Obj(o) { vm.prevent(mut p, o)? } else { false }) }
+
+/// A descriptor object read and checked, as a plain one.
+fn n_X_desc(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let d = vm.to_desc(mut p, vm.arg(a, 0))?
+    vm.from_desc(d)
+}
+
+fn n_Object_getPrototypeOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let v = vm.arg(a, 0)
+    if v is .Undef | .Null { fail vm.type_error(mut p, "Cannot convert undefined or null to object") }
+    let q = if v is .Obj(o) { vm.proto_step(mut p, o)? } else { vm.proto_of(v) }
+    if q == NONE { .Null } else { .Obj(q) }
+}
+
+fn change_proto(mut vm: Vm, mut p: Prog, v: Value, q: Value) -> bool needs { Host } fails { Thrown } {
+    let proto = match q {
+        .Obj(x) => x
+        .Null => NONE
+        _ => { let msg = "Object prototype may only be an Object or null: ${vm.to_text(mut p, q) ?? "value"}"; fail vm.type_error(mut p, msg) }
+    }
+    let o = if v is .Obj(o) { o } else { return true }
+    if vm.h.objs[o.to_u64()].kind is .Proxy {
+        let f = vm.trap(mut p, o, "setPrototypeOf")?
+        let t = vm.target(o)
+        if f is .Undef { return change_proto(mut vm, mut p, .Obj(t), q)? }
+        let r = vm.call(mut p, f, vm.h.rest[o.to_u64()].elems[1], [.Obj(t), q])?
+        if !vm.truthy(r) { return false }
+        if !vm.extensible(mut p, t)? && vm.proto_step(mut p, t)? != proto { fail vm.type_error(mut p, "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target") }
+        return true
+    }
+    if vm.h.proto(o) == proto { return true }
+    if vm.h.objs[o.to_u64()].flags & (F_CLOSED | F_FROZEN) != 0 || vm.h.objs[o.to_u64()].kind is .Module || o == vm.protos[P_OBJECT] { return false }
+    let at = proto
+    while at != NONE {
+        if at == o { return false }
+        if vm.h.objs[at.to_u64()].kind is .Proxy { break }
+        at = vm.h.proto(at)
+    }
+    if proto == NONE && vm.main != 0 { vm.keep_name(o) }
+    // Nobody else may come to look like this one: see `Vm.by_number`.
+    if vm.h.objs[o.to_u64()].kind is .Func { vm.ripen(mut p, o) } else if !(vm.h.objs[o.to_u64()].kind is .Plain | .Native) { vm.h.make_dict(o) }
+    vm.h.set_proto(o, proto)
+    true
+}
+
+/// What a debugger calls an object that loses its prototype: what made it, when that was no derived class.
+fn Vm.keep_name(mut vm: Vm, o: u32) {
+    let made = vm.quiet_get(.Obj(o), A_CONSTRUCTOR)
+    vm.note_maker(o, made)
+}
+
+pub fn Vm.note_maker(mut vm: Vm, o: u32, made: Value) {
+    let key = if vm.quiet_get(.Obj(vm.hidden), vm.h.atoms.intern("madeBy")) is .Sym(s) { s } else { return }
+    if vm.h.objs[o.to_u64()].flags & (F_CLOSED | F_FROZEN) != 0 { return }
+    vm.h.put(o, key, made, P_ALL)
+}
+
+fn n_Object_setPrototypeOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let v = vm.arg(a, 0)
+    if v is .Undef | .Null { fail vm.type_error(mut p, "Object.setPrototypeOf called on null or undefined") }
+    if !change_proto(mut vm, mut p, v, vm.arg(a, 1))? {
+        if v is .Obj(o) {
+            if vm.h.objs[o.to_u64()].kind is .Proxy { fail vm.type_error(mut p, "'setPrototypeOf' on proxy: trap returned falsish for property 'undefined'") }
+            if vm.extensible(mut p, o)? { fail vm.type_error(mut p, if o == vm.protos[P_OBJECT] { "Immutable prototype object 'Object.prototype' cannot have their prototype set" } else { "Cyclic __proto__ value" }) }
+        }
+        let msg = "${vm.describe(mut p, v)} is not extensible"; fail vm.type_error(mut p, msg)
+    }
+    v
+}
+
+fn n_X_setProtoOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Bool(change_proto(mut vm, mut p, vm.arg(a, 0), vm.arg(a, 1))?) }
+
+fn n_Object_create(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let proto = match vm.arg(a, 0) {
+        .Obj(o) => o
+        .Null => NONE
+        _ => { let msg = "Object prototype may only be an Object or null: ${vm.to_text(mut p, vm.arg(a, 0)) ?? "value"}"; fail vm.type_error(mut p, msg) }
+    }
+    let o = vm.h.obj(.Plain, proto)
+    if vm.arg(a, 1) is .Obj(d) {
+        for (k, f) in vm.own_keys(mut p, d)? {
+            if f & P_ENUM == 0 { continue }
+            let desc = vm.get(mut p, .Obj(d), k)?
+            if !define(mut vm, mut p, o, k, desc)? { fail vm.type_error(mut p, "Cannot redefine property: ${vm.name_of(k)}") }
+        }
+    }
+    .Obj(o)
+}
+
+/// A property descriptor, read once. `has` marks which of `flags` were given.
+@derive(Copy)
+pub struct Desc { pub has: u8, pub flags: u8, pub value: Option<Value>, pub get: Option<Value>, pub set: Option<Value> }
+
+pub fn Vm.to_desc(mut vm: Vm, mut p: Prog, desc: Value) -> Desc needs { Host } fails { Thrown } {
+    let d = if desc is .Obj(d) { d } else { let msg = "Property description must be an object: ${vm.to_text(mut p, desc) ?? "value"}"; fail vm.type_error(mut p, msg) }
+    let out = Desc { has: 0, flags: 0, value: .None, get: .None, set: .None }
+    // For the machine's own code, what a program did to `Object.prototype` is not there.
+    let caller = if vm.frames.len() == 0 { 0 } else { vm.frames[vm.frames.len() - 1].fun.to_u64() }
+    let own = caller < p.funs.len() && vm.inner_file(p, p.funs[caller].file) && !(vm.h.objs[d.to_u64()].kind is .Proxy)
+    for (name, bit) in [(A_ENUMERABLE, P_ENUM), (A_CONFIGURABLE, P_CONF), (A_VALUE, 0u8), (A_WRITABLE, P_WRITE)] {
+        if own && vm.h.find(d, name) == NONE || !vm.has(mut p, d, name)? { continue }
+        let v = vm.get(mut p, desc, name)?
+        if bit == 0 { out.value = .Some(v) } else {
+            out.has |= bit
+            if vm.truthy(v) { out.flags |= bit }
+        }
+    }
+    if !(own && vm.h.find(d, A_GET) == NONE) && vm.has(mut p, d, A_GET)? {
+        let v = vm.get(mut p, desc, A_GET)?
+        if !(v is .Undef) && !vm.callable(v) { let msg = "Getter must be a function: ${vm.to_text(mut p, v) ?? "value"}"; fail vm.type_error(mut p, msg) }
+        out.get = .Some(v)
+    }
+    if !(own && vm.h.find(d, A_SET) == NONE) && vm.has(mut p, d, A_SET)? {
+        let v = vm.get(mut p, desc, A_SET)?
+        if !(v is .Undef) && !vm.callable(v) { let msg = "Setter must be a function: ${vm.to_text(mut p, v) ?? "value"}"; fail vm.type_error(mut p, msg) }
+        out.set = .Some(v)
+    }
+    if !(out.get is .None && out.set is .None) && (!(out.value is .None) || out.has & P_WRITE != 0) { fail vm.type_error(mut p, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute") }
+    out
+}
+
+/// The object a proxy's trap is shown.
+pub fn Vm.from_desc(mut vm: Vm, d: Desc) -> Value {
+    let o = vm.plain()
+    if d.value is .Some(v) { vm.h.add_prop(o, A_VALUE, v, P_ALL) }
+    if d.has & P_WRITE != 0 { vm.h.add_prop(o, A_WRITABLE, .Bool(d.flags & P_WRITE != 0), P_ALL) }
+    if d.get is .Some(v) { vm.h.add_prop(o, A_GET, v, P_ALL) }
+    if d.set is .Some(v) { vm.h.add_prop(o, A_SET, v, P_ALL) }
+    if d.has & P_ENUM != 0 { vm.h.add_prop(o, A_ENUMERABLE, .Bool(d.flags & P_ENUM != 0), P_ALL) }
+    if d.has & P_CONF != 0 { vm.h.add_prop(o, A_CONFIGURABLE, .Bool(d.flags & P_CONF != 0), P_ALL) }
+    .Obj(o)
+}
+
+/// Whether a descriptor may be applied to what is there already.
+pub fn Vm.fits(mut vm: Vm, open: bool, d: Desc, was: Own) -> bool {
+    let old = match was {
+        .None => return open
+        .Data(_, f) | .Pair(_, f) => f
+    }
+    if old & P_CONF != 0 { return true }
+    if d.has & d.flags & P_CONF != 0 || (d.has & P_ENUM != 0 && d.flags & P_ENUM != old & P_ENUM) { return false }
+    let pair = !(d.get is .None && d.set is .None)
+    match was {
+        .Data(x, _) => {
+            if pair { return false }
+            if old & P_WRITE == 0 {
+                if d.has & d.flags & P_WRITE != 0 { return false }
+                if d.value is .Some(v) && !(vm.h.same_key(v, x) && same_zero(v, x)) { return false }
+            }
+        }
+        .Pair(q, _) => {
+            if !(d.value is .None) || d.has & P_WRITE != 0 { return false }
+            if d.get is .Some(g) && g != vm.h.slot(q.to_u64(), 0) { return false }
+            if d.set is .Some(s) && s != vm.h.slot(q.to_u64(), 1) { return false }
+        }
+        .None => {}
+    }
+    true
+}
+
+fn same_zero(a: Value, b: Value) -> bool { !(a is .Num(x) && b is .Num(y) && x == 0.0 && y == 0.0 && std.f64.to_bits(x) != std.f64.to_bits(y)) }
+
+/// Whether this is the stack of an error, which Node shows as a pair of functions.
+fn Vm.stacked(vm: Vm, o: u32, key: u32) -> bool { key == A_STACK && vm.plain && vm.h.objs[o.to_u64()].kind is .Error }
+
+/// `%natives(on?)`: whether programs may write `%Name(…)`.
+fn n_X_natives(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.natives = vm.truthy(vm.arg(a, 0))
+    .Undef
+}
+
+/// An object `typeof` calls undefined, as browsers have in `document.all`.
+fn n_X_undetectable(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = vm.plain()
+    vm.h.objs[o.to_u64()].flags |= F_CTOR
+    .Obj(o)
+}
+
+fn n_X_sameShape(vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    .Bool(vm.arg(a, 0) is .Obj(x) && vm.arg(a, 1) is .Obj(y) && vm.h.objs[x.to_u64()].shape == vm.h.objs[y.to_u64()].shape)
+}
+
+/// The stack an error was made with, whatever has been put in front of it.
+fn n_X_stackOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) { o } else { return .Undef }
+    if !(vm.h.objs[o.to_u64()].kind is .Error) { return .Undef }
+    if vm.own(mut p, o, A_STACK)? is .Data(v, _) { return v }
+    let k = vm.h.atoms.intern("%stack")
+    if vm.own(mut p, o, k)? is .Data(v, _) { v } else { .Undef }
+}
+
+fn n_X_stackPut(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) { o } else { return .Undef }
+    if !(vm.h.objs[o.to_u64()].kind is .Error) { return .Undef }
+    let k = if vm.own(mut p, o, A_STACK)? is .Data(_, _) { A_STACK } else { vm.h.atoms.intern("%stack") }
+    vm.h.put(o, k, vm.arg(a, 1), P_HIDDEN)
+    .Undef
+}
+
+/// Applies a property descriptor object. False when an existing property forbids it.
+pub fn define(mut vm: Vm, mut p: Prog, o: u32, key: u32, desc: Value) -> bool needs { Host } fails { Thrown } {
+    let d = vm.to_desc(mut p, desc)?
+    vm.define_desc(mut p, o, key, d)?
+}
+
+pub fn Vm.define_desc(mut vm: Vm, mut p: Prog, o: u32, key: u32, given: Desc) -> bool needs { Host } fails { Thrown } {
+    let i = o.to_u64()
+    if vm.asks(o, key) { return vm.proxy_define(mut p, o, key, given)? }
+    let d = given
+    let index = vm.h.atoms.index[key.to_u64()] != NO_INDEX
+    if key == A_LENGTH && vm.h.objs[i].kind is .Array | .Slow && d.value is .Some(v) {
+        // A length is checked, and converted, before anything else.
+        let n = vm.to_num(mut p, v)?
+        if !(n >= 0.0 && n < 4294967296.0 && std.f64.trunc(n) == n) { fail vm.range_error(mut p, "Invalid array length") }
+        d.value = .Some(.Num(n + 0.0))
+    }
+    if key == A_STACK && vm.h.objs[i].kind is .Error && !(d.value is .None && d.get is .None) {
+        // What is replaced need not be worked out first.
+        let at = vm.h.find(o, key)
+        if at != NONE && vm.h.slot(i, (at & 0xffffff).to_u64()) is .Cell(_) { vm.h.slot_put(i, (at & 0xffffff).to_u64(), .Undef) }
+    }
+    let was = vm.own(mut p, o, key)?
+    if !vm.fits(vm.h.objs[i].flags & (F_CLOSED | F_FROZEN) == 0, d, was) { return false }
+    if vm.h.objs[i].kind is .Typed && index {
+        if d.has & ~d.flags != 0 || !(d.get is .None && d.set is .None) || was is .None { return false }
+        if d.value is .Some(v) { vm.typed_set(mut p, o, vm.h.atoms.index[key.to_u64()].to_u64(), v)? }
+        return true
+    }
+    if vm.h.objs[i].kind is .Module {
+        // Exports can be described as they are, and not otherwise.
+        if was is .Data(x, f) {
+            if d.has & P_CONF != 0 && (d.flags ^ f) & P_CONF != 0 || d.has & P_ENUM != 0 && (d.flags ^ f) & P_ENUM != 0 || d.has & P_WRITE != 0 && (d.flags ^ f) & P_WRITE != 0 || !(d.get is .None && d.set is .None) { return false }
+            return if d.value is .Some(v) { vm.h.same_key(v, x) } else { true }
+        }
+        return false
+    }
+    let old: u8 = match was {
+        .None => 0
+        .Data(_, f) | .Pair(_, f) => f & P_ALL
+    }
+    if !(d.get is .None && d.set is .None) {
+        let flags = (old & ~d.has | d.flags) & (P_ENUM | P_CONF)
+        if was is .Data(v, _) && vm.stacked(o, key) {
+            let k = vm.h.atoms.intern("%stack")
+            vm.h.put(o, k, v, P_HIDDEN)
+            if d.get is .None { d.get = .Some(vm.helper(mut p, "stackGet")) }
+            if d.set is .None { d.set = .Some(vm.helper(mut p, "stackSet")) }
+        }
+        vm.define_pair(mut p, o, key, d.get, d.set, flags)
+        return true
+    }
+    let flags = old & ~d.has | d.flags
+    if was is .Pair(_, _) && d.value is .None && d.has & P_WRITE == 0 {
+        vm.h.set_flags(o, key, (flags & (P_ENUM | P_CONF)) | P_ACCESSOR)
+        return true
+    }
+    if key == A_LENGTH && vm.h.objs[i].kind is .Array | .Slow {
+        let ok = if d.value is .Some(v) { vm.set_length(mut p, o, v)? } else { true }
+        if d.has & P_WRITE != 0 && d.flags & P_WRITE == 0 {
+            vm.loosen(o)
+            vm.h.objs[i].a = 1
+        }
+        return ok
+    }
+    let v: Value = if d.value is .Some(v) { v } else if was is .Data(x, _) { x } else { .Undef }
+    if was is .None { return vm.create(mut p, o, key, v, flags)? }
+    if index && vm.h.objs[i].kind is .Array {
+        // Frozen: what was asked for is what is there.
+        if vm.h.objs[i].flags & F_FROZEN != 0 { return true }
+        if flags == P_ALL { return vm.put_elem(mut p, o, vm.h.atoms.index[key.to_u64()], v)? }
+        vm.loosen(o)
+    }
+    if index && vm.h.objs[i].kind is .Args { return vm.create(mut p, o, key, v, flags)? }
+    if vm.h.objs[i].kind is .Boxed && vm.h.find(o, key) == NONE { return true }
+    vm.h.put(o, key, v, flags)
+    true
+}
+
+fn n_Object_defineProperty(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) { o } else { fail vm.type_error(mut p, "Object.defineProperty called on non-object") }
+    let k = vm.to_key(mut p, vm.arg(a, 1))?
+    if !define(mut vm, mut p, o, k, vm.arg(a, 2))? {
+        if !(vm.h.objs[o.to_u64()].kind is .Proxy) && vm.h.objs[o.to_u64()].flags & F_CLOSED != 0 && vm.own(mut p, o, k)? is .None { fail vm.type_error(mut p, "Cannot define property ${vm.name_of(k)}, object is not extensible") }
+        fail vm.type_error(mut p, "Cannot redefine property: ${vm.name_of(k)}")
+    }
+    .Obj(o)
+}
+
+fn n_X_define(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) { o } else { fail vm.type_error(mut p, "Reflect.defineProperty called on non-object") }
+    let k = vm.to_key(mut p, vm.arg(a, 1))?
+    .Bool(define(mut vm, mut p, o, k, vm.arg(a, 2))?)
+}
+
+pub fn descriptor(mut vm: Vm, own: Own) -> Value {
+    let o = vm.plain()
+    let f = match own {
+        .None => return .Undef
+        .Data(v, f) => {
+            vm.h.add_prop(o, A_VALUE, v, P_ALL)
+            vm.h.add_prop(o, A_WRITABLE, .Bool(f & P_WRITE != 0), P_ALL)
+            f
+        }
+        .Pair(q, f) => {
+            vm.h.add_prop(o, A_GET, vm.h.slot(q.to_u64(), 0), P_ALL)
+            vm.h.add_prop(o, A_SET, vm.h.slot(q.to_u64(), 1), P_ALL)
+            f
+        }
+    }
+    vm.h.add_prop(o, A_ENUMERABLE, .Bool(f & P_ENUM != 0), P_ALL)
+    vm.h.add_prop(o, A_CONFIGURABLE, .Bool(f & P_CONF != 0), P_ALL)
+    .Obj(o)
+}
+
+fn n_Object_getOwnPropertyDescriptor(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = vm.to_object(mut p, vm.arg(a, 0))?
+    let k = vm.to_key(mut p, vm.arg(a, 1))?
+    let own = vm.own(mut p, o, k)?
+    if own is .Pair(q, _) && vm.h.objs[q.to_u64()].a == 1 {
+        // A value that is made when it is first wanted: its getter puts it in place.
+        let _ = vm.call(mut p, vm.h.slot(q.to_u64(), 0), .Obj(o), [])?
+        own = vm.own(mut p, o, k)?
+    }
+    if own is .Data(_, f) && vm.stacked(o, k) {
+        let pair = vm.h.obj(.Plain, NONE)
+        vm.h.touch(pair.to_u64())
+        vm.h.slots_set(pair.to_u64(), [vm.helper(mut p, "stackGet"), vm.helper(mut p, "stackSet")])
+        return descriptor(mut vm, .Pair(pair, f & (P_ENUM | P_CONF)))
+    }
+    descriptor(mut vm, own)
+}
+
+fn n_Object_is(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (x, y) = (vm.arg(a, 0), vm.arg(a, 1))
+    if x is .Num(m) && y is .Num(n) && m == 0.0 && n == 0.0 { return .Bool(std.f64.to_bits(m) == std.f64.to_bits(n)) }
+    .Bool(vm.h.same_key(x, y))
+}
+
+fn has_own(mut vm: Vm, mut p: Prog, v: Value, k: Value) -> Value needs { Host } fails { Thrown } {
+    let o = vm.to_object(mut p, v)?
+    let key = vm.to_key(mut p, k)?
+    .Bool(!(vm.own(mut p, o, key)? is .None))
+}
+
+fn n_Object_hasOwn(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { has_own(mut vm, mut p, vm.arg(a, 0), vm.arg(a, 1))? }
+
+fn n_Object_prototype_hasOwnProperty(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { 
+    let key = vm.to_key(mut p, vm.arg(a, 0))?
+    let o = vm.to_object(mut p, a.this)?
+    .Bool(!(vm.own(mut p, o, key)? is .None))
+}
+
+fn n_Object_prototype_isPrototypeOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) { o } else { return .Bool(false) }
+    let me = vm.to_object(mut p, a.this)?
+    let at = vm.proto_step(mut p, o)?
+    while at != NONE {
+        if at == me { return .Bool(true) }
+        at = vm.proto_step(mut p, at)?
+    }
+    .Bool(false)
+}
+
+fn n_Object_prototype_propertyIsEnumerable(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let key = vm.to_key(mut p, vm.arg(a, 0))?
+    let o = vm.to_object(mut p, a.this)?
+    .Bool(match vm.own(mut p, o, key)? {
+        .None => false
+        .Data(_, f) | .Pair(_, f) => f & P_ENUM != 0
+    })
+}
+
+fn n_Object_prototype_toString(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if a.this is .Undef { return vm.s("[object Undefined]") }
+    if a.this is .Null { return vm.s("[object Null]") }
+    let o = vm.to_object(mut p, a.this)?
+    let i = o.to_u64()
+    let array = check_array(mut vm, mut p, .Obj(o))?
+    let tag = vm.get(mut p, a.this, SYM_TO_STRING_TAG)?
+    if tag is .Str(s) {
+        let t = vm.h.text(s)
+        return vm.s("[object $t]")
+    }
+    let name = match vm.h.objs[i].kind {
+        .Array | .Slow => "Array"
+        .Func | .Native | .Bound => "Function"
+        .Error => "Error"
+        .Date => "Date"
+        .RegExp => "RegExp"
+        .Args => "Arguments"
+        .Boxed => match vm.h.rest[i].elems[0] {
+            .Str(_) => "String"
+            .Num(_) => "Number"
+            .Bool(_) => "Boolean"
+            _ => "Object"
+        }
+        .Proxy => if array { "Array" } else if vm.h.objs[i].a == 1 { "Function" } else { "Object" }
+        _ => "Object"
+    }
+    vm.s("[object $name]")
+}
+
+fn n_Object_prototype_valueOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Obj(vm.to_object(mut p, a.this)?) }
+
+fn n_X_ownKeys(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) { o } else { fail vm.type_error(mut p, "Reflect.ownKeys called on non-object") }
+    let out: Vec<Value> = []
+    for k in vm.key_list(mut p, o)? { out.push(vm.atom_value(k)) }
+    vm.array(move out)
+}
+
+/// `%namedKeys(object, enumerable, texts)`: own keys that are no indices; undefined for a proxy, which has to be asked.
+fn n_X_namedKeys(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) { o } else { return vm.array([]) }
+    if vm.h.objs[o.to_u64()].kind is .Proxy { return .Undef }
+    let (shown, texts) = (vm.arg(a, 1) == Value.Bool(true), vm.arg(a, 2) == Value.Bool(true))
+    let out: Vec<Value> = []
+    for (k, f) in vm.keys_of(mut p, o, false)? {
+        if shown && f & P_ENUM == 0 || texts && vm.h.atoms.kinds[k.to_u64()] is .Symbol { continue }
+        out.push(vm.atom_value(k))
+    }
+    vm.array(move out)
+}
+
+fn n_X_setAs(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let k = vm.to_key(mut p, vm.arg(a, 1))?
+    .Bool(vm.set_as(mut p, vm.arg(a, 0), k, vm.arg(a, 2), vm.arg(a, 3))?)
+}
+
+fn n_X_getAs(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let k = vm.to_key(mut p, vm.arg(a, 1))?
+    vm.get_as(mut p, vm.arg(a, 0), k, vm.arg(a, 2))?
+}
+
+fn n_X_has(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) { o } else { fail vm.type_error(mut p, "Reflect.has called on non-object") }
+    let k = vm.to_key(mut p, vm.arg(a, 1))?
+    .Bool(vm.has(mut p, o, k)?)
+}
+
+fn n_X_delete(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) { o } else { fail vm.type_error(mut p, "Reflect.deleteProperty called on non-object") }
+    let k = vm.to_key(mut p, vm.arg(a, 1))?
+    .Bool(vm.delete(mut p, o, k)?)
+}
+
+// Arrays.
+
+fn n_Array(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let proto = vm.proto_from(mut p, a.nt, P_ARRAY)?
+    let o = vm.h.obj(.Array, proto)
+    if a.n == 1 && vm.arg(a, 0) is .Num(_) {
+        let _ = vm.set_length(mut p, o, vm.arg(a, 0))?
+    } else {
+        for i in 0..a.n { vm.h.touch(o.to_u64()); vm.h.rest[o.to_u64()].elems.push(vm.arg(a, i)) }
+    }
+    .Obj(o)
+}
+
+fn n_Array_isArray(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Bool(check_array(mut vm, mut p, vm.arg(a, 0))?) }
+
+fn check_array(mut vm: Vm, mut p: Prog, v: Value) -> bool needs { Host } fails { Thrown } {
+    let at = v
+    while at is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Proxy { at = vm.h.rest[o.to_u64()].elems[0] }
+    if at is .Null && v is .Obj(_) { fail vm.type_error(mut p, "Cannot perform 'IsArray' on a proxy that has been revoked") }
+    is_array(vm, at)
+}
+
+pub fn is_array(vm: Vm, v: Value) -> bool {
+    if v is .Obj(o) {
+        let i = o.to_u64()
+        return vm.h.objs[i].kind is .Array | .Slow || (vm.h.objs[i].kind is .Proxy && is_array(vm, vm.h.rest[i].elems[0]))
+    }
+    false
+}
+
+/// A relative index as slice and its kin take it, clamped to 0..n.
+fn Vm.clamp(mut vm: Vm, mut p: Prog, v: Value, n: u64, fallback: u64) -> u64 needs { Host } fails { Thrown } {
+    if v is .Undef { return fallback }
+    if v is .Num(k) && k >= 0.0 && k < 4294967296.0 { return std.num.min(k.to_u64(), n) }
+    let x = vm.to_int(mut p, v)?
+    let len = n.to_f64()
+    let y = if x < 0.0 { std.f64.max(0.0, len + x) } else { std.f64.min(x, len) }
+    y.to_u64()
+}
+
+/// Whether an array can be worked on as a row of values, and makes plain arrays for results.
+fn Vm.fast(mut vm: Vm, o: u32) -> bool {
+    let i = o.to_u64()
+    if !(vm.h.objs[i].kind is .Array) || vm.h.objs[i].flags & (F_CLOSED | F_FROZEN) != 0 || vm.h.proto(o) != vm.protos[P_ARRAY] { return false }
+    let q = vm.protos[P_ARRAY].to_u64()
+    // An element on Array.prototype shows through every hole.
+    if !(vm.h.objs[q].kind is .Array) || vm.h.rest[q].elems.len() != 0 { return false }
+    if vm.h.slot_len(i) != 0 && vm.h.find(o, A_CONSTRUCTOR) != NONE { return false }
+    if vm.make_epoch == vm.h.epoch { return true }
+    let c = vm.quiet_get(.Obj(vm.protos[P_ARRAY]), A_CONSTRUCTOR)
+    if !(c is .Obj(f) && vm.h.objs[f.to_u64()].kind is .Native && nat_of(vm.h.objs[f.to_u64()].a) is .Array) { return false }
+    if vm.quiet_get(.Obj(vm.hidden), vm.h.atoms.intern("%arraySpecies")) != vm.quiet_getter(c, SYM_SPECIES) { return false }
+    if c is .Obj(f) { vm.h.objs[f.to_u64()].flags |= F_PROTO }
+    vm.make_epoch = vm.h.epoch
+    true
+}
+
+fn n_X_obj(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Obj(vm.to_object(mut p, vm.arg(a, 0))?) }
+
+fn n_X_isError(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Bool(vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Error) }
+
+/// `%put(a, k, v)`: sets an element of an ordinary array, or the one after its last. False when it is something else.
+fn n_X_put(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.arg(a, 1) is .Num(n) && vm.fast(o) && n >= 0.0 && n <= vm.h.rest[o.to_u64()].elems.len().to_f64() && std.f64.trunc(n) == n {
+        let (i, k) = (o.to_u64(), n.to_u64())
+        vm.keep_pure(o)?
+        vm.h.touch(i)
+        if k < vm.h.rest[i].elems.len() { vm.h.rest[i].elems[k] = vm.arg(a, 2) } else {
+            vm.h.rest[i].elems.push(vm.arg(a, 2))
+            vm.h.debt += 16
+        }
+        return .Bool(true)
+    }
+    // A name an object of the usual kind does not have yet.
+    if vm.arg(a, 0) is .Obj(o) && vm.arg(a, 1) is .Str(_) && vm.h.objs[o.to_u64()].kind is .Plain && vm.h.objs[o.to_u64()].flags == 0 {
+        let k = vm.to_key(mut p, vm.arg(a, 1))?
+        if vm.h.find(o, k) != NONE { return .Bool(false) }
+        vm.keep_pure(o)?
+        vm.h.add_prop(o, k, vm.arg(a, 2), P_ALL)
+        return .Bool(true)
+    }
+    .Bool(false)
+}
+
+fn n_X_fast(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Bool(vm.arg(a, 0) is .Obj(o) && vm.fast(o)) }
+
+/// The same method written step by step in TypeScript, for arrays with surprises and for other objects.
+fn Vm.by_steps(mut vm: Vm, mut p: Prog, a: Args, name: str) -> Value needs { Host } fails { Thrown } {
+    let all = vm.quiet_get(.Obj(vm.hidden), vm.h.atoms.intern("%arrays"))
+    let f = vm.quiet_get(all, vm.h.atoms.intern(name))
+    let args: Vec<Value> = []
+    for k in 0..a.n { args.push(vm.arg(a, k)) }
+    vm.call(mut p, f, a.this, args)?
+}
+
+/// Methods that change the array in place.
+fn nf_mutate(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } fails { Thrown } {
+    if a.this is .Obj(o) && vm.fast(o) { return mutate(mut vm, mut p, a, n, o)? }
+    vm.by_steps(mut p, a, match n {
+        .Array_prototype_push => "push"
+        .Array_prototype_pop => "pop"
+        .Array_prototype_shift => "shift"
+        .Array_prototype_unshift => "unshift"
+        .Array_prototype_splice => "splice"
+        .Array_prototype_reverse => "reverse"
+        _ => "fill"
+    })?
+}
+
+fn mutate(mut vm: Vm, mut p: Prog, a: Args, n: Nat, o: u32) -> Value needs { Host } fails { Thrown } {
+    let i = o.to_u64()
+    let len = vm.h.rest[i].elems.len()
+    match n {
+        .Array_prototype_push => {
+            for k in 0..a.n { vm.h.touch(i); vm.h.rest[i].elems.push(vm.regs[a.at + k.to_u64()]) }
+            vm.h.debt += a.n.to_u64() * 16
+            .Num(vm.h.rest[i].elems.len().to_f64())
+        }
+        .Array_prototype_pop => {
+            let v = vm.h.rest[i].elems.pop() ?? .Undef
+            if v is .Hole { .Undef } else { v }
+        }
+        .Array_prototype_shift => {
+            if len == 0 { return .Undef }
+            let v = vm.h.rest[i].elems[0]
+            vm.h.rest[i].elems.copy_within(0, 1, len - 1)
+            vm.h.rest[i].elems.truncate(len - 1)
+            if v is .Hole { .Undef } else { v }
+        }
+        .Array_prototype_unshift => {
+            if a.n == 0 { return .Num(len.to_f64()) }
+            let out: Vec<Value> = vm.h.room(len + a.n.to_u64())
+            for k in 0..a.n { out.push(vm.arg(a, k)) }
+            for v in vm.h.rest[i].elems { out.push(v) }
+            vm.h.debt += out.len() * 16
+            vm.h.touch(i)
+            vm.h.rest[i].elems = move out
+            .Num(vm.h.rest[i].elems.len().to_f64())
+        }
+        .Array_prototype_splice => {
+            let from = vm.clamp(mut p, vm.arg(a, 0), len, 0)?
+            let count = if a.n == 0 { 0u64 } else if a.n == 1 { len - from } else {
+                let c = vm.to_int(mut p, vm.arg(a, 1))?
+                std.f64.min(std.f64.max(c, 0.0), (len - from).to_f64()).to_u64()
+            }
+            let removed: Vec<Value> = []
+            if from + count > vm.h.rest[i].elems.len() || len != vm.h.rest[i].elems.len() || !vm.fast(o) { return vm.by_steps(mut p, a, "splice")? }
+            removed.reserve(count)
+            for k in from..from + count { removed.push(vm.h.rest[i].elems[k]) }
+            let added = if a.n > 2 { a.n.to_u64() - 2 } else { 0 }
+            if added == count {
+                for k in 0..added { vm.h.touch(i); vm.h.rest[i].elems[from + k] = vm.regs[a.at + 2 + k] }
+            } else {
+                if added != 0 { vm.h.touch(i) }
+                let rest = len - from - count
+                for _ in count..std.num.max(count, added) { vm.h.rest[i].elems.push(.Undef) }
+                vm.h.rest[i].elems.copy_within(from + added, from + count, rest)
+                vm.h.rest[i].elems.truncate(from + added + rest)
+                for k in 0..added { vm.h.rest[i].elems[from + k] = vm.regs[a.at + 2 + k] }
+                vm.h.debt += added * 16
+            }
+            vm.array(move removed)
+        }
+        .Array_prototype_reverse => {
+            if len != 0 {
+                let (x, y) = (0u64, len - 1)
+                while x < y {
+                    let t = vm.h.rest[i].elems[x]
+                    vm.h.touch(i)
+                    vm.h.rest[i].elems[x] = vm.h.rest[i].elems[y]
+                    vm.h.touch(i)
+                    vm.h.rest[i].elems[y] = t
+                    x += 1
+                    y -= 1
+                }
+            }
+            .Obj(o)
+        }
+        _ => {
+            let from = vm.clamp(mut p, vm.arg(a, 1), len, 0)?
+            let to = vm.clamp(mut p, vm.arg(a, 2), len, len)?
+            if len != vm.h.rest[i].elems.len() || !vm.fast(o) { return vm.by_steps(mut p, a, "fill")? }
+            let x = vm.arg(a, 0)
+            vm.h.touch(i)
+            for k in from..std.num.max(from, to) { vm.h.rest[i].elems[k] = x }
+            .Obj(o)
+        }
+    }
+}
+
+fn n_Array_prototype_slice(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if a.this is .Obj(o) && vm.fast(o) {
+        let i = o.to_u64()
+        let len = vm.h.rest[i].elems.len()
+        let from = vm.clamp(mut p, vm.arg(a, 0), len, 0)?
+        let to = vm.clamp(mut p, vm.arg(a, 1), len, len)?
+        if len == vm.h.rest[i].elems.len() && vm.fast(o) {
+            let out: Vec<Value> = vm.h.room(if to > from { to - from } else { 0 })
+            for k in from..std.num.max(from, to) { out.push(vm.h.rest[i].elems[k]) }
+            return vm.array(move out)
+        }
+    }
+    vm.by_steps(mut p, a, "slice")?
+}
+
+fn n_Array_prototype_concat(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let out: Vec<Value> = []
+    for k in 0..a.n + 1 {
+        let v: Value = if k == 0 { a.this } else { vm.arg(a, k - 1) }
+        if v is .Obj(o) {
+            // Plain rows are joined here; anything that could answer back is not.
+            if !vm.fast(o) || !(vm.lookup(mut p, v, SYM_IS_CONCAT_SPREADABLE)?.1 is .None) { return vm.by_steps(mut p, a, "concat")? }
+            for x in vm.h.rest[o.to_u64()].elems { out.push(x) }
+        } else if k == 0 {
+            return vm.by_steps(mut p, a, "concat")?
+        } else {
+            out.push(v)
+        }
+    }
+    vm.array(move out)
+}
+
+/// Puts an ordinary array of plain strings together. Nothing if it is anything else.
+fn Vm.join_texts(mut vm: Vm, o: u32, sep: Value) -> Option<u32> {
+    if !vm.fast(o) { return .None }
+    let i = o.to_u64()
+    let gap = match sep {
+        .Undef => ","
+        .Str(s) if vm.h.str_len(s) < 24 => {
+            vm.h.flat(s)
+            if vm.h.texts[s.to_u64()].is_wide { return .None }
+            vm.h.texts[s.to_u64()].ascii.clone()
+        }
+        _ => return .None
+    }
+    let n = vm.h.rest[i].elems.len()
+    let len = 0u64
+    for k in 0..n {
+        if vm.h.rest[i].elems[k] is .Str(s) {
+            vm.h.flat(s)
+            if vm.h.texts[s.to_u64()].is_wide { return .None }
+            len += vm.h.texts[s.to_u64()].ascii.len() + gap.len()
+        } else { return .None }
+    }
+    if len > 0x1000_0000 { return .None }
+    let out = std.text.with_capacity(len)
+    for k in 0..n {
+        if k != 0 { out.push(gap) }
+        if vm.h.rest[i].elems[k] is .Str(s) { out.push(vm.h.texts[s.to_u64()].ascii) }
+    }
+    vm.h.debt += out.len()
+    .Some(vm.h.ascii(move out))
+}
+
+fn n_Array_prototype_join(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if a.this is .Obj(o) && vm.join_texts(o, vm.arg(a, 0)) is .Some(s) { return .Str(s) }
+    let o = vm.to_object(mut p, a.this)?
+    let sep_id = if vm.arg(a, 0) is .Undef { vm.h.str(",") } else { vm.to_str(mut p, vm.arg(a, 0))? }
+    vm.h.flat(sep_id)
+    vm.pins.push(.Str(sep_id))
+    let (sep, broad) = (vm.h.texts[sep_id.to_u64()].ascii.clone(), vm.h.texts[sep_id.to_u64()].is_wide)
+    // An array inside itself joins as nothing.
+    let mark = vm.pins.len() - 1
+    if vm.joining.contains(o) {
+        vm.pins.truncate(mark)
+        return .Str(vm.h.atom_str(A_EMPTY))
+    }
+    vm.pins.push(.Obj(o))
+    vm.joining.push(o)
+    let depth = vm.joining.len() - 1
+    let done = try {
+        let n = vm.length_of(mut p, .Obj(o))?.to_u32()
+        let (out, wide): (str, Vec<u16>) = ("", [])
+        let is_wide = broad
+        let gap: Vec<u16> = []
+        vm.h.append_units(sep_id, mut gap)
+        for i in 0..n {
+            if i != 0 { if is_wide { for u in gap { wide.push(u) } } else { out.push(sep) } }
+            let v = vm.get_at(mut p, .Obj(o), i)?
+            if v is .Undef | .Null { continue }
+            let s = vm.to_str(mut p, v)?
+            vm.h.flat(s)
+            if !is_wide && (vm.h.texts[s.to_u64()].is_wide) {
+                is_wide = true
+                let so_far = vm.h.str(out)
+                vm.h.append_units(so_far, mut wide)
+            }
+            if is_wide { vm.h.append_units(s, mut wide) } else { out.push(vm.h.texts[s.to_u64()].ascii) }
+        }
+        if is_wide { vm.h.wide(move wide) } else { vm.h.str(out) }
+    }
+    vm.joining.truncate(depth)
+    vm.pins.truncate(mark)
+    .Str(done?)
+}
+
+fn nf_search(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } fails { Thrown } {
+    let name = if n is .Array_prototype_includes { "includes" } else if n is .Array_prototype_lastIndexOf { "lastIndexOf" } else { "indexOf" }
+    let o = if a.this is .Obj(o) && vm.fast(o) { o } else { return vm.by_steps(mut p, a, name)? }
+    let i = o.to_u64()
+    let want = vm.arg(a, 0)
+    let len = vm.h.rest[i].elems.len()
+    if len == 0 { return if n is .Array_prototype_includes { .Bool(false) } else { .Num(-1.0) } }
+    if n is .Array_prototype_lastIndexOf {
+        let x = if a.n > 1 { vm.to_int(mut p, vm.arg(a, 1))? } else { len.to_f64() - 1.0 }
+        if x < 0.0 { x += len.to_f64() }
+        if x < 0.0 { return .Num(-1.0) }
+        if len != vm.h.rest[i].elems.len() || !vm.fast(o) { return vm.by_steps(mut p, a, name)? }
+        let k = std.f64.min(x, len.to_f64() - 1.0).to_u64() + 1
+        while k != 0 {
+            k -= 1
+            let v = vm.h.rest[i].elems[k]
+            if !(v is .Hole) && vm.same(v, want) { return .Num(k.to_f64()) }
+        }
+        return .Num(-1.0)
+    }
+    let from = vm.clamp(mut p, vm.arg(a, 1), len, 0)?
+    if len != vm.h.rest[i].elems.len() || !vm.fast(o) { return vm.by_steps(mut p, a, name)? }
+    let includes = n is .Array_prototype_includes
+    for k in from..len {
+        let v = vm.h.rest[i].elems[k]
+        if v is .Hole { if includes && want is .Undef { return .Bool(true) } else { continue } }
+        if includes { if vm.h.same_key(v, want) { return .Bool(true) } } else if vm.same(v, want) { return .Num(k.to_f64()) }
+    }
+    if includes { .Bool(false) } else { .Num(-1.0) }
+}
+
+fn nf_iterate(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } fails { Thrown } {
+    let o = vm.to_object(mut p, a.this)?
+    let it = vm.h.obj(.ArrayIter, vm.protos[P_ARRAY_ITER])
+    vm.h.touch(it.to_u64())
+    vm.h.rest[it.to_u64()].elems = [.Obj(o)]
+    vm.h.objs[it.to_u64()].a = if n is .Array_prototype_values { 0 } else if n is .Array_prototype_keys { 1 } else { 2 }
+    .Obj(it)
+}
+
+fn advance(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if a.this is .Obj(o) && vm.h.objs[o.to_u64()].kind is .ArrayIter | .MapIter { o } else { let msg = "next method called on incompatible receiver ${vm.describe(mut p, a.this)}"; fail vm.type_error(mut p, msg) }
+    match vm.step(mut p, o)? {
+        .Some(v) => vm.iter_result(v, false)
+        .None => vm.iter_result(.Undef, true)
+    }
+}
+
+fn n_ArrayIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a)? }
+
+fn n_MapIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a)? }
+
+fn n_SetIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a)? }
+
+fn n_StringIterator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { advance(mut vm, mut p, a)? }
+
+/// Sorts as strings, holes and undefined last. False when an element would need JavaScript to convert it.
+fn n_X_sortPlain(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) && vm.fast(o) { o.to_u64() } else { return .Bool(false) }
+    let items: Vec<(u32, Value)> = []
+    let (undefs, holes): (u64, u64) = (0, 0)
+    for i in 0..vm.h.rest[o].elems.len() {
+        let v = vm.h.rest[o].elems[i]
+        match v {
+            .Hole => holes += 1
+            .Undef => undefs += 1
+            _ => {
+                let s = vm.to_str(mut p, v)?
+                vm.h.flat(s)
+                items.push((s, v))
+            }
+        }
+    }
+    items.sort_by(|x, y| vm.h.flat_cmp(x.0, y.0))
+    let out: Vec<Value> = vm.h.room(items.len())
+    for (_, v) in items { out.push(v) }
+    for _ in 0..undefs { out.push(.Undef) }
+    for _ in 0..holes { out.push(.Hole) }
+    vm.h.touch(o)
+    vm.h.rest[o].elems = move out
+    .Bool(true)
+}
+
+/// Sorts an array that is all numbers. False, and untouched, when it is not.
+fn n_X_sortNumbers(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) && vm.fast(o) { o.to_u64() } else { return .Bool(false) }
+    let xs: Vec<f64> = []
+    for v in vm.h.rest[o].elems { if v is .Num(x) && x == x { xs.push(x) } else { return .Bool(false) } }
+    let down = vm.truthy(vm.arg(a, 1))
+    xs.sort_by(|x, y| if x == y { .Equal } else if (x < y) != down { .Less } else { .Greater })
+    for i in 0..xs.len() { vm.h.rest[o].elems[i] = .Num(xs[i]) }
+    .Bool(true)
+}

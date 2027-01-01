@@ -1,0 +1,91 @@
+/// Functions that call what they are given in a loop, as `map` does: whoever calls one often gets a copy of its own. What is learned in
+/// there is then about that caller's callback only, and machine code can have the callback put in.
+namespace vein
+
+/// How often a place calls such a function before it gets a copy, how many copies there are at most, and how long the function may be.
+const TWIN_AFTER: u32 = 6
+const TWINS: u64 = 1500
+const TWIN_LEN: u32 = 260
+
+/// Which function an instruction calls, how often it did so far, and its copy once there is one.
+@derive(Copy)
+pub struct Twin { pub of: u32, pub times: u32, pub fun: u32 }
+
+/// An instruction calls function `fun` for the first time, or another one than before.
+@inline(never)
+fn Vm.new_callee(mut vm: Vm, mut p: Prog, ip: u64) {
+    if vm.frames.len() == 0 { return }
+    let f = vm.frames[vm.frames.len() - 1].fun.to_u64()
+    let (start, len) = (p.funs[f].start, p.funs[f].len)
+    let k = ip.to_u32()
+    if p.funs[f].flags & (FN_TWIN | FN_ASYNC | FN_GEN | FN_CLASS) != 0 || len > TWIN_LEN || p.funs[f].params == 0 || k <= start || k > start + len { return }
+    // One of its own functions helps out more often than others: from the start. Any other has to be called with different ones.
+    if vm.ic[ip].shape == NONE && !p.files[p.funs[f].file.to_u64()].path.starts_with("vein:") { return }
+    let r = p.code[ip - 1].b
+    let (given, round) = (false, false)
+    for n in start..start + len {
+        let i = p.code[n.to_u64()]
+        if n < k && i.op is .Mov && i.a == r && i.b != 0 && i.b <= p.funs[f].params { given = true }
+        if jumps(i.op) && i.c < k && n >= k { round = true }
+        if i.op is .CallEval { return }
+    }
+    if given && round { p.funs[f].flags |= FN_TWIN }
+}
+
+/// What to run for `fun`, which instruction `ip` calls.
+@inline(never)
+fn Vm.twin(mut vm: Vm, mut p: Prog, ip: u64, fun: u32) -> u32 {
+    if p.counting || p.watching || vm.jit.on == 0 { return fun }
+    let t = vm.twins.get(ip.to_u32()) ?? Twin { of: fun, times: 0, fun: NONE }
+    if t.of != fun { return fun }
+    if t.fun != NONE { return t.fun }
+    t.times += 1
+    if t.times >= TWIN_AFTER {
+        // A copy's calls have no copies.
+        if vm.twinned >= TWINS || vm.frames.len() != 0 && p.funs[vm.frames[vm.frames.len() - 1].fun.to_u64()].flags & FN_COPY != 0 { return fun }
+        t.fun = vm.copy_fun(mut p, fun)
+    }
+    vm.twins.insert(ip.to_u32(), t)
+    if t.fun != NONE { t.fun } else { fun }
+}
+
+/// The copy that an instruction has for a function, if there is one.
+fn Vm.twin_at(vm: Vm, ip: u32, fun: u32) -> u32 {
+    if vm.twins.lookup(ip) is .Some(t) && t.of == fun && t.fun != NONE { t.fun } else { fun }
+}
+
+/// The same function once more, of which nothing is known yet.
+fn Vm.copy_fun(mut vm: Vm, mut p: Prog, fun: u32) -> u32 {
+    let f = p.funs[fun.to_u64()].clone()
+    let base = p.code.len().to_u32()
+    let by = base - f.start
+    for k in f.start.to_u64()..(f.start + f.len).to_u64() {
+        let i = p.code[k]
+        if jumps(i.op) { i.c += by }
+        p.code.push(i)
+        p.pos.push(p.pos[k])
+    }
+    while vm.ic.len() < p.code.len() + 1 { vm.ic.push(Cache { shape: NONE, slot: 0, holder: NONE, epoch: 0 }) }
+    let (lo, hi) = (0u64, p.spans.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.spans[mid].ip < f.start { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < p.spans.len() && p.spans[lo].ip < f.start + f.len {
+        let s = p.spans[lo]
+        p.spans.push(Span { ip: s.ip + by, start: s.start, end: s.end })
+        lo += 1
+    }
+    for k in 0..f.handlers.len() {
+        f.handlers[k].start += by
+        f.handlers[k].end += by
+        f.handlers[k].target += by
+    }
+    f.start = base
+    f.flags = f.flags & ~FN_TWIN | FN_COPY
+    let made = p.funs.len().to_u32()
+    p.funs.push(f)
+    if p.guesses.lookup(fun) is .Some(g) { p.guesses.insert(made, g) }
+    vm.twinned += 1
+    made
+}

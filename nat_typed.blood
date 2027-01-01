@@ -1,0 +1,514 @@
+/// The methods of typed arrays that need no code of a program: each does what is simple at once and leaves the rest, mistakes included,
+/// to the same method in the prelude (`%typeds`).
+namespace vein
+
+/// A typed array with something in it, or NONE.
+@inline
+fn Vm.typed_this(vm: Vm, v: Value) -> u32 { if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Typed && vm.h.rest[o.to_u64()].num != 0.0 { o } else { NONE } }
+
+fn Vm.typed_steps(mut vm: Vm, mut p: Prog, a: Args, name: str) -> Value needs { Host } fails { Thrown } {
+    let all = vm.quiet_get(.Obj(vm.hidden), vm.h.atoms.intern("%typeds"))
+    let f = vm.quiet_get(all, vm.h.atoms.intern(name))
+    let args: Vec<Value> = []
+    for k in 0..a.n { args.push(vm.arg(a, k)) }
+    vm.call(mut p, f, a.this, args)?
+}
+
+/// The prototype for what is made from a typed array, where its class is one of the language's own and nobody has changed what that
+/// makes; otherwise NONE.
+fn Vm.typed_kin(mut vm: Vm, o: u32) -> u32 {
+    let i = o.to_u64()
+    if vm.h.slot_len(i) != 0 && vm.h.find(o, A_CONSTRUCTOR) != NONE { return NONE }
+    let (q, t) = (vm.h.proto(o), vm.h.objs[i].a)
+    if q == NONE { return NONE }
+    if vm.kin_of == q && vm.kin_type == t && vm.kin_epoch == vm.h.epoch { return vm.kin }
+    let c = vm.quiet_get(.Obj(q), A_CONSTRUCTOR)
+    let f = if c is .Obj(f) { f } else { return NONE }
+    if !(vm.h.objs[f.to_u64()].kind is .Func) || vm.h.objs[f.to_u64()].high.to_u32() != t + 1 || vm.h.find(f, SYM_SPECIES) != NONE { return NONE }
+    let up = vm.h.proto(f)
+    if up == NONE || vm.quiet_get(.Obj(vm.hidden), vm.h.atoms.intern("%arraySpecies")) != vm.quiet_getter(.Obj(up), SYM_SPECIES) { return NONE }
+    let r = if vm.quiet_get(c, A_PROTOTYPE) is .Obj(r) { r } else { return NONE }
+    vm.h.objs[f.to_u64()].flags |= F_PROTO
+    vm.h.objs[up.to_u64()].flags |= F_PROTO
+    vm.kin_of = q
+    vm.kin_type = t
+    vm.kin_epoch = vm.h.epoch
+    vm.kin = r
+    r
+}
+
+/// An argument that says where something begins or ends, if finding out runs no code.
+@inline
+fn easy(v: Value) -> bool { v is .Num(_) | .Undef }
+
+@inline
+fn is_big(t: u32) -> bool { t == 9 || t == 10 }
+
+fn nf_typed_iterate(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } fails { Thrown } {
+    let o = vm.typed_this(a.this)
+    if o == NONE { return vm.typed_steps(mut p, a, if n is .TypedArray_prototype_values { "values" } else if n is .TypedArray_prototype_keys { "keys" } else { "entries" })? }
+    let it = vm.h.obj(.ArrayIter, vm.protos[P_ARRAY_ITER])
+    vm.h.touch(it.to_u64())
+    vm.h.rest[it.to_u64()].elems = [a.this]
+    vm.h.objs[it.to_u64()].a = if n is .TypedArray_prototype_values { 0 } else if n is .TypedArray_prototype_keys { 1 } else { 2 }
+    .Obj(it)
+}
+
+/// Where a byte is in a stretch of a buffer, or `to`.
+fn Vm.byte_at(vm: Vm, buf: u64, from: u64, to: u64, x: u8, back: bool) -> u64 needs { Host } {
+    if vm.h.far[buf] != 0 {
+        let b = vm.h.bytes(buf, from, to)
+        return from + look_for(b, 0, b.len(), x, back)
+    }
+    look_for(vm.h.buffers[buf], from, to, x, back)
+}
+
+fn look_for(b: [u8], from: u64, to: u64, x: u8, back: bool) -> u64 {
+    if !back { return std.bytes.find_byte(b, from, to, x) }
+    let k = to
+    while k > from {
+        k -= 1
+        if b[k] == x { return k }
+    }
+    to
+}
+
+fn nf_typed_search(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } fails { Thrown } {
+    let name = if n is .TypedArray_prototype_indexOf { "indexOf" } else if n is .TypedArray_prototype_includes { "includes" } else { "lastIndexOf" }
+    let o = vm.typed_this(a.this)
+    let (want, from) = (vm.arg(a, 0), vm.arg(a, 1))
+    if o == NONE || !easy(from) || !(want is .Num(_)) { return vm.typed_steps(mut p, a, name)? }
+    let i = o.to_u64()
+    let (t, len, buf, start) = (vm.h.objs[i].a, vm.h.rest[i].num, vm.buffer_of(o), vm.h.start(i))
+    let x = if want is .Num(x) { x } else { 0.0 }
+    let includes = n is .TypedArray_prototype_includes
+    let none: Value = if includes { .Bool(false) } else { .Num(-1.0) }
+    if is_big(t) { return none }
+    let back = n is .TypedArray_prototype_lastIndexOf
+    let at = if from is .Num(f) { if f != f { 0.0 } else { std.f64.trunc(f) } } else if back && a.n < 2 { len - 1.0 } else { 0.0 }
+    if at < 0.0 { at += len }
+    let (lo, hi) = if back {
+        if at < 0.0 { return none }
+        (0u64, std.f64.min(at, len - 1.0).to_u64() + 1)
+    } else { (if at < 0.0 { 0 } else if at >= len { return none } else { at.to_u64() }, len.to_u64()) }
+    let found = hi
+    if T_SIZE[t.to_u64()] == 1 {
+        let least = if t == 0 { -128.0 } else { 0.0 }
+        if !(x >= least && x <= least + 255.0) || std.f64.trunc(x) != x { return none }
+        found = vm.byte_at(buf, start + lo, start + hi, (x.to_i64() & 255).to_u8(), back) - start
+    } else {
+        let size = T_SIZE[t.to_u64()]
+        let k = if back { hi } else { lo }
+        loop {
+            if back {
+                if k == lo { break }
+                k -= 1
+            } else if k == hi { break }
+            let v = vm.decode(t, vm.h.load(buf, start + k * size.to_u64(), size, true))
+            if v is .Num(y) && (y == x || includes && x != x && y != y) {
+                found = k
+                break
+            }
+            if !back { k += 1 }
+        }
+    }
+    if found == hi { none } else if includes { .Bool(true) } else { .Num(found.to_f64()) }
+}
+
+/// The same bytes over and over, from the first `n` of the stretch on.
+fn Vm.repeat(mut vm: Vm, buf: u64, from: u64, to: u64, n: u64) needs { Host } {
+    let base = vm.h.base(buf)
+    let done = n
+    while from + done < to {
+        let k = std.num.min(done, to - from - done)
+        let part = Host.fetch(base + from, k)
+        Host.put(base + from + done, part)
+        done += k
+    }
+}
+
+fn paint(mut b: [u8], x: u8) { for k in 0..b.len() { b[k] = x } }
+
+fn n_TypedArray_prototype_fill(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = vm.typed_this(a.this)
+    let v = vm.arg(a, 0)
+    if o == NONE || !(v is .Num(_)) || !easy(vm.arg(a, 1)) || !easy(vm.arg(a, 2)) || is_big(vm.h.objs[o.to_u64()].a) { return vm.typed_steps(mut p, a, "fill")? }
+    let i = o.to_u64()
+    let n = vm.h.rest[i].num.to_u64()
+    let from = vm.clamp(mut p, vm.arg(a, 1), n, 0)?
+    let to = vm.clamp(mut p, vm.arg(a, 2), n, n)?
+    if from >= to { return a.this }
+    let t = vm.h.objs[i].a
+    let (buf, start, size) = (vm.buffer_of(o), vm.h.start(i), T_SIZE[t.to_u64()])
+    let e = encode(t, if v is .Num(x) { x } else { 0.0 })
+    let (x, y) = (start + from * size.to_u64(), start + to * size.to_u64())
+    if vm.h.far[buf] == 0 && (size == 1 || e == 0) {
+        paint(mut vm.h.buffers[buf][x..y], (e & 255).to_u8())
+        return a.this
+    }
+    for k in from..std.num.min(to, from + 8) { vm.h.store(buf, start + k * size.to_u64(), size, true, e) }
+    vm.repeat(buf, x, y, 8 * size.to_u64())
+    a.this
+}
+
+fn n_TypedArray_prototype_subarray(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = vm.typed_this(a.this)
+    let kin = if o == NONE || !easy(vm.arg(a, 0)) || !easy(vm.arg(a, 1)) { NONE } else { vm.typed_kin(o) }
+    let i = o.to_u64()
+    if kin == NONE || vm.h.rest[i].elems.len() > 1 { return vm.typed_steps(mut p, a, "subarray")? }
+    let n = vm.h.rest[i].num.to_u64()
+    let from = vm.clamp(mut p, vm.arg(a, 0), n, 0)?
+    let to = std.num.max(vm.clamp(mut p, vm.arg(a, 1), n, n)?, from)
+    let (t, b, start) = (vm.h.objs[i].a, vm.h.rest[i].elems[0], vm.h.start(i))
+    if b is .Obj(q) { vm.h.objs[q.to_u64()].flags |= F_CLASS }
+    let r = vm.h.obj(.Typed, kin)
+    let k = r.to_u64()
+    vm.h.touch(k)
+    vm.h.rest[k].elems.truncate(0)
+    vm.h.rest[k].elems.push(b)
+    vm.h.objs[k].a = t
+    vm.h.start_at(k, start + from * T_SIZE[t.to_u64()].to_u64())
+    vm.h.rest[k].num = (to - from).to_f64()
+    .Obj(r)
+}
+
+fn n_TypedArray_prototype_slice(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = vm.typed_this(a.this)
+    let kin = if o == NONE || !easy(vm.arg(a, 0)) || !easy(vm.arg(a, 1)) { NONE } else { vm.typed_kin(o) }
+    if kin == NONE { return vm.typed_steps(mut p, a, "slice")? }
+    let i = o.to_u64()
+    let n = vm.h.rest[i].num.to_u64()
+    let from = vm.clamp(mut p, vm.arg(a, 0), n, 0)?
+    let to = std.num.max(vm.clamp(mut p, vm.arg(a, 1), n, n)?, from)
+    let t = vm.h.objs[i].a
+    let (size, start) = (T_SIZE[t.to_u64()].to_u64(), vm.h.start(i))
+    let b = vm.new_buffer(vm.protos[P_BUFFER], vm.h.bytes(vm.buffer_of(o), start + from * size, start + to * size))
+    .Obj(vm.typed_on(t, b, kin, (to - from).to_f64()))
+}
+
+/// The bytes a list of plain numbers has as elements of type `t`; nothing if there is anything else in it.
+fn row_bytes(t: u32, from: [Value]) -> Option<Vec<u8>> {
+    let size = T_SIZE[t.to_u64()]
+    let out: Vec<u8> = Vec.with_capacity(from.len() * size.to_u64())
+    for v in from {
+        let x = if v is .Num(x) { x } else { return .None }
+        if size == 1 { out.push(if x >= 0.0 && x < 256.0 && t != 2 { x.to_u8() } else { (encode(t, x) & 255).to_u8() }) } else {
+            let e = encode(t, x)
+            if size == 2 { out.push_u16_le((e & 0xffff).to_u16()) } else if size == 4 { out.push_u32_le((e & 0xffff_ffff).to_u32()) } else { out.push_u64_le(e) }
+        }
+    }
+    .Some(out)
+}
+
+fn n_TypedArray_prototype_set(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let t = vm.typed_this(a.this)
+    let at = if vm.arg(a, 1) is .Undef { 0.0 } else if vm.arg(a, 1) is .Num(x) && x >= 0.0 && x < 4503599627370496.0 && std.f64.trunc(x) == x { x } else { -1.0 }
+    if t != NONE && at >= 0.0 && vm.arg(a, 0) is .Obj(s) {
+        let (i, k) = (t.to_u64(), s.to_u64())
+        let kind = vm.h.objs[i].a
+        let size = T_SIZE[kind.to_u64()].to_u64()
+        let to = vm.h.start(i) + at.to_u64() * size
+        // Whoever has something of their own in the way is to be asked.
+        if vm.h.objs[k].kind is .Typed && vm.h.slot_len(k) == 0 {
+            let n = vm.h.rest[k].num
+            if vm.h.objs[k].a == kind && n != 0.0 && at + n <= vm.h.rest[i].num {
+                let (x, y, from) = (vm.buffer_of(s), vm.buffer_of(t), vm.h.start(k))
+                vm.h.move_bytes(y, to, x, from, n.to_u64() * size)
+                return .Undef
+            }
+        } else if vm.h.objs[k].kind is .Array && vm.fast(s) && !is_big(kind) {
+            let n = vm.h.rest[k].elems.len()
+            if at + n.to_f64() <= vm.h.rest[i].num && row_bytes(kind, vm.h.rest[k].elems) is .Some(b) {
+                vm.h.paste(vm.buffer_of(t), to, b)
+                return .Undef
+            }
+        }
+    }
+    vm.typed_steps(mut p, a, "set")?
+}
+
+/// Copies between buffers, or within one, where both stretches are known to exist.
+pub fn Heap.move_bytes(mut h: Heap, y: u64, to: u64, x: u64, from: u64, n: u64) needs { Host } {
+    if n <= 32 && h.far[x] == 0 && h.far[y] == 0 {
+        // As two overlapping words, or one by one.
+        if n >= 8 && n <= 16 {
+            let (a, b) = (std.bytes.load_u64_le(h.buffers[x], from), std.bytes.load_u64_le(h.buffers[x], from + n - 8))
+            h.store(y, to, 8, true, a)
+            h.store(y, to + n - 8, 8, true, b)
+            return
+        }
+    }
+    if std.os.linux() { return Host.shift(h.base(y) + to, h.base(x) + from, n) }
+    let part = h.bytes(x, from, from + n)
+    h.paste(y, to, part)
+}
+
+/// Numbers in the order sorting puts them in: as they are read, minus zero first and what is no number last.
+fn f64_rank(x: u64) -> i64 {
+    if x & 0x7fff_ffff_ffff_ffff > 0x7ff0_0000_0000_0000 { return std.i64.MAX }
+    if x >> 63 != 0 { -1 - (x & 0x7fff_ffff_ffff_ffff).cast_signed() } else { x.cast_signed() }
+}
+
+fn n_TypedArray_prototype_sort(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = vm.typed_this(a.this)
+    if o == NONE || !(vm.arg(a, 0) is .Undef) || vm.h.objs[o.to_u64()].a == 11 { return vm.typed_steps(mut p, a, "sort")? }
+    let i = o.to_u64()
+    let (t, n, buf, start) = (vm.h.objs[i].a, vm.h.rest[i].num.to_u64(), vm.buffer_of(o), vm.h.start(i))
+    let size = T_SIZE[t.to_u64()]
+    let b = vm.h.bytes(buf, start, start + n * size.to_u64())
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    if size == 1 {
+        let count: [u32; 256] = [0; 256]
+        let turn: u8 = if t == 0 { 128 } else { 0 }
+        for x in b { count[(x ^ turn).to_u64()] += 1 }
+        for k in 0..256u64 { for _ in 0..count[k] { out.push(k.to_u8() ^ turn) } }
+    } else {
+        let row: Vec<i64> = Vec.with_capacity(n)
+        for k in 0..n {
+            row.push(match t {
+                3 => (std.bytes.load_u16_le(b, k * 2).to_i64() ^ 0x8000) - 0x8000
+                4 => std.bytes.load_u16_le(b, k * 2).to_i64()
+                5 => std.bytes.load_u32_le(b, k * 4).cast_signed().to_i64()
+                6 => std.bytes.load_u32_le(b, k * 4).to_i64()
+                7 => f64_rank(std.f64.to_bits(std.f32.from_bits(std.bytes.load_u32_le(b, k * 4)).to_f64()))
+                8 => f64_rank(std.bytes.load_u64_le(b, k * 8))
+                9 => std.bytes.load_u64_le(b, k * 8).cast_signed()
+                // Those without a sign as if they had one.
+                _ => (std.bytes.load_u64_le(b, k * 8) ^ 1 << 63).cast_signed()
+            })
+        }
+        row.sort()
+        for x in row {
+            let y = x.cast_unsigned()
+            if t == 7 || t == 8 { y = if x == std.i64.MAX { 0x7ff8_0000_0000_0000 } else if x < 0 { (-1 - x).cast_unsigned() | 1 << 63 } else { y } }
+            if t == 10 { y ^= 1 << 63 }
+            if size == 2 { out.push_u16_le((y & 0xffff).to_u16()) } else if t == 7 { out.push_u32_le(std.f32.to_bits(std.f64.from_bits(y).to_f32())) } else if size == 4 { out.push_u32_le((y & 0xffff_ffff).to_u32()) } else { out.push_u64_le(y) }
+        }
+    }
+    vm.h.paste(buf, start, out)
+    a.this
+}
+
+// For Node's buffers.
+
+/// `%bufCompare(a, b)`, or of parts of them: `(a, b, from, to, from, to)`.
+fn n_X_bufCompare(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if a.n == 2 && vm.arg(a, 0) is .Obj(q) && vm.arg(a, 1) is .Obj(o) {
+        let (i, k) = (q.to_u64(), o.to_u64())
+        // Those of bytes, mostly.
+        if vm.h.objs[i].kind is .Typed && vm.h.objs[k].kind is .Typed && vm.h.objs[i].a == 1 && vm.h.objs[k].a == 1 {
+            let (x, y, from, start) = (vm.buffer_of(q), vm.buffer_of(o), vm.h.start(i), vm.h.start(k))
+            let (n, m) = (vm.h.rest[i].num.to_u64(), vm.h.rest[k].num.to_u64())
+            if vm.h.far[x] == 0 && vm.h.far[y] == 0 && n >= 8 && m >= 8 {
+                // What comes first decides, as a rule.
+                let (u, w) = (std.bytes.load_u64_be(vm.h.buffers[x], from), std.bytes.load_u64_be(vm.h.buffers[y], start))
+                if u != w { return .Num(if u < w { -1.0 } else { 1.0 }) }
+            }
+        }
+    }
+    let (x, i, n) = vm.bytes_of(mut p, vm.arg(a, 0))?
+    let (y, j, m) = vm.bytes_of(mut p, vm.arg(a, 1))?
+    if a.n > 2 {
+        let (from, to) = (vm.clamp(mut p, vm.arg(a, 2), n, 0)?, vm.clamp(mut p, vm.arg(a, 3), n, n)?)
+        let (from2, to2) = (vm.clamp(mut p, vm.arg(a, 4), m, 0)?, vm.clamp(mut p, vm.arg(a, 5), m, m)?)
+        i += from
+        n = if to > from { to - from } else { 0 }
+        j += from2
+        m = if to2 > from2 { to2 - from2 } else { 0 }
+    }
+    let r = if vm.h.far[x] == 0 && vm.h.far[y] == 0 { std.bytes.cmp(vm.h.buffers[x][i..i + n], vm.h.buffers[y][j..j + m]) } else { std.bytes.cmp(vm.h.bytes(x, i, i + n), vm.h.bytes(y, j, j + m)) }
+    .Num(match r {
+        .Less => -1.0
+        .Equal => 0.0
+        .Greater => 1.0
+    })
+}
+
+/// `%bufCopy(target, at, source, from, n)`: the caller has seen to it that it fits; what does not is left out.
+fn n_X_bufCopy(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (y, j, m) = vm.bytes_of(mut p, vm.arg(a, 0))?
+    let (x, i, n) = vm.bytes_of(mut p, vm.arg(a, 2))?
+    let (at, from) = (vm.clamp(mut p, vm.arg(a, 1), m, 0)?, vm.clamp(mut p, vm.arg(a, 3), n, 0)?)
+    let count = std.num.min(vm.clamp(mut p, vm.arg(a, 4), n - from, n - from)?, m - at)
+    if count != 0 { vm.h.move_bytes(y, j + at, x, i + from, count) }
+    .Num(count.to_f64())
+}
+
+/// Where the bytes of a Uint8Array are, as `bytes_of`; the first is NO_BYTES for anything else.
+@inline
+fn Vm.plain_bytes(vm: Vm, v: Value) -> (u64, u64, u64) {
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Typed && vm.h.objs[o.to_u64()].a == 1 && vm.h.rest[o.to_u64()].elems[0] is .Obj(b) {
+        return (vm.h.objs[b.to_u64()].a.to_u64(), vm.h.start(o.to_u64()), vm.h.rest[o.to_u64()].num.to_u64())
+    }
+    (NO_BYTES, 0, 0)
+}
+
+const NO_BYTES: u64 = 0xffff_ffff_ffff
+
+/// Whether it inherits right from the second, which is Buffer.prototype; undefined for that asks nothing.
+@inline
+fn Vm.is_under(vm: Vm, v: Value, proto: Value) -> bool {
+    if proto is .Obj(p) && v is .Obj(o) { vm.h.proto(o) == p } else { proto is .Undef }
+}
+
+/// A place to begin at: `none` if nothing was said, NO_BYTES if it is no small whole number.
+@inline
+fn Vm.whole_or(vm: Vm, v: Value, none: u64) -> u64 {
+    match v {
+        .Undef => none
+        .Num(x) => if x >= 0.0 && x < 1e12 && x == x.to_u64().to_f64() { x.to_u64() } else { NO_BYTES }
+        _ => NO_BYTES
+    }
+}
+
+/// `%bufTake(from, to, at, start, end)`: `Buffer.prototype.copy` when all is as it should be, else undefined.
+fn n_X_bufTake(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (x, i, n) = vm.plain_bytes(vm.arg(a, 0))
+    let (y, j, m) = vm.plain_bytes(vm.arg(a, 1))
+    let (at, from, to) = (vm.whole_or(vm.arg(a, 2), 0), vm.whole_or(vm.arg(a, 3), 0), vm.whole_or(vm.arg(a, 4), n))
+    if x == NO_BYTES || y == NO_BYTES || at == NO_BYTES || to == NO_BYTES || from > n { return .Undef }
+    let count = if from < std.num.min(to, n) && at < m { std.num.min(std.num.min(to, n) - from, m - at) } else { 0 }
+    if count != 0 { vm.h.move_bytes(y, j + at, x, i + from, count) }
+    .Num(count.to_f64())
+}
+
+/// `%bufSeek(bytes, text, from, under)`: where a text of ASCII begins, or a number that is one byte; undefined when it is not that simple.
+fn n_X_bufSeek(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (k, at, n) = vm.plain_bytes(vm.arg(a, 0))
+    let from = vm.whole_or(vm.arg(a, 2), 0)
+    if k == NO_BYTES || from == NO_BYTES || vm.h.far[k] != 0 || !vm.is_under(vm.arg(a, 0), vm.arg(a, 3)) { return .Undef }
+    match vm.arg(a, 1) {
+        .Str(s) => {
+            vm.h.flat(s)
+            let i = s.to_u64()
+            let m = vm.h.texts[i].len.to_u64()
+            if vm.h.texts[i].is_wide || m == 0 { return .Undef }
+            if from + m > n { return .Num(-1.0) }
+            let to = at + n
+            let r = std.bytes.find(vm.h.buffers[k], at + from, to, std.bytes.of_str(vm.h.texts[i].ascii))
+            .Num(if r == to { -1.0 } else { (r - at).to_f64() })
+        }
+        .Num(x) => {
+            if !(x >= 0.0 && x < 256.0 && x == x.to_u64().to_f64()) { return .Undef }
+            if from >= n { return .Num(-1.0) }
+            let one: [u8; 1] = [x.to_u8()]
+            let to = at + n
+            let r = std.bytes.find(vm.h.buffers[k], at + from, to, one)
+            .Num(if r == to { -1.0 } else { (r - at).to_f64() })
+        }
+        _ => .Undef
+    }
+}
+
+/// `%bufSay(bytes, start, end, under, encoding)`: the text of bytes that are all ASCII, which is the same in nearly every encoding, or in
+/// hex, base64 or Latin-1 of any; else undefined.
+fn n_X_bufSay(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (k, at, n) = vm.plain_bytes(vm.arg(a, 0))
+    let (from, to) = (vm.whole_or(vm.arg(a, 1), 0), vm.whole_or(vm.arg(a, 2), n))
+    if k == NO_BYTES || from == NO_BYTES || to == NO_BYTES || vm.h.far[k] != 0 || n > 100000000 || !vm.is_under(vm.arg(a, 0), vm.arg(a, 3)) { return .Undef }
+    to = std.num.min(to, n)
+    if to <= from { return vm.s("") }
+    if vm.arg(a, 4) is .Num(e) {
+        vm.h.debt += (to - from) * 2
+        let b = vm.h.buffers[k][at + from..at + to].to_vec()
+        return vm.decode_text(b, e.to_u32())
+    }
+    if !is_ascii(vm.h.buffers[k][at + from..at + to]) { return .Undef }
+    let s = (std.bytes.to_str_ascii(vm.h.buffers[k][at + from..at + to]) ?? "").clone()
+    vm.h.debt += s.len()
+    .Str(vm.h.ascii(s))
+}
+
+/// `%bufPut(bytes, text, at, under)`: writes a text of ASCII from there on, as far as there is room, and says how many; else undefined.
+fn n_X_bufPut(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (k, i, n) = vm.plain_bytes(vm.arg(a, 0))
+    let at = vm.whole_or(vm.arg(a, 2), 0)
+    let s = if vm.arg(a, 1) is .Str(s) { s } else { return .Undef }
+    if k == NO_BYTES || at > n || vm.h.far[k] != 0 || !vm.is_under(vm.arg(a, 0), vm.arg(a, 3)) { return .Undef }
+    vm.h.flat(s)
+    if vm.h.texts[s.to_u64()].is_wide { return .Undef }
+    let len = std.num.min(vm.h.texts[s.to_u64()].len.to_u64(), n - at)
+    if len > 24 { Host.put(Host.address(vm.h.buffers[k]) + i + at, std.bytes.of_str(vm.h.texts[s.to_u64()].ascii)[0..len]) } else {
+        for j in 0..len { vm.h.buffers[k][i + at + j] = vm.h.texts[s.to_u64()].ascii.byte(j) }
+    }
+    .Num(len.to_f64())
+}
+
+/// `%bufFill(view, bytes, from, to)`: over and over.
+fn n_X_bufFill(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (y, j, m) = vm.bytes_of(mut p, vm.arg(a, 0))?
+    let (x, i, n) = vm.bytes_of(mut p, vm.arg(a, 1))?
+    let (from, to) = (vm.clamp(mut p, vm.arg(a, 2), m, 0)?, vm.clamp(mut p, vm.arg(a, 3), m, m)?)
+    if from >= to || n == 0 { return .Undef }
+    let k = std.num.min(n, to - from)
+    vm.h.move_bytes(y, j + from, x, i, k)
+    vm.repeat(y, j + from, j + to, k)
+    .Undef
+}
+
+/// `%atob(text)`: the text, -2 for a wrong character, -1 for one too many.
+fn n_X_atob(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let s = vm.to_str(mut p, vm.arg(a, 0))?
+    vm.h.flat(s)
+    let i = s.to_u64()
+    if vm.h.texts[i].is_wide { return .Num(-2.0) }
+    let src: Vec<u8> = std.bytes.of_str(vm.h.texts[i].ascii).clone()
+    let some = false
+    for c in src { if c <= ' ' { some = true } }
+    if some {
+        let kept: Vec<u8> = Vec.with_capacity(src.len())
+        for c in src { if !(c == ' ' || c == '\t' || c == '\n' || c == 12 || c == '\r') { kept.push(c) } }
+        src = move kept
+    }
+    let n = src.len()
+    if n % 4 == 0 && n != 0 && src[n - 1] == '=' { n -= if src[n - 2] == '=' { 2 } else { 1 } }
+    let out: Vec<u8> = Vec.with_capacity(n * 3 / 4)
+    let (held, bits) = (0u32, 0u32)
+    for k in 0..n {
+        let c = src[k]
+        let v = if c == '-' || c == '_' { 255 } else { sextet(c) }
+        if v == 255 { return .Num(-2.0) }
+        held = (held << 6 | v.to_u32()) & 0xffffff
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push((held >> bits & 255).to_u8())
+        }
+    }
+    if n % 4 == 1 { return .Num(-1.0) }
+    vm.h.debt += out.len()
+    vm.decode_text(out, E_LATIN1)
+}
+
+/// `%btoa(text)`: -1 when there is a character in it that is no byte.
+fn n_X_btoa(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let s = vm.to_str(mut p, vm.arg(a, 0))?
+    vm.h.flat(s)
+    let i = s.to_u64()
+    if !vm.h.texts[i].is_wide { return .Str(vm.h.ascii(base64_text(std.bytes.of_str(vm.h.texts[i].ascii), false))) }
+    let b: Vec<u8> = []
+    for c in vm.h.texts[i].wide {
+        if c > 255 { return .Num(-1.0) }
+        b.push(c.to_u8())
+    }
+    .Str(vm.h.ascii(base64_text(b, false)))
+}
+
+/// Makes sure that `tags` has the strings that name each type. They stay where they are: machine code looks there itself.
+fn Vm.name_tags(mut vm: Vm) {
+    if vm.tags.len() != 0 { return }
+    for n in T_NAMES {
+        let s = vm.h.atom_str(vm.h.atoms.intern(n))
+        for k in 0..4u32 { vm.tags.push((s >> (k * 8) & 255).to_u8()) }
+    }
+}
+
+/// `%typedTag(value)`: what kind of typed array it is, if it is one.
+fn n_X_typedTag(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Typed {
+        let t = vm.h.objs[o.to_u64()].a.to_u64()
+        vm.name_tags()
+        return .Str(std.bytes.load_u32_le(vm.tags, t * 4))
+    }
+    .Undef
+}

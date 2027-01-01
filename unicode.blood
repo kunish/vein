@@ -1,0 +1,226 @@
+/// Unicode properties and normalization, unpacked from their tables when first asked for.
+namespace vein
+
+pub struct Unicode {
+    /// Where in the table each property is.
+    pub lines: Map<str, u64>
+    pub ranges: Map<str, Vec<(u32, u32)>>
+    pub canon: Map<u32, Vec<u32>>
+    pub compat: Map<u32, Vec<u32>>
+    pub pairs: Map<u64, u32>
+    pub classes: Map<u32, u32>
+    /// Letters that regular expressions take for each other without regard to case, each with every other: as units, and as characters.
+    pub alike: Vec<(u32, u32)>
+    pub alike_u: Vec<(u32, u32)>
+}
+
+pub fn Unicode.new() -> Unicode { Unicode { lines: Map.new(), ranges: Map.new(), canon: Map.new(), compat: Map.new(), pairs: Map.new(), classes: Map.new(), alike: [], alike_u: [] } }
+
+fn base36(s: str) -> u32 {
+    let v: u32 = 0
+    for c in std.bytes.of_str(s) { v = v * 36 + (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u32() }
+    v
+}
+
+const LONG: [(str, str); 41] = [
+    ("Letter", "L"), ("Cased_Letter", "LC"), ("Uppercase_Letter", "Lu"), ("Lowercase_Letter", "Ll"), ("Titlecase_Letter", "Lt"), ("Modifier_Letter", "Lm"), ("Other_Letter", "Lo"), ("Mark", "M")
+    ("Combining_Mark", "M"), ("Nonspacing_Mark", "Mn"), ("Spacing_Mark", "Mc"), ("Enclosing_Mark", "Me"), ("Number", "N"), ("Decimal_Number", "Nd"), ("digit", "Nd"), ("Letter_Number", "Nl")
+    ("Other_Number", "No"), ("Punctuation", "P"), ("punct", "P"), ("Connector_Punctuation", "Pc"), ("Dash_Punctuation", "Pd"), ("Open_Punctuation", "Ps"), ("Close_Punctuation", "Pe"), ("Initial_Punctuation", "Pi")
+    ("Final_Punctuation", "Pf"), ("Other_Punctuation", "Po"), ("Symbol", "S"), ("Math_Symbol", "Sm"), ("Currency_Symbol", "Sc"), ("Modifier_Symbol", "Sk"), ("Other_Symbol", "So"), ("Separator", "Z")
+    ("Space_Separator", "Zs"), ("Line_Separator", "Zl"), ("Paragraph_Separator", "Zp"), ("Other", "C"), ("Control", "Cc"), ("cntrl", "Cc"), ("Format", "Cf"), ("Unassigned", "Cn"), ("Surrogate", "Cs")
+]
+
+
+/// The ranges `\p{name}` or `\p{name=value}` stands for.
+pub fn Unicode.lookup(mut u: Unicode, name: str, value: str) -> Option<Vec<(u32, u32)>> {
+    let key = name.clone()
+    if value != "" {
+        if name == "Script" || name == "sc" { key = "sc=$value" } else if name == "Script_Extensions" || name == "scx" { key = "scx=$value" } else if name == "General_Category" || name == "gc" { key = value.clone() } else { return .None }
+    } else {
+        if name == "Any" { return .Some([(0u32, 0x110000u32)]) }
+        if name == "ASCII" { return .Some([(0u32, 128u32)]) }
+        if name == "Assigned" { return .Some(invert(u.lookup("Cn", "") ?? [])) }
+        if key.contains("=") { return .None }
+    }
+    for (a, b) in LONG { if a == key { key = b.clone() } }
+    let parts = if key == "LC" { "Lu Ll Lt" } else if key == "L" { "Lu Ll Lt Lm Lo" } else if key == "M" { "Mn Mc Me" } else if key == "N" { "Nd Nl No" } else if key == "P" { "Pc Pd Ps Pe Pi Pf Po" } else if key == "S" { "Sm Sc Sk So" } else if key == "Z" { "Zs Zl Zp" } else if key == "C" { "Cc Cf Co Cs Cn" } else { "" }
+    if parts != "" {
+        let out: Vec<(u32, u32)> = []
+        for w in std.text.split(parts, " ") { if u.table(w) is .Some(r) { for x in r { out.push(x) } } }
+        return .Some(tidy(move out))
+    }
+    u.table(key)
+}
+
+/// One property of the table, unpacked when it is first asked for.
+fn Unicode.table(mut u: Unicode, name: str) -> Option<Vec<(u32, u32)>> {
+    if u.ranges.lookup(name) is .Some(r) { return .Some(r.clone()) }
+    let all = std.bytes.of_str(UNICODE)
+    if u.lines.len() == 0 {
+        let at: u64 = 0
+        while at < all.len() {
+            let i = at
+            while all[i] != ' ' { i += 1 }
+            for n in std.text.split(UNICODE[at..i].clone(), "/") { u.lines.insert(n.clone(), i) }
+            while i < all.len() && all[i] != '\n' { i += 1 }
+            at = i + 1
+        }
+    }
+    let i = if u.lines.lookup(name) is .Some(i) { i } else { return .None }
+    let end = i
+    while end < all.len() && all[end] != '\n' { end += 1 }
+    let (at, on, from): (u32, bool, u32) = (0, false, 0)
+    let list: Vec<(u32, u32)> = []
+    for w in std.text.split(UNICODE[i + 1..end].clone(), " ") {
+        at += base36(w)
+        if on { list.push((from, at)) } else { from = at }
+        on = !on
+    }
+    u.ranges.insert(name.clone(), list.clone())
+    .Some(move list)
+}
+
+/// Whether a character has a property.
+pub fn Unicode.has(mut u: Unicode, name: str, c: u32) -> bool {
+    if u.ranges.lookup(name) is .None { let _ = u.table(name) }
+    if u.ranges.lookup(name) is .Some(r) {
+        let (lo, hi) = (0u64, r.len())
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if r[mid].1 <= c { lo = mid + 1 } else { hi = mid }
+        }
+        return lo < r.len() && r[lo].0 <= c
+    }
+    false
+}
+
+/// Sorted, without overlaps.
+pub fn tidy(move r: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    r.sort_by(|a, b| a.0.cmp(b.0))
+    let out: Vec<(u32, u32)> = []
+    for (a, b) in r {
+        let n = out.len()
+        if n != 0 && a <= out[n - 1].1 { if b > out[n - 1].1 { out[n - 1].1 = b } } else if a < b { out.push((a, b)) }
+    }
+    out
+}
+
+pub fn invert(r: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let at: u32 = 0
+    for (a, b) in r {
+        if a > at { out.push((at, a)) }
+        at = b
+    }
+    if at < 0x110000 { out.push((at, 0x110000)) }
+    out
+}
+
+fn Unicode.load_forms(mut u: Unicode) {
+    if u.classes.len() != 0 { return }
+    for line in std.text.split(CLASSES, "\n") {
+        let w = std.text.split(line, " ")
+        u.classes.insert(base36(w[0]), base36(w[1]))
+    }
+    for line in std.text.split(CANON, "\n") {
+        let w: Vec<u32> = []
+        let bar = false
+        for x in std.text.split(line, " ") { if x == "!" { bar = true } else { w.push(base36(x)) } }
+        let to: Vec<u32> = []
+        for i in 1..w.len() { to.push(w[i]) }
+        if !bar { u.pairs.insert(to[0].to_u64() << 32 | to[1].to_u64(), w[0]) }
+        u.canon.insert(w[0], move to)
+    }
+    for line in std.text.split(COMPAT, "\n") {
+        let w: Vec<u32> = []
+        for x in std.text.split(line, " ") { w.push(base36(x)) }
+        let to: Vec<u32> = []
+        for i in 1..w.len() { to.push(w[i]) }
+        u.compat.insert(w[0], move to)
+    }
+}
+
+fn Unicode.take_apart(u: Unicode, mut out: Vec<u32>, c: u32, compat: bool) {
+    if c < 0xa0 { return out.push(c) }
+    if c >= 0xac00 && c < 0xd7a4 {
+        let s = c - 0xac00
+        out.push(0x1100 + s / 588)
+        out.push(0x1161 + s % 588 / 28)
+        if s % 28 != 0 { out.push(0x11a7 + s % 28) }
+        return
+    }
+    if u.canon.lookup(c) is .Some(to) {
+        for x in to { u.take_apart(mut out, x, compat) }
+        return
+    }
+    if compat && u.compat.lookup(c) is .Some(to) {
+        for x in to { u.take_apart(mut out, x, compat) }
+        return
+    }
+    out.push(c)
+}
+
+pub fn Unicode.normalize(mut u: Unicode, w: [u16], join: bool, compat: bool) -> Vec<u16> {
+    u.load_forms()
+    let c: Vec<u32> = []
+    let i: u64 = 0
+    while i < w.len() {
+        let (x, n) = point_at(w, i)
+        u.take_apart(mut c, x, compat)
+        i += n
+    }
+    // Marks after a letter go in order of their class, keeping ties as they were.
+    let k: Vec<u32> = []
+    for x in c { k.push(if x < 0x300 { 0 } else { u.classes.lookup(x) ?? 0 }) }
+    for a in 1..std.num.max(1u64, c.len()) {
+        let b = a
+        while b > 0 && k[b] != 0 && k[b - 1] > k[b] {
+            let (x, y) = (c[b], k[b])
+            c[b] = c[b - 1]
+            k[b] = k[b - 1]
+            c[b - 1] = x
+            k[b - 1] = y
+            b -= 1
+        }
+    }
+    let out: Vec<u16> = []
+    if !join {
+        for x in c { push_units(mut out, x) }
+        return out
+    }
+    let r: Vec<u32> = []
+    let (starter, last) = (NONE.to_u64(), 0u32)
+    for a in 0..c.len() {
+        let x = c[a]
+        if starter != NONE.to_u64() && (last < k[a] || last == 0 && r.len() == starter + 1) {
+            let s = r[starter]
+            let made = u.pairs.lookup(s.to_u64() << 32 | x.to_u64()) ?? 0
+            if s >= 0x1100 && s < 0x1113 && x >= 0x1161 && x < 0x1176 { made = 0xac00 + ((s - 0x1100) * 21 + (x - 0x1161)) * 28 }
+            if s >= 0xac00 && s < 0xd7a4 && (s - 0xac00) % 28 == 0 && x > 0x11a7 && x < 0x11c3 { made = s + x - 0x11a7 }
+            if made != 0 {
+                r[starter] = made
+                continue
+            }
+        }
+        if k[a] == 0 {
+            starter = r.len()
+            last = 0
+        } else {
+            last = k[a]
+        }
+        r.push(x)
+    }
+    for x in r { push_units(mut out, x) }
+    out
+}
+
+/// The code point at a unit, and how many units it takes.
+@inline
+pub fn point_at(w: [u16], i: u64) -> (u32, u64) {
+    let c = w[i].to_u32()
+    if c >= 0xd800 && c < 0xdc00 && i + 1 < w.len() {
+        let d = w[i + 1].to_u32()
+        if d >= 0xdc00 && d < 0xe000 { return (0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00), 2) }
+    }
+    (c, 1)
+}

@@ -1,0 +1,71 @@
+/// Atoms: every property name and symbol is a small number, so keys compare in one step.
+namespace vein
+
+pub const NO_INDEX: u32 = 0xffff_ffff
+
+@derive(Copy, Eq)
+/// `Private` names belong to a class, `Own` ones to the program that runs the machine: those are found in an object itself, nowhere up the chain.
+pub enum AtomKind { Text, Symbol, Private, Own }
+
+pub struct Atoms {
+    pub names: Vec<str>
+    pub kinds: Vec<AtomKind>
+    /// The array index an atom spells ("12" is 12), or NO_INDEX.
+    pub index: Vec<u32>
+    /// A bit for each of them from 1024 on, by its last twelve bits: where there is none, no name is that number.
+    pub great: Vec<u64>
+    map: Map<str, u32>
+}
+
+pub fn Atoms.new() -> Atoms {
+    let a = Atoms { names: [], kinds: [], index: [], great: Vec.filled(64, 0u64), map: Map.new() }
+    for name in fixed_atoms() {
+        if a.names.len() >= FIRST_SYM.to_u64() { let _ = a.symbol(name) } else { let _ = a.intern(name) }
+    }
+    a
+}
+
+pub fn Atoms.intern(mut a: Atoms, s: str) -> u32 {
+    if a.map.lookup(s) is .Some(id) { return id }
+    let id = a.names.len().to_u32()
+    a.names.push(s.clone())
+    a.kinds.push(.Text)
+    let n = index_of_text(s)
+    if n != NO_INDEX && n >= 1024 { a.great[(n >> 6 & 63).to_u64()] |= 1 << (n & 63).to_u64() }
+    a.index.push(n)
+    a.map.insert(s.clone(), id)
+    id
+}
+
+/// Whether a name may be that number.
+@inline
+pub fn Atoms.may_know(a: Atoms, n: u64) -> bool { n < 1024 || a.great[n >> 6 & 63] >> (n & 63) & 1 != 0 }
+
+pub fn Atoms.knows(a: Atoms, s: str) -> bool { !(a.map.lookup(s) is .None) }
+
+pub fn Atoms.symbol(mut a: Atoms, description: str) -> u32 { a.unique(description, .Symbol) }
+
+pub fn Atoms.unique(mut a: Atoms, description: str, kind: AtomKind) -> u32 {
+    let id = a.names.len().to_u32()
+    a.names.push(description.clone())
+    a.kinds.push(kind)
+    a.index.push(NO_INDEX)
+    id
+}
+
+/// Reads a canonical array index: no sign, no leading zero, below 2^32 - 1.
+priv fn index_of_text(s: str) -> u32 {
+    let n = s.len()
+    if n == 0 || n > 10 { return NO_INDEX }
+    if s.byte(0) == '0' { return if n == 1 { 0 } else { NO_INDEX } }
+    let v: u64 = 0
+    for i in 0..n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return NO_INDEX }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    if v >= NO_INDEX.to_u64() { NO_INDEX } else { v.to_u32() }
+}
+
+/// Stands in while the real table is lent out.
+pub fn Atoms.empty() -> Atoms { Atoms { names: [], kinds: [], index: [], great: Vec.filled(64, 0u64), map: Map.new() } }

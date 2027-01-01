@@ -1,0 +1,916 @@
+/// The functions of a WebAssembly module: checks one and turns its stack code into instructions that name the
+/// slots of a frame. A frame has the locals first, then a slot for each place on the stack. What `local.get` and
+/// constants put on the stack stays where it is until something needs it in its place.
+///
+/// Numbers of instructions: those of WebAssembly itself where one does the same (`a` gets what comes of `b` and `c`;
+/// loads and stores have the offset in `c`), 0x100 more when `c` is a constant, 0x200 more for a jump by `c` when the
+/// comparison of `a` and `b` holds, 0x300 more for that with a constant `b`; the rest are the `X_` below.
+namespace vein
+
+pub const X_MOV: u32 = 0x400
+pub const X_K: u32 = 0x401
+pub const X_JMP: u32 = 0x402
+pub const X_JNZ: u32 = 0x403
+pub const X_JZ: u32 = 0x404
+pub const X_RET: u32 = 0x405
+pub const X_RET1: u32 = 0x406
+pub const X_RETN: u32 = 0x407
+pub const X_CALL: u32 = 0x408
+pub const X_CALLI: u32 = 0x409
+pub const X_EXT: u32 = 0x40a
+pub const X_GGET: u32 = 0x40b
+pub const X_GSET: u32 = 0x40c
+pub const X_SELECT: u32 = 0x40d
+pub const X_TABLE: u32 = 0x40e
+pub const X_TRAP: u32 = 0x40f
+pub const X_MSIZE: u32 = 0x410
+pub const X_MGROW: u32 = 0x411
+pub const X_TGET: u32 = 0x412
+pub const X_TSET: u32 = 0x413
+pub const X_TSIZE: u32 = 0x414
+pub const X_FREF: u32 = 0x415
+/// All that is rare: `a` where the operands stand, `b` and `c` what the instruction says. 0x500 + the number after 0xfc.
+pub const X_MISC: u32 = 0x500
+/// 0x600 + the number after 0xfe: `a` where the operands stand, `c` the offset.
+pub const X_ATOMIC: u32 = 0x600
+
+@derive(Copy)
+pub struct WIns { pub op: u32, pub a: u32, pub b: u32, pub c: u32 }
+
+pub struct WCode { pub ins: Vec<WIns>, pub slots: u32, pub locals: u32, pub places: Vec<(u32, u32)> }
+
+/// `kind`: 0 in its own slot, 1 local `v`, 2 constant `v`. `by` is the opcode it comes from.
+@derive(Copy)
+struct WOpnd { ty: u8, kind: u8, v: u64, by: u8 }
+
+/// `kind`: 0 block, 1 loop, 2 if, 3 else, 4 the function. `base` is how high the stack was without the parameters.
+struct WLabel { kind: u8, params: Vec<u8>, results: Vec<u8>, base: u64, start: u64, fixes: Vec<u64>, skip: u64, dead: bool, off: bool }
+
+struct WComp {
+    ins: Vec<WIns>
+    /// Where in the bytes what was made comes from.
+    places: Vec<(u32, u32)>
+    stack: Vec<WOpnd>
+    labels: Vec<WLabel>
+    locals: Vec<u8>
+    high: u64
+    /// Nothing is made of code that can not be reached.
+    off: bool
+    /// The last instruction with a result, and how many there were after it.
+    def_at: u64
+    def_end: u64
+    at: u64
+    op: u8
+}
+
+const NUMERIC: str = "i32.eqz i32.eq i32.ne i32.lt_s i32.lt_u i32.gt_s i32.gt_u i32.le_s i32.le_u i32.ge_s i32.ge_u i64.eqz i64.eq i64.ne i64.lt_s i64.lt_u i64.gt_s i64.gt_u i64.le_s i64.le_u i64.ge_s i64.ge_u f32.eq f32.ne f32.lt f32.gt f32.le f32.ge f64.eq f64.ne f64.lt f64.gt f64.le f64.ge i32.clz i32.ctz i32.popcnt i32.add i32.sub i32.mul i32.div_s i32.div_u i32.rem_s i32.rem_u i32.and i32.or i32.xor i32.shl i32.shr_s i32.shr_u i32.rol i32.ror i64.clz i64.ctz i64.popcnt i64.add i64.sub i64.mul i64.div_s i64.div_u i64.rem_s i64.rem_u i64.and i64.or i64.xor i64.shl i64.shr_s i64.shr_u i64.rol i64.ror f32.abs f32.neg f32.ceil f32.floor f32.trunc f32.nearest f32.sqrt f32.add f32.sub f32.mul f32.div f32.min f32.max f32.copysign f64.abs f64.neg f64.ceil f64.floor f64.trunc f64.nearest f64.sqrt f64.add f64.sub f64.mul f64.div f64.min f64.max f64.copysign i32.wrap_i64 i32.trunc_f32_s i32.trunc_f32_u i32.trunc_f64_s i32.trunc_f64_u i64.extend_i32_s i64.extend_i32_u i64.trunc_f32_s i64.trunc_f32_u i64.trunc_f64_s i64.trunc_f64_u f32.convert_i32_s f32.convert_i32_u f32.convert_i64_s f32.convert_i64_u f32.demote_f64 f64.convert_i32_s f64.convert_i32_u f64.convert_i64_s f64.convert_i64_u f64.promote_f32 i32.reinterpret_f32 i64.reinterpret_f64 f32.reinterpret_i32 f64.reinterpret_i64 i32.extend8_s i32.extend16_s i64.extend8_s i64.extend16_s i64.extend32_s"
+const MEMORY: str = "i32.load i64.load f32.load f64.load i32.load8_s i32.load8_u i32.load16_s i32.load16_u i64.load8_s i64.load8_u i64.load16_s i64.load16_u i64.load32_s i64.load32_u i32.store i64.store f32.store f64.store i32.store8 i32.store16 i64.store8 i64.store16 i64.store32 memory.size memory.grow i32.const i64.const f32.const f64.const"
+
+fn wasm_op_name(op: u8) -> str {
+    let (list, from) = if op >= 0x45 && op <= 0xc4 { (NUMERIC, 0x45u8) } else if op >= 0x28 && op <= 0x44 { (MEMORY, 0x28u8) } else {
+        return match op {
+            0x00 => "unreachable"
+            0x02 => "block"
+            0x03 => "loop"
+            0x04 => "if"
+            0x05 => "else"
+            0x0b => "end"
+            0x0c => "br"
+            0x0d => "br_if"
+            0x0e => "br_table"
+            0x0f => "return"
+            0x10 => "call"
+            0x11 => "call_indirect"
+            0x1a => "drop"
+            0x1b | 0x1c => "select"
+            0x20 => "local.get"
+            0x21 => "local.set"
+            0x22 => "local.tee"
+            0x23 => "global.get"
+            0x24 => "global.set"
+            0x25 => "table.get"
+            0x26 => "table.set"
+            0xd0 => "ref.null"
+            0xd1 => "ref.is_null"
+            0xd2 => "ref.func"
+            _ => "opcode 0x${hex2(op)}"
+        }
+    }
+    let k = 0u8
+    for w in list.split(" ") {
+        if k == op - from { return w.clone() }
+        k += 1
+    }
+    ""
+}
+
+/// What a numeric instruction takes (the type, how many) and gives.
+fn numeric(op: u8) -> (u8, u8, u8) {
+    if op == 0x45 { return (W_I32, 1, W_I32) }
+    if op <= 0x4f { return (W_I32, 2, W_I32) }
+    if op == 0x50 { return (W_I64, 1, W_I32) }
+    if op <= 0x5a { return (W_I64, 2, W_I32) }
+    if op <= 0x60 { return (W_F32, 2, W_I32) }
+    if op <= 0x66 { return (W_F64, 2, W_I32) }
+    if op <= 0x69 { return (W_I32, 1, W_I32) }
+    if op <= 0x78 { return (W_I32, 2, W_I32) }
+    if op <= 0x7b { return (W_I64, 1, W_I64) }
+    if op <= 0x8a { return (W_I64, 2, W_I64) }
+    if op <= 0x91 { return (W_F32, 1, W_F32) }
+    if op <= 0x98 { return (W_F32, 2, W_F32) }
+    if op <= 0x9f { return (W_F64, 1, W_F64) }
+    if op <= 0xa6 { return (W_F64, 2, W_F64) }
+    match op {
+        0xa7 => (W_I64, 1, W_I32)
+        0xa8 | 0xa9 | 0xbc => (W_F32, 1, W_I32)
+        0xaa | 0xab => (W_F64, 1, W_I32)
+        0xac | 0xad => (W_I32, 1, W_I64)
+        0xae | 0xaf => (W_F32, 1, W_I64)
+        0xb0 | 0xb1 | 0xbd => (W_F64, 1, W_I64)
+        0xb2 | 0xb3 | 0xbe => (W_I32, 1, W_F32)
+        0xb4 | 0xb5 => (W_I64, 1, W_F32)
+        0xb6 => (W_F64, 1, W_F32)
+        0xb7 | 0xb8 => (W_I32, 1, W_F64)
+        0xb9 | 0xba | 0xbf => (W_I64, 1, W_F64)
+        0xbb => (W_F32, 1, W_F64)
+        0xc0 | 0xc1 => (W_I32, 1, W_I32)
+        _ => (W_I64, 1, W_I64)
+    }
+}
+
+/// Whether there is a form with a constant on the right.
+fn takes_constant(op: u8) -> bool {
+    op >= 0x46 && op <= 0x4f || op >= 0x51 && op <= 0x5a || op >= 0x6a && op <= 0x6c || op >= 0x71 && op <= 0x76 || op >= 0x7c && op <= 0x7e || op >= 0x83 && op <= 0x88
+}
+
+/// The comparison that holds when this one does not.
+fn opposite(op: u32) -> u32 {
+    let base = op & 0xf00
+    base | match op & 0xff {
+        0x46 => 0x47
+        0x47 => 0x46
+        0x48 => 0x4e
+        0x4e => 0x48
+        0x49 => 0x4f
+        0x4f => 0x49
+        0x4a => 0x4c
+        0x4c => 0x4a
+        0x4b => 0x4d
+        _ => 0x4b
+    }
+}
+
+fn WComp.bad<T>(c: WComp, msg: str) -> T fails { WBad } { fail WBad { msg: msg.clone(), at: c.at } }
+
+fn WComp.emit(mut c: WComp, op: u32, a: u32, b: u32, d: u32) {
+    if c.off { return }
+    c.places.push((c.ins.len().to_u32(), c.at.to_u32()))
+    c.ins.push(WIns { op, a, b, c: d })
+}
+
+/// The same, for one that leaves something in `a`.
+fn WComp.define(mut c: WComp, op: u32, a: u32, b: u32, d: u32) {
+    if c.off { return }
+    c.def_at = c.ins.len()
+    c.emit(op, a, b, d)
+    c.def_end = c.ins.len()
+}
+
+fn WComp.slot(c: WComp, pos: u64) -> u32 { (c.locals.len() + pos).to_u32() }
+
+fn WComp.push(mut c: WComp, o: WOpnd) {
+    c.stack.push(o)
+    if c.stack.len() > c.high { c.high = c.stack.len() }
+}
+
+/// A result in its own slot, which is told.
+fn WComp.made(mut c: WComp, ty: u8) -> u32 {
+    let s = c.slot(c.stack.len())
+    c.push(WOpnd { ty, kind: 0, v: 0, by: c.op })
+    s
+}
+
+/// Takes the top of the stack; `k` is which operand of the instruction it is.
+fn WComp.pop(mut c: WComp, want: u8, k: u64, need: u64) -> WOpnd fails { WBad } {
+    let n = c.labels.len() - 1
+    if c.stack.len() <= c.labels[n].base {
+        if c.labels[n].dead { return WOpnd { ty: want, kind: 0, v: 0, by: 0 } }
+        return c.bad("not enough arguments on the stack for ${wasm_op_name(c.op)} (need $need, got $k)")?
+    }
+    let o = c.stack.pop() ?? WOpnd { ty: W_ANY, kind: 0, v: 0, by: 0 }
+    if want != W_ANY && o.ty != W_ANY && o.ty != want { return c.bad("${wasm_op_name(c.op)}[$k] expected type ${wasm_type_name(want)}, found ${wasm_op_name(o.by)} of type ${wasm_type_name(o.ty)}")? }
+    o
+}
+
+/// Where the operand that was (or is) at place `pos` can be read.
+fn WComp.read(mut c: WComp, o: WOpnd, pos: u64) -> u32 {
+    if o.kind == 1 { return o.v.to_u32() }
+    let s = c.slot(pos)
+    if o.kind == 2 {
+        c.emit(X_K, s, (o.v & 0xffff_ffff).to_u32(), (o.v >> 32).to_u32())
+        if pos + 1 > c.high { c.high = pos + 1 }
+    }
+    s
+}
+
+/// Puts what is at `pos` into slot `to`.
+fn WComp.move_to(mut c: WComp, pos: u64, to: u32) {
+    let o = c.stack[pos]
+    if o.kind == 2 { return c.emit(X_K, to, (o.v & 0xffff_ffff).to_u32(), (o.v >> 32).to_u32()) }
+    let from = if o.kind == 1 { o.v.to_u32() } else { c.slot(pos) }
+    if from != to { c.emit(X_MOV, to, from, 0) }
+}
+
+/// Everything from `pos` up into its own slot.
+fn WComp.settle(mut c: WComp, from: u64) {
+    for pos in from..c.stack.len() {
+        if c.stack[pos].kind != 0 {
+            c.move_to(pos, c.slot(pos))
+            c.stack[pos].kind = 0
+        }
+    }
+}
+
+/// Before local `x` changes: whoever still reads it gets a copy.
+fn WComp.spare(mut c: WComp, x: u64) {
+    let pos = c.stack.len()
+    while pos > 0 {
+        pos -= 1
+        if c.stack[pos].kind == 1 && c.stack[pos].v == x {
+            c.move_to(pos, c.slot(pos))
+            c.stack[pos].kind = 0
+        }
+    }
+}
+
+fn WComp.assign(mut c: WComp, x: u64, o: WOpnd, pos: u64) {
+    if o.kind == 1 && o.v == x { return }
+    c.spare(x)
+    if c.off { return }
+    if o.kind == 2 { return c.define(X_K, x.to_u32(), (o.v & 0xffff_ffff).to_u32(), (o.v >> 32).to_u32()) }
+    if o.kind == 0 && c.def_end == c.ins.len() && c.def_end != 0 && c.ins[c.def_at].a == c.slot(pos) {
+        c.ins[c.def_at].a = x.to_u32()
+        c.def_end = 0
+        return
+    }
+    let from = if o.kind == 1 { o.v.to_u32() } else { c.slot(pos) }
+    c.emit(X_MOV, x.to_u32(), from, 0)
+}
+
+/// The jump for a condition that was just taken off the stack; `yes` when it is to be made if that holds.
+fn WComp.condition(mut c: WComp, o: WOpnd, yes: bool) -> WIns {
+    let pos = c.stack.len()
+    if !c.off && o.kind == 0 && c.def_end == c.ins.len() && c.def_end != 0 && c.def_at + 1 == c.def_end && c.ins[c.def_at].a == c.slot(pos) {
+        let last = c.ins[c.def_at]
+        if last.op == 0x45 {
+            c.drop_last()
+            return WIns { op: if yes { X_JZ } else { X_JNZ }, a: last.b, b: 0, c: 0 }
+        }
+        if last.op >= 0x46 && last.op <= 0x4f || last.op >= 0x146 && last.op <= 0x14f {
+            c.drop_last()
+            let op = last.op + 0x200
+            return WIns { op: if yes { op } else { opposite(op) }, a: last.b, b: last.c, c: 0 }
+        }
+    }
+    let s = c.read(o, pos)
+    WIns { op: if yes { X_JNZ } else { X_JZ }, a: s, b: 0, c: 0 }
+}
+
+fn WComp.drop_last(mut c: WComp) {
+    let _ = try c.ins.pop()
+    let _ = try c.places.pop()
+    c.def_end = 0
+}
+
+/// What a jump to a label brings along.
+fn WComp.arity(c: WComp, l: u64) -> Vec<u8> { if c.labels[l].kind == 1 { c.labels[l].params.clone() } else { c.labels[l].results.clone() } }
+
+/// Checks the values a jump to label `l` needs and leaves them on the stack.
+fn WComp.check_top(mut c: WComp, want: Vec<u8>) fails { WBad } {
+    let n = c.labels.len() - 1
+    let have = c.stack.len() - c.labels[n].base
+    for k in 0..want.len() {
+        if k >= have {
+            if c.labels[n].dead { return }
+            return c.bad("expected ${want.len()} elements on the stack for ${if c.op == 0x0b || c.op == 0x05 { "fallthru" } else if c.op == 0x0f { "return" } else { "branch" }}, found $have")?
+        }
+        let o = c.stack[c.stack.len() - 1 - k]
+        let t = want[want.len() - 1 - k]
+        if o.ty != W_ANY && o.ty != t { return c.bad("type error in ${if c.op == 0x0b || c.op == 0x05 { "fallthru" } else if c.op == 0x0f { "return" } else { "branch" }}[${want.len() - 1 - k}] (expected ${wasm_type_name(t)}, got ${wasm_type_name(o.ty)})")? }
+    }
+}
+
+/// Whether the values for label `l` already are where it wants them.
+fn WComp.in_place(c: WComp, l: u64, n: u64) -> bool {
+    if n == 0 { return true }
+    if c.stack.len() < n { return true }
+    if c.stack.len() - n != c.labels[l].base { return false }
+    for k in c.stack.len() - n..c.stack.len() { if c.stack[k].kind != 0 { return false } }
+    true
+}
+
+fn WComp.leave(mut c: WComp, n: u64) {
+    if c.off { return }
+    if n == 0 { return c.emit(X_RET, 0, 0, 0) }
+    let from = c.stack.len() - n
+    if n == 1 {
+        let s = c.read(c.stack[from], from)
+        return c.emit(X_RET1, s, 0, 0)
+    }
+    for k in 0..n { if c.stack[from + k].kind != 0 { c.move_to(from + k, c.slot(from + k)) } }
+    c.emit(X_RETN, c.slot(from), n.to_u32(), 0)
+}
+
+/// A jump to label `l`, always or (with `how`) on a condition; the values it needs are in place.
+fn WComp.jump(mut c: WComp, l: u64, how: WIns) {
+    if c.off { return }
+    // A jump back is known by its offset being below 0.
+    if c.labels[l].kind == 1 && c.labels[l].start == c.ins.len() { c.emit(X_MOV, 0, 0, 0) }
+    let here = c.ins.len()
+    if c.labels[l].kind == 1 { return c.emit(how.op, how.a, how.b, (c.labels[l].start.to_i64() - here.to_i64()).to_i32().to_u32()) }
+    c.labels[l].fixes.push(here)
+    c.emit(how.op, how.a, how.b, 0)
+}
+
+/// Goes to label `l` for good, with its values.
+fn WComp.go(mut c: WComp, l: u64) {
+    if c.off { return }
+    let n = c.arity(l).len()
+    if l == 0 { return c.leave(n) }
+    let base = c.labels[l].base
+    let from = c.stack.len() - n
+    for k in 0..n { c.move_to(from + k, c.slot(base + k)) }
+    c.jump(l, WIns { op: X_JMP, a: 0, b: 0, c: 0 })
+}
+
+fn WComp.fix(mut c: WComp, at: u64) {
+    c.ins[at].c = (c.ins.len() - at).to_u32()
+    c.def_end = 0
+}
+
+/// Nothing after this can be reached.
+fn WComp.stop(mut c: WComp) {
+    let n = c.labels.len() - 1
+    c.stack.truncate(c.labels[n].base)
+    c.labels[n].dead = true
+    c.off = true
+}
+
+fn WComp.enter(mut c: WComp, kind: u8, sig: WSig, skip: u64) {
+    let base = c.stack.len() - sig.params.len()
+    c.labels.push(WLabel { kind, params: sig.params.clone(), results: sig.results.clone(), base, start: c.ins.len(), fixes: [], skip, dead: false, off: c.off })
+    c.def_end = 0
+}
+
+/// The parameters of a block: checked, and in the slots all paths expect.
+fn WComp.block_params(mut c: WComp, sig: WSig) fails { WBad } {
+    let n = sig.params.len()
+    let l = c.labels.len() - 1
+    let missing: Vec<WOpnd> = []
+    for k in 0..n {
+        let o = c.pop(sig.params[n - 1 - k], n - 1 - k, n)?
+        if o.ty == W_ANY || c.stack.len() < c.labels[l].base { o.ty = sig.params[n - 1 - k] }
+        missing.push(o)
+    }
+    for i in 0..n {
+        let o = missing[n - 1 - i]
+        c.push(WOpnd { ty: if o.ty == W_ANY { W_I32 } else { o.ty }, kind: o.kind, v: o.v, by: o.by })
+    }
+    c.settle(0)
+}
+
+/// Makes code of the module's own function `k`.
+pub fn wasm_compile(m: WModule, k: u64) -> WCode fails { WBad } {
+    let (from, end) = m.codes[k]
+    let r = WReader { i: from, end }
+    let me = m.funcs[m.outside + k].to_u64()
+    let c = WComp { ins: [], places: [], stack: [], labels: [], locals: m.sigs[me].params.clone(), high: 0, off: false, def_at: 0, def_end: 0, at: from, op: 0 }
+    let groups = r.u(m.bytes)?
+    for _ in 0..groups {
+        c.at = r.i
+        let n = r.u(m.bytes)?.to_u64()
+        if n + c.locals.len() > 50000 { return c.bad("local count too large")? }
+        let t = r.valtype(m.bytes)?
+        for _ in 0..n { c.locals.push(t) }
+    }
+    c.labels.push(WLabel { kind: 4, params: [], results: m.sigs[me].results.clone(), base: 0, start: 0, fixes: [], skip: 0, dead: false, off: false })
+    while c.labels.len() > 0 {
+        c.at = r.i
+        if r.i >= end { return c.bad("function body must end with \"end\" opcode")? }
+        let op = r.byte(m.bytes)?
+        c.op = op
+        c.instruction(m, mut r, op)?
+    }
+    if r.i != end {
+        c.at = r.i
+        return c.bad("operators remaining after end of function")?
+    }
+    WCode { ins: c.ins.clone(), slots: (c.locals.len() + c.high + 2).to_u32(), locals: c.locals.len().to_u32(), places: c.places.clone() }
+}
+
+fn WComp.block_type(c: WComp, m: WModule, mut r: WReader) -> WSig fails { WBad } {
+    if r.i < r.end && m.bytes[r.i] == 0x40 {
+        r.i += 1
+        return WSig { params: [], results: [] }
+    }
+    if r.i < r.end && (m.bytes[r.i] & 0xc0) == 0x40 {
+        let t = r.valtype(m.bytes)?
+        return WSig { params: [], results: [t] }
+    }
+    let i = r.sleb(m.bytes, 33)?
+    if i >= m.sigs.len() { return c.bad("block type index $i is not a signature definition")? }
+    m.sigs[i].clone()
+}
+
+fn WComp.call(mut c: WComp, sig: WSig, op: u32, b: u32, d: u32, index: u32, tail: bool) fails { WBad } {
+    let n = sig.params.len()
+    for k in 0..n {
+        let pos = c.stack.len()
+        let o = c.pop(sig.params[n - 1 - k], n - 1 - k, n)?
+        if !c.off && o.kind != 0 {
+            c.stack.push(o)
+            c.move_to(pos - 1, c.slot(pos - 1))
+            let _ = try c.stack.pop()
+        }
+    }
+    let at = c.slot(c.stack.len())
+    c.emit(op, at, b, d)
+    if op == X_CALLI { c.emit(X_EXT, index, 0, 0) }
+    for t in sig.results { let _ = c.made(t) }
+    if tail {
+        let want = c.labels[0].results.clone()
+        if want != sig.results { return c.bad("return_call: tail call type error")? }
+        c.leave(want.len())
+        c.stop()
+    }
+    c.def_end = 0
+}
+
+fn WComp.memory(c: WComp, m: WModule) fails { WBad } { if m.mems.len() == 0 { return c.bad("memory index 0 exceeds number of declared memories (0)")? } }
+
+fn WComp.instruction(mut c: WComp, m: WModule, mut r: WReader, op: u8) fails { WBad } {
+    if op >= 0x45 && op <= 0xc4 {
+        let (t, n, to) = numeric(op)
+        if n == 2 {
+            let y = c.pop(t, 1, 2)?
+            let y_at = c.stack.len()
+            let x = c.pop(t, 0, 2)?
+            let x_at = c.stack.len()
+            if y.kind == 2 && takes_constant(op) && (t == W_I32 || y.v.to_i64() >= -0x8000_0000 && y.v.to_i64() <= 0x7fff_ffff) {
+                let b = c.read(x, x_at)
+                let s = c.made(to)
+                return c.define(op.to_u32() + 0x100, s, b, (y.v & 0xffff_ffff).to_u32())
+            }
+            let b = c.read(x, x_at)
+            let d = c.read(y, y_at)
+            let s = c.made(to)
+            return c.define(op.to_u32(), s, b, d)
+        }
+        let x = c.pop(t, 0, 1)?
+        let b = c.read(x, c.stack.len())
+        let s = c.made(to)
+        return c.define(op.to_u32(), s, b, 0)
+    }
+    if op >= 0x28 && op <= 0x3e {
+        c.memory(m)?
+        let size = match op {
+            0x29 | 0x2b | 0x37 | 0x39 => 3u32
+            0x28 | 0x2a | 0x34 | 0x35 | 0x36 | 0x38 | 0x3e => 2
+            0x2e | 0x2f | 0x32 | 0x33 | 0x3b | 0x3d => 1
+            _ => 0
+        }
+        let align = r.u(m.bytes)?
+        if align > size {
+            c.at += 1
+            return c.bad("invalid alignment; expected maximum alignment is $size, actual alignment is $align")?
+        }
+        let offset = r.u(m.bytes)?
+        let t = match op {
+            0x28 | 0x2c | 0x2d | 0x2e | 0x2f | 0x36 | 0x3a | 0x3b => W_I32
+            0x2a | 0x38 => W_F32
+            0x2b | 0x39 => W_F64
+            _ => W_I64
+        }
+        if op <= 0x35 {
+            let x = c.pop(W_I32, 0, 1)?
+            let b = c.read(x, c.stack.len())
+            let s = c.made(t)
+            return c.define(op.to_u32(), s, b, offset)
+        }
+        let v = c.pop(t, 1, 2)?
+        let v_at = c.stack.len()
+        let x = c.pop(W_I32, 0, 2)?
+        let a = c.read(x, c.stack.len())
+        let b = c.read(v, v_at)
+        return c.emit(op.to_u32(), a, b, offset)
+    }
+    match op {
+        0x00 => {
+            c.emit(X_TRAP, 0, 0, 0)
+            c.stop()
+        }
+        0x01 => {}
+        0x02 | 0x03 => {
+            let sig = c.block_type(m, mut r)?
+            c.block_params(sig)?
+            c.enter(op - 2, sig, 0)
+        }
+        0x04 => {
+            let sig = c.block_type(m, mut r)?
+            let o = c.pop(W_I32, 0, 1)?
+            let how = c.condition(o, false)
+            c.block_params(sig)?
+            c.enter(2, sig, c.ins.len())
+            c.emit(how.op, how.a, how.b, 0)
+        }
+        0x05 => {
+            let l = c.labels.len() - 1
+            if c.labels[l].kind != 2 { return c.bad("else does not match an if")? }
+            c.finish_block(m)?
+            let off = c.off
+            if !off {
+                c.labels[l].fixes.push(c.ins.len())
+                c.emit(X_JMP, 0, 0, 0)
+            }
+            c.off = c.labels[l].off
+            if !c.off { c.fix(c.labels[l].skip) }
+            c.labels[l].kind = 3
+            c.labels[l].dead = false
+            c.stack.truncate(c.labels[l].base)
+            for t in c.labels[l].params.clone() { let _ = c.made(t) }
+            c.def_end = 0
+        }
+        0x0b => {
+            let l = c.labels.len() - 1
+            if l == 0 {
+                c.check_top(c.labels[0].results.clone())?
+                let n = c.labels[0].results.len()
+                if c.stack.len() > n { return c.bad("expected $n elements on the stack for fallthru, found ${c.stack.len()}")? }
+                c.leave(n)
+                let _ = try c.labels.pop()
+                return
+            }
+            c.finish_block(m)?
+            if c.labels[l].kind == 2 {
+                if c.labels[l].params != c.labels[l].results { return c.bad("type error in branch[0] (expected ${wasm_type_name(if c.labels[l].results.len() > 0 { c.labels[l].results[0] } else { 0 })}, got <end>)")? }
+                if !c.labels[l].off { c.fix_at(c.labels[l].skip) }
+            }
+            for at in c.labels[l].fixes.clone() { c.fix_at(at) }
+            c.off = c.labels[l].off
+            c.stack.truncate(c.labels[l].base)
+            let results = c.labels[l].results.clone()
+            let _ = try c.labels.pop()
+            for t in results { let _ = c.made(t) }
+            c.def_end = 0
+        }
+        0x0c => {
+            let l = c.target(m, mut r)?
+            c.check_top(c.arity(l))?
+            c.go(l)
+            c.stop()
+        }
+        0x0d => {
+            let l = c.target(m, mut r)?
+            let o = c.pop(W_I32, 0, 1)?
+            let want = c.arity(l)
+            let straight = l != 0 && c.in_place(l, want.len())
+            let how = c.condition(o, straight)
+            c.check_top(want)?
+            if straight { c.jump(l, how) } else if !c.off {
+                let at = c.ins.len()
+                c.emit(how.op, how.a, how.b, 0)
+                c.go(l)
+                c.fix(at)
+            }
+            c.def_end = 0
+        }
+        0x0e => {
+            let at0 = c.at
+            let n = r.count(m.bytes, "br_table entry count", 65520)?
+            let targets: Vec<u64> = []
+            for _ in 0..n + 1 { targets.push(c.target(m, mut r)?) }
+            c.at = at0
+            let o = c.pop(W_I32, 0, 1)?
+            let arity = c.arity(targets[n]).len()
+            for l in targets {
+                let want = c.arity(l)
+                if want.len() != arity { return c.bad("br_table: label arity inconsistent with previous $arity")? }
+                c.check_top(want)?
+            }
+            if !c.off {
+                let a = c.read(o, c.stack.len())
+                let at = c.ins.len()
+                c.emit(X_TABLE, a, n.to_u32(), 0)
+                let stubs: Vec<(u64, u64)> = []
+                for l in targets {
+                    if l != 0 && c.in_place(l, arity) { c.jump(l, WIns { op: X_EXT, a: 0, b: 0, c: 0 }) } else {
+                        stubs.push((c.ins.len(), l))
+                        c.emit(X_EXT, 0, 0, 0)
+                    }
+                }
+                let done: Vec<(u64, u64)> = []
+                for (slot, l) in stubs {
+                    let there = NO_LIMIT
+                    for (l2, to) in done { if l2 == l { there = to } }
+                    if there == NO_LIMIT {
+                        there = c.ins.len()
+                        done.push((l, there))
+                        c.go(l)
+                    }
+                    c.ins[slot].c = (there - slot).to_u32()
+                }
+                let _ = at
+            }
+            c.stop()
+        }
+        0x0f => {
+            c.check_top(c.labels[0].results.clone())?
+            if !c.off { c.leave(c.labels[0].results.len()) }
+            c.stop()
+        }
+        0x10 | 0x12 => {
+            let at = r.i
+            let f = r.u(m.bytes)?
+            if f.to_u64() >= m.funcs.len() {
+                c.at = at
+                return c.bad("function index #$f is out of bounds")?
+            }
+            c.call(m.sigs[m.funcs[f.to_u64()].to_u64()].clone(), X_CALL, f, 0, 0, op == 0x12)?
+        }
+        0x11 | 0x13 => {
+            let at = r.i
+            let t = r.u(m.bytes)?
+            if t.to_u64() >= m.sigs.len() {
+                c.at = at
+                return c.bad("invalid signature index: #$t")?
+            }
+            let table = r.u(m.bytes)?
+            if table.to_u64() >= m.tables.len() { return c.bad("table index $table out of range")? }
+            if m.tables[table.to_u64()].0 != W_FUNC { return c.bad("call_indirect: immediate table #$table is not of function type")? }
+            let n = m.sigs[t.to_u64()].params.len()
+            let o = c.pop(W_I32, n, n + 1)?
+            let index = c.read(o, c.stack.len())
+            c.call(m.sigs[t.to_u64()].clone(), X_CALLI, t, table, index, op == 0x13)?
+        }
+        0x1a => { let _ = c.pop(W_ANY, 0, 1)? }
+        0x1b | 0x1c => {
+            let t = W_ANY
+            if op == 0x1c {
+                if r.u(m.bytes)? != 1 { return c.bad("Invalid number of types. Select accepts exactly one type")? }
+                t = r.valtype(m.bytes)?
+            }
+            let how = c.pop(W_I32, 2, 3)?
+            let how_at = c.stack.len()
+            let y = c.pop(t, 1, 3)?
+            let y_at = c.stack.len()
+            let x = c.pop(t, 0, 3)?
+            let x_at = c.stack.len()
+            if t == W_ANY {
+                t = if x.ty == W_ANY { y.ty } else { x.ty }
+                if x.ty != W_ANY && y.ty != W_ANY && x.ty != y.ty { return c.bad("select[1] expected type ${wasm_type_name(x.ty)}, found ${wasm_op_name(y.by)} of type ${wasm_type_name(y.ty)}")? }
+                if is_ref(t) { return c.bad("select without type is restricted to number and simd types")? }
+            }
+            let (b, d, e) = (c.read(x, x_at), c.read(y, y_at), c.read(how, how_at))
+            let s = c.made(t)
+            c.define(X_SELECT, s, b, d)
+            c.emit(X_EXT, e, 0, 0)
+            if !c.off { c.def_end = c.ins.len() }
+        }
+        0x20 | 0x21 | 0x22 => {
+            let at = r.i
+            let x = r.u(m.bytes)?.to_u64()
+            if x >= c.locals.len() {
+                c.at = at
+                return c.bad("invalid local index: $x")?
+            }
+            let t = c.locals[x]
+            if t == W_V128 { return c.bad("Wasm SIMD unsupported")? }
+            if op == 0x20 { return c.push(WOpnd { ty: t, kind: 1, v: x, by: op }) }
+            let o = c.pop(t, 0, 1)?
+            c.assign(x, o, c.stack.len())
+            if op == 0x22 { c.push(WOpnd { ty: t, kind: 1, v: x, by: op }) }
+        }
+        0x23 | 0x24 => {
+            let at = r.i
+            let g = r.u(m.bytes)?
+            if g.to_u64() >= m.globals.len() {
+                c.at = at
+                return c.bad("Invalid global index: $g")?
+            }
+            let (t, change) = m.globals[g.to_u64()]
+            if op == 0x23 {
+                let s = c.made(t)
+                return c.define(X_GGET, s, g, 0)
+            }
+            if !change { return c.bad("immutable global #$g cannot be assigned")? }
+            let o = c.pop(t, 0, 1)?
+            let s = c.read(o, c.stack.len())
+            c.emit(X_GSET, s, g, 0)
+        }
+        0x25 | 0x26 => {
+            let t = c.table(m, mut r)?
+            let ty = m.tables[t.to_u64()].0
+            if op == 0x25 {
+                let o = c.pop(W_I32, 0, 1)?
+                let b = c.read(o, c.stack.len())
+                let s = c.made(ty)
+                return c.define(X_TGET, s, b, t)
+            }
+            let v = c.pop(ty, 1, 2)?
+            let v_at = c.stack.len()
+            let o = c.pop(W_I32, 0, 2)?
+            let a = c.read(o, c.stack.len())
+            let b = c.read(v, v_at)
+            c.emit(X_TSET, a, b, t)
+        }
+        0x3f | 0x40 => {
+            c.memory(m)?
+            if r.byte(m.bytes)? != 0 { return c.bad("expected memory index 0")? }
+            if op == 0x3f {
+                let s = c.made(W_I32)
+                return c.define(X_MSIZE, s, 0, 0)
+            }
+            let o = c.pop(W_I32, 0, 1)?
+            let b = c.read(o, c.stack.len())
+            let s = c.made(W_I32)
+            c.emit(X_MGROW, s, b, 0)
+        }
+        0x41 => {
+            let v = r.sleb(m.bytes, 32)?
+            c.push(WOpnd { ty: W_I32, kind: 2, v: v & 0xffff_ffff, by: op })
+        }
+        0x42 => {
+            let v = r.sleb(m.bytes, 64)?
+            c.push(WOpnd { ty: W_I64, kind: 2, v, by: op })
+        }
+        0x43 => {
+            let v = r.fixed(m.bytes, 4)?
+            c.push(WOpnd { ty: W_F32, kind: 2, v, by: op })
+        }
+        0x44 => {
+            let v = r.fixed(m.bytes, 8)?
+            c.push(WOpnd { ty: W_F64, kind: 2, v, by: op })
+        }
+        0xd0 => {
+            let t = r.sleb(m.bytes, 33)? & 0x7f
+            if t != 0x70 && t != 0x6f { return c.bad("invalid heap type")? }
+            c.push(WOpnd { ty: t.to_u8(), kind: 2, v: 0, by: op })
+        }
+        0xd1 => {
+            let o = c.pop(W_ANY, 0, 1)?
+            if o.ty != W_ANY && !is_ref(o.ty) { return c.bad("ref.is_null[0] expected reference type, found ${wasm_op_name(o.by)} of type ${wasm_type_name(o.ty)}")? }
+            let b = c.read(o, c.stack.len())
+            let s = c.made(W_I32)
+            c.define(0x50, s, b, 0)
+        }
+        0xd2 => {
+            let f = r.u(m.bytes)?
+            if f.to_u64() >= m.funcs.len() { return c.bad("function index #$f is out of bounds")? }
+            if !m.named[f.to_u64()] { return c.bad("undeclared reference to function #$f")? }
+            let s = c.made(W_FUNC)
+            c.define(X_FREF, s, f, 0)
+        }
+        0xfc => c.misc(m, mut r)?
+        0xfe => c.atomic(m, mut r)?
+        0xfd => return c.bad("Wasm SIMD unsupported")?
+        _ => return c.bad("invalid opcode 0x${hex2(op)}")?
+    }
+}
+
+/// The end of one way through a block: its results where they belong.
+fn WComp.finish_block(mut c: WComp, m: WModule) fails { WBad } {
+    let _ = m
+    let l = c.labels.len() - 1
+    let n = c.labels[l].results.len()
+    c.check_top(c.labels[l].results.clone())?
+    let have = c.stack.len() - c.labels[l].base
+    if have > n { return c.bad("expected $n elements on the stack for fallthru, found $have")? }
+    if !c.off { c.settle(c.labels[l].base) }
+}
+
+fn WComp.fix_at(mut c: WComp, at: u64) {
+    c.ins[at].c = (c.ins.len() - at).to_u32()
+    c.def_end = 0
+}
+
+fn WComp.target(mut c: WComp, m: WModule, mut r: WReader) -> u64 fails { WBad } {
+    let at = r.i
+    let d = r.u(m.bytes)?.to_u64()
+    if d >= c.labels.len() {
+        c.at = at
+        return c.bad("invalid branch depth: $d")?
+    }
+    c.labels.len() - 1 - d
+}
+
+fn WComp.table(mut c: WComp, m: WModule, mut r: WReader) -> u32 fails { WBad } {
+    let t = r.u(m.bytes)?
+    if t.to_u64() >= m.tables.len() { return c.bad("table index $t out of range")? }
+    t
+}
+
+/// Puts the operands of a rare instruction in a row and tells where.
+fn WComp.row(mut c: WComp, want: Vec<u8>) -> u32 fails { WBad } {
+    let n = want.len()
+    let l = c.labels.len() - 1
+    if c.stack.len() - c.labels[l].base >= n { c.settle(c.stack.len() - n) }
+    for k in 0..n { let _ = c.pop(want[n - 1 - k], n - 1 - k, n)? }
+    c.slot(c.stack.len())
+}
+
+fn WComp.misc(mut c: WComp, m: WModule, mut r: WReader) fails { WBad } {
+    let k = r.u(m.bytes)?
+    if k < 8 {
+        let from = if k & 2 == 0 { W_F32 } else { W_F64 }
+        let o = c.pop(from, 0, 1)?
+        let b = c.read(o, c.stack.len())
+        let s = c.made(if k < 4 { W_I32 } else { W_I64 })
+        return c.define(0xe0 + k, s, b, 0)
+    }
+    let (x, y) = (0u32, 0u32)
+    let want: Vec<u8> = [W_I32, W_I32, W_I32]
+    match k {
+        8 => {
+            x = r.u(m.bytes)?
+            if m.counted == NONE { return c.bad("data count section required")? }
+            if x >= m.counted { return c.bad("invalid data segment index: $x")? }
+            if r.byte(m.bytes)? != 0 { return c.bad("expected memory index 0")? }
+            c.memory(m)?
+        }
+        9 => {
+            x = r.u(m.bytes)?
+            if m.counted == NONE { return c.bad("data count section required")? }
+            if x >= m.counted { return c.bad("invalid data segment index: $x")? }
+            want = []
+        }
+        10 => {
+            if r.byte(m.bytes)? != 0 || r.byte(m.bytes)? != 0 { return c.bad("expected memory index 0")? }
+            c.memory(m)?
+        }
+        11 => {
+            if r.byte(m.bytes)? != 0 { return c.bad("expected memory index 0")? }
+            c.memory(m)?
+        }
+        12 | 13 => {
+            x = r.u(m.bytes)?
+            if x.to_u64() >= m.elems.len() { return c.bad("invalid element segment index: $x")? }
+            if k == 13 { want = [] } else {
+                y = c.table(m, mut r)?
+                if m.elems[x.to_u64()].ty != m.tables[y.to_u64()].0 { return c.bad("table $y is not a super-type of elem segment $x")? }
+            }
+        }
+        14 => {
+            x = c.table(m, mut r)?
+            y = c.table(m, mut r)?
+            if m.tables[x.to_u64()].0 != m.tables[y.to_u64()].0 { return c.bad("table $x is not a super-type of $y")? }
+        }
+        15 => {
+            x = c.table(m, mut r)?
+            want = [m.tables[x.to_u64()].0, W_I32]
+        }
+        16 => {
+            x = c.table(m, mut r)?
+            want = []
+        }
+        17 => {
+            x = c.table(m, mut r)?
+            want = [W_I32, m.tables[x.to_u64()].0, W_I32]
+        }
+        _ => return c.bad("invalid numeric opcode 0xfc${hex2((k & 255).to_u8())}")?
+    }
+    let a = c.row(want)?
+    if k == 16 {
+        let s = c.made(W_I32)
+        return c.define(X_TSIZE, s, x, 0)
+    }
+    c.emit(X_MISC + k, a, x, y)
+    if k == 15 { let _ = c.made(W_I32) }
+    c.def_end = 0
+}
+
+fn WComp.atomic(mut c: WComp, m: WModule, mut r: WReader) fails { WBad } {
+    let k = r.u(m.bytes)?
+    if k == 3 {
+        let _ = r.byte(m.bytes)?
+        return
+    }
+    if k > 0x4e || k > 3 && k < 0x10 { return c.bad("invalid atomic opcode 0xfe${hex2((k & 255).to_u8())}")? }
+    let _ = r.u(m.bytes)?
+    let offset = r.u(m.bytes)?
+    c.memory(m)?
+    // Loads, stores and six kinds of change, each in the seven widths.
+    let wide = if k == 2 { true } else if k < 3 { false } else { (k - 0x10) % 7 == 1 || (k - 0x10) % 7 >= 4 }
+    let t = if wide { W_I64 } else { W_I32 }
+    let want: Vec<u8> = [W_I32]
+    if k == 0 { want.push(W_I32) } else if k == 1 || k == 2 {
+        want.push(t)
+        want.push(W_I64)
+    } else if k >= 0x17 {
+        want.push(t)
+        if k >= 0x48 { want.push(t) }
+    }
+    let a = c.row(want)?
+    c.emit(X_ATOMIC + k, a, 0, offset)
+    if k < 0x17 || k >= 0x1e { let _ = c.made(if k < 3 { W_I32 } else { t }) }
+    c.def_end = 0
+}

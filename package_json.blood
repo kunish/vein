@@ -1,0 +1,106 @@
+/// Just enough JSON to read where a package's code is.
+namespace vein
+
+enum J {
+    Text(str)
+    Object(Vec<(str, J)>)
+    List(Vec<J>)
+    Other
+}
+
+fn j_space(b: [u8], mut i: u64) { while i < b.len() && b[i] <= 32 { i += 1 } }
+
+fn j_text(b: [u8], mut i: u64) -> str {
+    i += 1
+    let out: Vec<u8> = []
+    while i < b.len() && b[i] != '"' {
+        if b[i] == '\\' { i += 1 }
+        if i < b.len() { out.push(b[i]) }
+        i += 1
+    }
+    i += 1
+    std.text.from_utf8_lossy(out)
+}
+
+fn j_value(b: [u8], mut i: u64) -> J {
+    j_space(b, mut i)
+    if i >= b.len() { return .Other }
+    if b[i] == '"' { return .Text(j_text(b, mut i)) }
+    if b[i] == '{' || b[i] == '[' {
+        let object = b[i] == '{'
+        let (pairs, items): (Vec<(str, J)>, Vec<J>) = ([], [])
+        i += 1
+        loop {
+            j_space(b, mut i)
+            if i >= b.len() { break }
+            if b[i] == ',' {
+                i += 1
+                continue
+            }
+            if b[i] == '}' || b[i] == ']' {
+                i += 1
+                break
+            }
+            if object {
+                if b[i] != '"' { return .Other }
+                let k = j_text(b, mut i)
+                j_space(b, mut i)
+                i += 1
+                pairs.push((k, j_value(b, mut i)))
+            } else {
+                items.push(j_value(b, mut i))
+            }
+        }
+        return if object { .Object(move pairs) } else { .List(move items) }
+    }
+    while i < b.len() && b[i] != ',' && b[i] != '}' && b[i] != ']' { i += 1 }
+    .Other
+}
+
+fn json_field(text: str, name: str) -> Option<str> {
+    let i: u64 = 0
+    if j_value(std.bytes.of_str(text), mut i) is .Object(l) { for (k, v) in l { if k == name && v is .Text(s) { return .Some(s.clone()) } } }
+    .None
+}
+
+/// The first condition that applies here.
+fn j_pick(v: J) -> Option<str> {
+    match v {
+        .Text(s) => .Some(s.clone())
+        .Object(l) => {
+            for (k, x) in l { if k == "import" || k == "node" || k == "module" || k == "default" { if j_pick(x) is .Some(s) { return .Some(s) } } }
+            .None
+        }
+        .List(l) => {
+            for x in l { if j_pick(x) is .Some(s) { return .Some(s) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// What `exports` says about "." or "./sub/path", patterns with one star included.
+fn find_export(text: str, want: str) -> Option<str> {
+    let i: u64 = 0
+    if j_value(std.bytes.of_str(text), mut i) is .Object(top) {
+        for (k, v) in top {
+            if k != "exports" { continue }
+            if v is .Object(l) {
+                let paths = l.len() != 0 && l[0].0.starts_with(".")
+                if !paths { return if want == "." { j_pick(v) } else { .None } }
+                for (name, x) in l { if name == want { return j_pick(x) } }
+                for (name, x) in l {
+                    let cut = std.text.split(name, "*")
+                    if cut.len() == 2 && want.starts_with(cut[0]) && want.ends_with(cut[1]) && want.len() >= cut[0].len() + cut[1].len() {
+                        let mid = want[cut[0].len()..want.len() - cut[1].len()]
+                        let to = j_pick(x) ?? return .None
+                        return .Some(std.text.replace(to, "*", mid))
+                    }
+                }
+                return .None
+            }
+            return if want == "." { j_pick(v) } else { .None }
+        }
+    }
+    .None
+}

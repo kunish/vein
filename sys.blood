@@ -1,0 +1,159 @@
+/// `Host` on a real operating system.
+namespace vein
+
+fn host_error(e: std.sys.IoError) -> HostError {
+    let code = match e.kind {
+        .NotFound => "ENOENT"
+        .Denied => "EACCES"
+        .Exists => "EEXIST"
+        .NotDir => "ENOTDIR"
+        .IsDir => "EISDIR"
+        .NotEmpty => "ENOTEMPTY"
+        .Invalid => "EINVAL"
+        _ => if std.text.ascii_lower_str(e.kind.message()).contains("too many open files") { "EMFILE" } else { "EIO" }
+    }
+    HostError { code, msg: if e.kind is .IsDir { "illegal operation on a directory" } else { std.text.ascii_lower_str(e.kind.message()) } }
+}
+
+pub layer System: Host needs { std.sys.Host, C, std.Unsafe } {
+    fn write(err: bool, bytes: [u8]) {
+        if err { let _ = try std.sys.Stdio.write_err_bytes(bytes) } else { let _ = try std.sys.Stdio.write_out(bytes) }
+    }
+    fn wall() -> f64 { std.f64.floor(std.sys.Clock.wall().ns.to_f64() / 1000000.0) }
+    fn clock() -> u64 { std.sys.Clock.now() }
+    fn zone(ms: f64) -> f64 {
+        let s = try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: (ms * 1000000.0).to_i64() })? } catch { _ => 0i64 }
+        s.to_f64() / 60.0
+    }
+    fn sleep(ms: f64) { std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1000000.0).to_i64() }) }
+    fn real(path: str) -> str fails { HostError } { try { std.sys.Fs.resolve(path)? } catch { e => fail host_error(e) } }
+    fn read(path: str) -> Vec<u8> fails { HostError } { try { std.sys.Fs.read(path)? } catch { e => fail host_error(e) } }
+    fn save(path: str, bytes: [u8], more: bool) fails { HostError } {
+        let how: std.sys.OpenHow = if more { .Append } else { .Truncate }
+        try {
+            let fd = std.sys.Fs.open(path, how)?
+            defer std.sys.Fs.close(move fd)?
+            std.sys.Fs.write_all(fd, bytes)?
+        } catch { e => fail host_error(e) }
+    }
+    fn stat(path: str) -> Info fails { HostError } {
+        let s = try { std.sys.Fs.stat(path)? } catch { e => fail host_error(e) }
+        Info { dir: s.kind is .Dir, link: s.kind is .Symlink, size: s.len.to_f64(), mtime: s.modified.ns.to_f64() / 1000000.0 }
+    }
+    fn list(path: str) -> Vec<(str, bool)> fails { HostError } {
+        let l = try { std.sys.Fs.list(path)? } catch { e => fail host_error(e) }
+        let out: Vec<(str, bool)> = []
+        for d in l { out.push((d.name.clone(), d.kind is .Dir)) }
+        out.sort_by(|a, b| a.0.cmp(b.0))
+        out
+    }
+    fn mkdir(path: str, parents: bool) fails { HostError } {
+        try { if parents { std.sys.Fs.make_dir_all(path)? } else { std.sys.Fs.create_dir_mode(path, 0o777)? } } catch { e => fail host_error(e) }
+    }
+    fn remove(path: str, all: bool) fails { HostError } {
+        try { if all { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? } } catch { e => fail host_error(e) }
+    }
+    fn rename(from: str, to: str) fails { HostError } { try { std.sys.Fs.rename(from, to)? } catch { e => fail host_error(e) } }
+    fn cwd() -> str { std.sys.Fs.resolve(".") ?? "/" }
+    fn env() -> Vec<(str, str)> {
+        let out: Vec<(str, str)> = []
+        for e in std.sys.Env.vars_bytes() { out.push((std.text.from_utf8_lossy(e.key.view_of()), std.text.from_utf8_lossy(e.value.view_of()))) }
+        out
+    }
+    fn pid() -> u32 { std.sys.Process.pid() }
+    fn symbol(lib: str, name: str) -> u64 { c_symbol(lib, name) }
+    fn ccall(at: u64, a: [u64]) -> (u64, i32) { c_call(at, a) }
+    fn address(b: [u8]) -> u64 { c_address(b) }
+    fn peek(at: u64, size: u32) -> u64 { read_at(at, size) }
+    fn poke(at: u64, size: u32, v: u64) { write_at(at, size, v) }
+    fn fetch(at: u64, n: u64) -> Vec<u8> {
+        let b = Vec.filled<u8>(n, 0)
+        if std.os.linux() && n != 0 { let _ = C.move_none(b, at, n) }
+        b
+    }
+    /// Copies from one place to another, which may overlap; only where there are addresses.
+    fn shift(to: u64, from: u64, n: u64) { if std.os.linux() && n != 0 { let _ = C.move_raw(to, from, n) } }
+    fn put(at: u64, b: [u8]) { if std.os.linux() && b.len() != 0 { let _ = C.move_out(at, b, b.len()) } }
+    fn code(ins: Vec<WIns>) -> u64 {
+        if !std.os.linux() { return 0 }
+        let (at, _) = c_call(c_symbol("", "malloc"), [ins.len() * 16 + 16])
+        for i in 0..ins.len() { std.ffi.MutPtr.from_raw<WIns>(at + i * 16).write(ins[i]) }
+        at
+    }
+    fn wasm(state: u64) -> u32 { wasm_run(state) }
+    fn jit(at: u64, mut j: Jit, x: u64) -> u64 { if std.os.linux() { C.jump(at, mut j, x) } else { 0 } }
+    fn go(at: u64, mut j: Jit, x: u64, mut m: Mark) -> u64 { if std.os.linux() { C.jump_with(at, mut j, x, mut m) } else { 0 } }
+    fn place(mut j: Jit) -> u64 { if std.os.linux() { C.place(mut j, 1, 0) } else { 0 } }
+    fn allocators() -> Vec<u64> { if std.os.linux() { image_allocators() } else { [] } }
+    fn entry() -> u64 { if std.os.linux() { std.ffi.CFn.raw(C.thread_at()) } else { 0 } }
+}
+
+// C functions by name: what the bindings of `node:` modules are built on.
+
+extern service C {
+    @target(os: "linux") fn dlopen(@ptr path: [u8], flags: i32) -> u64 = "dlopen";
+    @target(os: "linux") fn dlsym(handle: u64, @ptr name: [u8]) -> u64 = "dlsym";
+    @target(os: "linux") fn errno() -> std.ffi.MutPtr<i32> = "__errno_location";
+    /// Moves nothing, and answers with the first address.
+    @target(os: "linux") fn move_none(@ptr to: [u8], from: u64, n: u64) -> u64 = "memmove";
+    @target(os: "linux") fn move_out(to: u64, @ptr from: [u8], n: u64) -> u64 = "memmove";
+    @target(os: "linux") @c_symbol("vein_thread") fn thread_at() -> std.ffi.CFn<fn(u64) -> u64>;
+    @target(os: "linux") fn place(mut j: Jit, from: u64, n: u64) -> u64 = "memmove";
+    @target(os: "linux") @indirect fn call_one(fp: u64, a: u64) -> u64;
+    @target(os: "linux") @indirect fn call_two(fp: u64, a: u64, b: u64) -> u64;
+    @target(os: "linux") fn move_raw(to: u64, from: u64, n: u64) -> u64 = "memmove";
+    @target(os: "linux") @c_symbol("vein_malloc") fn malloc_at() -> std.ffi.CFn<fn(u64) -> u64>;
+    @target(os: "linux") @c_symbol("vein_free") fn free_at() -> std.ffi.CFn<fn(u64) -> ()>;
+    @target(os: "linux") @c_symbol("vein_realloc") fn realloc_at() -> std.ffi.CFn<fn(u64, u64) -> u64>;
+    @target(os: "linux") @c_symbol("vein_calloc") fn calloc_at() -> std.ffi.CFn<fn(u64, u64) -> u64>;
+    @target(os: "linux") @c_symbol("vein_memalign") fn memalign_at() -> std.ffi.CFn<fn(u64, u64, u64) -> u32>;
+    @target(os: "linux") @indirect fn jump_with(fp: u64, mut j: Jit, x: u64, mut m: Mark) -> u64;
+    @target(os: "linux") @indirect fn jump(fp: u64, mut j: Jit, x: u64) -> u64;
+    @target(os: "linux") @indirect fn call(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64, l: u64) -> u64;
+}
+
+fn c_symbol(lib: str, name: str) -> u64 needs { C } {
+    if !std.os.linux() { return 0 }
+    let handle: u64 = if lib == "" { 0 } else { C.dlopen(std.bytes.of_str("$lib\0"), 2) }
+    if lib != "" && handle == 0 { return 0 }
+    C.dlsym(handle, std.bytes.of_str("$name\0"))
+}
+
+fn c_call(at: u64, a: [u64]) -> (u64, i32) needs { C, std.Unsafe } {
+    if !std.os.linux() { return (0, 38) }
+    let x: [u64; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..std.num.min(a.len(), 12) { x[i] = a[i] }
+    let e = C.errno()
+    e.write(0)
+    let r = C.call(at, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11])
+    (r, e.read())
+}
+
+fn read_at(at: u64, size: u32) -> u64 needs { std.Unsafe } {
+    if at % size.to_u64() == 0 {
+        match size {
+            1 => return std.ffi.Ptr.from_raw<u8>(at).read().to_u64()
+            2 => return std.ffi.Ptr.from_raw<u16>(at).read().to_u64()
+            4 => return std.ffi.Ptr.from_raw<u32>(at).read().to_u64()
+            _ => return std.ffi.Ptr.from_raw<u64>(at).read()
+        }
+    }
+    let v = 0u64
+    for i in 0..size.to_u64() { v |= std.ffi.Ptr.from_raw<u8>(at + i).read().to_u64() << (i * 8) }
+    v
+}
+
+fn write_at(at: u64, size: u32, v: u64) needs { std.Unsafe } {
+    if at % size.to_u64() == 0 {
+        match size {
+            1 => std.ffi.MutPtr.from_raw<u8>(at).write((v & 0xff).to_u8())
+            2 => std.ffi.MutPtr.from_raw<u16>(at).write((v & 0xffff).to_u16())
+            4 => std.ffi.MutPtr.from_raw<u32>(at).write((v & 0xffffffff).to_u32())
+            _ => std.ffi.MutPtr.from_raw<u64>(at).write(v)
+        }
+        return
+    }
+    for i in 0..size.to_u64() { std.ffi.MutPtr.from_raw<u8>(at + i).write((v >> (i * 8) & 0xff).to_u8()) }
+}
+
+fn c_address(b: [u8]) -> u64 needs { C } { if std.os.linux() { C.move_none(b, 1, 0) } else { 0 } }

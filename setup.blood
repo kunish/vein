@@ -1,0 +1,91 @@
+/// Builds the global object from the table of natives.
+namespace vein
+
+/// Which built-in prototype `X.prototype` is.
+fn proto_index(name: str) -> u64 {
+    let list: [(str, u64); 31] = [
+        ("Object", P_OBJECT), ("Function", P_FUNCTION), ("Array", P_ARRAY), ("String", P_STRING), ("Number", P_NUMBER), ("Boolean", P_BOOLEAN), ("Symbol", P_SYMBOL), ("BigInt", P_BIGINT)
+        ("Error", P_ERROR), ("TypeError", P_TYPE_ERROR), ("RangeError", P_RANGE_ERROR), ("SyntaxError", P_SYNTAX_ERROR), ("ReferenceError", P_REFERENCE_ERROR), ("EvalError", P_EVAL_ERROR), ("URIError", P_URI_ERROR), ("Generator", P_GENERATOR), ("AsyncGenerator", P_ASYNC_GENERATOR)
+        ("ArrayIterator", P_ARRAY_ITER), ("MapIterator", P_MAP_ITER), ("SetIterator", P_SET_ITER), ("StringIterator", P_STRING_ITER), ("Map", P_MAP), ("Set", P_SET), ("WeakMap", P_WEAK_MAP), ("WeakSet", P_WEAK_SET)
+        ("RegExp", P_REGEXP), ("ArrayBuffer", P_BUFFER), ("Date", P_DATE), ("Promise", P_PROMISE), ("Iterator", P_ITERATOR), ("TypedArray", P_TYPED)
+    ]
+    for (n, i) in list { if n == name { return i } }
+    PROTOS
+}
+
+pub fn Vm.setup(mut vm: Vm) {
+    let g = vm.global
+    // These three are themselves a boxed value.
+    let empty: Value = .Str(vm.h.atom_str(A_EMPTY))
+    for (i, v) in [(P_NUMBER, Value.Num(0.0)), (P_BOOLEAN, .Bool(false)), (P_STRING, empty)] {
+        vm.h.turn(vm.protos[i].to_u64(), .Boxed)
+        vm.h.touch(vm.protos[i].to_u64())
+        vm.h.rest[vm.protos[i].to_u64()].elems = [v]
+    }
+    vm.h.put(g, A_GLOBAL_THIS, .Obj(g), P_HIDDEN)
+    for s in ["%where", "%arrow", "%stack"] {
+        let k = vm.h.atoms.intern(s)
+        vm.h.atoms.kinds[k.to_u64()] = .Own
+    }
+    vm.h.put(g, A_UNDEFINED, .Undef, 0)
+    vm.h.put(g, C_NA_N, .Num(std.f64.NAN), 0)
+    vm.h.put(g, C_INFINITY, .Num(std.f64.INFINITY), 0)
+    let id: u32 = 0
+    for (path, len, ctor) in native_list() {
+        let f = vm.h.obj(.Native, vm.protos[P_FUNCTION])
+        vm.h.objs[f.to_u64()].a = id
+        vm.h.rest[f.to_u64()].num = vm.home
+        if ctor { vm.h.objs[f.to_u64()].flags |= F_CTOR }
+        // `Function.prototype` can be called too, and does nothing.
+        if path == "%nothing" { for r in [vm.protos[P_FUNCTION]] { vm.h.objs[r.to_u64()].a = id } }
+        id += 1
+        let parts = std.text.split(path, ".")
+        let last = parts[parts.len() - 1].clone()
+        let key = if last.starts_with("@") { SYM_ITERATOR } else { vm.h.atoms.intern(last) }
+        if last == "@hasInstance" { key = SYM_HAS_INSTANCE }
+        let shown = if last.starts_with("@") { "[Symbol.${last[1..]}]" } else if last.starts_with("%") { last[1..].clone() } else { last.clone() }
+        vm.h.add_prop(f, A_LENGTH, .Num(len.to_f64()), P_CONF)
+        let name = vm.s(shown)
+        vm.h.add_prop(f, A_NAME, name, P_CONF)
+        if last.starts_with("%") {
+            vm.h.put(vm.hidden, key, .Obj(f), P_HIDDEN)
+            continue
+        }
+        if parts.len() == 1 {
+            let i = proto_index(last)
+            if i != PROTOS {
+                vm.h.put(f, A_PROTOTYPE, .Obj(vm.protos[i]), 0)
+                vm.h.put(vm.protos[i], A_CONSTRUCTOR, .Obj(f), P_HIDDEN)
+            }
+            // The error constructors inherit from Error itself.
+            if i >= P_TYPE_ERROR && i <= P_URI_ERROR && vm.quiet_get(.Obj(g), C_ERROR) is .Obj(e) { vm.h.set_proto(f, e) }
+            vm.h.put(g, key, .Obj(f), P_HIDDEN)
+            continue
+        }
+        let holder = NONE
+        if parts.len() == 3 { holder = vm.protos[proto_index(parts[0])] } else {
+            let k = vm.h.atoms.intern(parts[0])
+            if vm.quiet_get(.Obj(g), k) is .Obj(o) { holder = o } else {
+                holder = vm.plain()
+                vm.h.put(g, k, .Obj(holder), P_HIDDEN)
+            }
+        }
+        vm.h.put(holder, key, .Obj(f), if last == "@hasInstance" { 0 } else { P_HIDDEN })
+    }
+    for i in P_ERROR..P_URI_ERROR + 1 {
+        let c = vm.quiet_get(.Obj(vm.protos[i]), A_CONSTRUCTOR)
+        let n = vm.quiet_get(c, A_NAME)
+        vm.h.put(vm.protos[i], A_NAME, n, P_HIDDEN)
+        let e = vm.h.atom_str(A_EMPTY)
+        vm.h.put(vm.protos[i], A_MESSAGE, .Str(e), P_HIDDEN)
+    }
+    let v = vm.quiet_get(.Obj(vm.protos[P_ARRAY]), A_VALUES)
+    vm.h.put(vm.protos[P_ARRAY], SYM_ITERATOR, v, P_HIDDEN)
+    for (i, k) in [(P_MAP, A_ENTRIES), (P_SET, A_VALUES)] {
+        let f = vm.quiet_get(.Obj(vm.protos[i]), k)
+        vm.h.put(vm.protos[i], SYM_ITERATOR, f, P_HIDDEN)
+    }
+    let e = vm.h.atom_str(A_EMPTY)
+    vm.h.put(vm.protos[P_FUNCTION], A_NAME, .Str(e), P_CONF)
+    vm.h.put(vm.protos[P_FUNCTION], A_LENGTH, .Num(0.0), P_CONF)
+}

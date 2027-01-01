@@ -1,0 +1,580 @@
+/// What a debugger needs of the machine: stopping at statements, the frames there and their variables. Stopping costs
+/// nothing until somebody asks for it: then a file is compiled once more to learn where its statements begin, and
+/// the instructions there give way to `Brk`.
+namespace vein
+
+/// The place in the program an instruction stands for that was moved to make way for a `Brk`.
+fn Vm.real(vm: Vm, ip: u64) -> u64 {
+    if vm.dbg.moved.len() == 0 || ip <= vm.dbg.moved[0].0 { return ip }
+    let (lo, hi) = (0u64, vm.dbg.moved.len())
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if vm.dbg.moved[mid].0 < ip { lo = mid } else { hi = mid }
+    }
+    let (to, from) = vm.dbg.moved[lo]
+    if ip - to <= 2 { from + 1 } else { ip }
+}
+
+/// Whether a debugger shows this file: not the prelude, nor what binds Node's library.
+fn Vm.shown_file(vm: Vm, p: Prog, f: u32) -> bool { !vm.inner_file(p, f) && f != 0 && (p.files[f.to_u64()].src != "" || p.files[f.to_u64()].path != "") }
+
+/// What compiling a file again says about its functions, in their order.
+fn Vm.look(mut vm: Vm, mut p: Prog, f: u32) {
+    if vm.dbg.looks.contains(f) { return }
+    let how = p.files[f.to_u64()].how.clone()
+    how.look = true
+    let src = p.files[f.to_u64()].src.clone()
+    let first = p.files[f.to_u64()].first.to_u64()
+    // It may have been made while calls were counted, or before.
+    for counting in [p.counting, !p.counting] {
+        let atoms = std.mem.replace(mut vm.h.atoms, Atoms.empty())
+        let q = Prog.new()
+        q.counting = counting
+        let done = try {
+            let t = parse(std.bytes.of_str(src), how.clone(), move atoms, mut vm.h.atoms)?
+            compile(mut q, mut vm.h.atoms, move t, "", src.clone(), how.clone())?
+        }
+        let alike = done is .Ok(_)
+        // Functions that did not come out as they are have places that say nothing about them.
+        for k in 0..q.looks.len() {
+            if !(done is .Err(_)) && k < q.funs.len() && first + k < p.funs.len() && q.funs[k].len == p.funs[first + k].len { continue }
+            alike = false
+            q.looks[k] = Look { marks: [], seen: [], ups: [] }
+        }
+        vm.dbg.looks.insert(f, move q.looks)
+        if alike { break }
+    }
+}
+
+/// Makes every statement of a file one to stop at.
+fn Vm.arm(mut vm: Vm, mut p: Prog, f: u32) {
+    if vm.dbg.armed.contains(f) { return }
+    vm.dbg.armed.insert(f)
+    vm.jit_off()
+    vm.look(mut p, f)
+    let first = p.files[f.to_u64()].first.to_u64()
+    let list = vm.dbg.looks.get(f) ?? []
+    for k in 0..list.len() {
+        if first + k >= p.funs.len() { break }
+        let start = p.funs[first + k].start.to_u64()
+        for (pc, pos) in list[k].marks {
+            let x = start + pc.to_u64()
+            let i = p.code[x]
+            if i.op is .Brk | .Dbg | .Nop { continue }
+            let to = p.code.len()
+            p.code.push(i)
+            p.pos.push(p.pos[x])
+            // What belongs to an instruction goes with it.
+            let more = if i.op is .Make { i.c.to_u64() } else if i.op is .CallEval { 1 } else { 0 }
+            for j in 1..more + 1 {
+                p.code.push(p.code[x + j])
+                p.pos.push(p.pos[x + j])
+            }
+            p.code.push(Ins { op: .Jmp, a: 0, b: 0, c: (x + 1 + more).to_u32() })
+            p.pos.push(p.pos[x])
+            while vm.ic.len() < p.code.len() + 1 { vm.ic.push(Cache { shape: NONE, slot: 0, holder: NONE, epoch: 0 }) }
+            p.code[x] = Ins { op: .Brk, a: 0, b: 0, c: to.to_u32() }
+            p.pos[x] = pos
+            vm.dbg.moved.push((to, x))
+        }
+    }
+}
+
+fn Vm.arm_all(mut vm: Vm, mut p: Prog) {
+    if vm.dbg.all { return }
+    vm.dbg.all = true
+    for f in 1..p.files.len().to_u32() { if vm.shown_file(p, f) && (vm.dbg.deep || !p.files[f.to_u64()].path.starts_with("node:")) { vm.arm(mut p, f) } }
+}
+
+/// Tells the debugger about a new source.
+fn Vm.debug_new(mut vm: Vm, mut p: Prog, f: u32) needs { Host } fails { Thrown } {
+    if !vm.dbg.on || !vm.shown_file(p, f) { return }
+    if vm.dbg.all && (vm.dbg.deep || !p.files[f.to_u64()].path.starts_with("node:")) { vm.arm(mut p, f) }
+    let hook = vm.dbg.hook
+    let _ = vm.call(mut p, hook, .Undef, [.Num(4.0), .Num(f.to_f64())])?
+}
+
+/// The program is before instruction `at`, where a debugger may want it to stop. `why`: 0 a statement, 2 `debugger`,
+/// 3 an error.
+@inline(never)
+fn Vm.halt(mut vm: Vm, mut p: Prog, at: u64, reason: u32) needs { Host } fails { Thrown } {
+    if vm.dbg.inside || !vm.dbg.on { return }
+    let why = reason
+    let n = vm.frames.len()
+    if why == 0 {
+        let step = match vm.dbg.mode {
+            0 => false
+            1 => true
+            2 => n <= vm.dbg.depth
+            _ => n < vm.dbg.depth
+        }
+        if vm.dbg.points.contains(at) { why = 1 } else if !step { return }
+    }
+    let (hook, error) = (vm.dbg.hook, vm.exc)
+    let mode = vm.dbg.mode
+    vm.dbg.inside = true
+    vm.dbg.top = n
+    vm.dbg.at = at
+    vm.dbg.mode = 0
+    vm.pins.push(error)
+    let r = try { vm.call(mut p, hook, .Undef, [.Num(why.to_f64()), .Num(at.to_f64()), if why == 3 { error } else { .Num(mode.to_f64()) }])? }
+    let _ = vm.pins.pop() ?? .Undef
+    vm.dbg.inside = false
+    vm.dbg.depth = n
+    if why == 3 { vm.exc = error }
+    let _ = r?
+}
+
+/// Whether anything will catch the error on its way out.
+fn Vm.will_catch(mut vm: Vm, p: Prog) -> bool {
+    let i = vm.frames.len()
+    let ip = vm.real(vm.ip)
+    while i != 0 {
+        i -= 1
+        let f = vm.frames[i]
+        if !vm.inner_file(p, p.funs[f.fun.to_u64()].file) {
+            for h in p.funs[f.fun.to_u64()].handlers {
+                if ip > h.start.to_u64() && ip <= h.end.to_u64() && !h.fin { return true }
+            }
+        }
+        if f.gen != NONE && vm.not_waited(f.gen) { return vm.waiter(f.gen) != NONE }
+        if f.gen != NONE && vm.h.objs[f.gen.to_u64()].flags & (F_CTOR | F_DERIVED) != 0 { return vm.owes(f.gen) is .Obj(q) && vm.waiter(q) != NONE }
+        ip = vm.real(f.ret)
+    }
+    false
+}
+
+/// `%debugHook(function or undefined)`: who is asked when the program may stop.
+fn n_X_debugHook(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.dbg.hook = vm.arg(a, 0)
+    vm.dbg.on = vm.dbg.hook is .Obj(_)
+    p.watching = vm.dbg.on
+    if !vm.dbg.on {
+        vm.dbg.mode = 0
+        vm.dbg.errors = 0
+        vm.dbg.points = []
+    }
+    .Undef
+}
+
+/// `%debugTick(on?)`: whether the hook is to be called every millisecond or so while the program runs.
+fn n_X_debugTick(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let on = vm.truthy(vm.arg(a, 0))
+    vm.dbg.poll = on
+    if on && !vm.due.on {
+        vm.due = Due { on: true, at: 0, signal: false, depth: 0, hit: 0, limit: vm.h.limit, spins: 0 }
+        vm.h.limit = 0
+        vm.h.debt = std.num.max(vm.h.debt, 1)
+    } else if !on && vm.due.on && vm.worker == 0 && vm.due.at == 0 && !vm.due.signal {
+        vm.h.limit = vm.due.limit
+        vm.due = Due { on: false, at: 0, signal: false, depth: 0, hit: 0, limit: 0, spins: 0 }
+    }
+    .Undef
+}
+
+/// `%awaitSpot(promise)`: the file, line and column where the async function that settles it waits.
+fn n_X_awaitSpot(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let q = if vm.arg(a, 0) is .Obj(o) { o } else { return .Undef }
+    vm.h.tidy()
+    for i in 0..vm.h.objs.len() {
+        if !(vm.h.objs[i].kind is .Gen) || vm.h.rest[i].elems.len() == 0 { continue }
+        if !(vm.owes(i.to_u32()) is .Obj(x) && x == q) { continue }
+        let f = if vm.h.rest[i].elems[0] is .Obj(me) { vm.h.objs[me.to_u64()].a.to_u64() } else { continue }
+        let file = p.funs[f].file.to_u64()
+        let at = p.pos[std.num.max(vm.h.objs[i].a, 1).to_u64() - 1]
+        let (line, col) = vm.spot(mut p, file, at)
+        let name = vm.s(p.files[file].shown)
+        return vm.array([name, .Num(line.to_f64()), .Num(col.to_f64())])
+    }
+    .Undef
+}
+
+/// What calling `Function.prototype` does.
+fn n_X_nothing(vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    let _ = vm
+    .Undef
+}
+
+/// `%bell(address)`: from now on `%%ring` is called when a 1 is found there.
+fn n_X_bell(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.bell = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    if !vm.due.on {
+        vm.due = Due { on: true, at: 0, signal: false, depth: 0, hit: 0, limit: vm.h.limit, spins: 0 }
+        vm.h.limit = 0
+        vm.h.debt = std.num.max(vm.h.debt, 1)
+    }
+    .Undef
+}
+
+/// `%trap(f?)`: called once when a blocked Ctrl+C waits while the program runs.
+fn n_X_trap(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.trap = vm.arg(a, 0)
+    if vm.trap is .Obj(_) && !vm.due.on {
+        vm.due = Due { on: true, at: 0, signal: false, depth: 0, hit: 0, limit: vm.h.limit, spins: 0 }
+        vm.h.limit = 0
+        vm.h.debt = std.num.max(vm.h.debt, 1)
+    }
+    .Undef
+}
+
+@inline(never)
+fn Vm.tick_debugger(mut vm: Vm, mut p: Prog) needs { Host } fails { Thrown } {
+    let ip = vm.ip
+    let hook = vm.dbg.hook
+    if hook is .Obj(_) { let _ = vm.call(mut p, hook, .Undef, [.Num(5.0)])? }
+    vm.ip = ip
+}
+
+/// `%lexNames()`: what `let`, `const` and `class` made at the top of scripts here.
+fn n_X_lexNames(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    let out: Vec<Value> = []
+    let keep = vm.pins.len()
+    for (key, _) in vm.h.keys(vm.lex) {
+        let s = vm.s(vm.name_of(key))
+        vm.pins.push(s)
+        out.push(s)
+    }
+    let r = vm.array(out)
+    vm.pins.truncate(keep)
+    r
+}
+
+/// `%debugFiles(from)`: number, path, where it is said to begin and its functions' count, for each source from one on.
+fn n_X_debugFiles(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let from = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    let to = if vm.arg(a, 1) is .Num(x) { x.to_u32() } else { p.files.len().to_u32() }
+    let out: Vec<Value> = []
+    let keep = vm.pins.len()
+    for f in from..to {
+        if !vm.shown_file(p, f) { continue }
+        let i = f.to_u64()
+        let (path, shown) = (vm.s(p.files[i].path), vm.s(p.files[i].shown))
+        let row = vm.array([.Num(f.to_f64()), path, .Num(p.files[i].line.to_i32().to_f64()), .Num(p.files[i].col.to_i32().to_f64()), .Bool(p.files[i].how.goal is .Module), shown])
+        vm.pins.push(row)
+        out.push(row)
+    }
+    let r = vm.array(out)
+    vm.pins.truncate(keep)
+    r
+}
+
+fn n_X_debugSource(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    if f < p.files.len() { vm.s(p.files[f].src) } else { .Undef }
+}
+
+/// `%debugMarks(file)`: of every place to stop its instruction, its position and where its function starts and ends.
+fn n_X_debugMarks(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    vm.look(mut p, f)
+    let first = p.files[f.to_u64()].first.to_u64()
+    let list = vm.dbg.looks.get(f) ?? []
+    let out: Vec<Value> = []
+    for k in 0..list.len() {
+        if first + k >= p.funs.len() { break }
+        for (pc, pos) in list[k].marks {
+            for x in [p.funs[first + k].start.to_f64() + pc.to_f64(), pos.to_f64(), p.funs[first + k].pos.to_f64(), p.funs[first + k].end.to_f64()] { out.push(.Num(x)) }
+        }
+    }
+    vm.array(out)
+}
+
+/// `%debugPoint(instruction, on?)`: stops there from now on, or no longer. `%debugArm(file)` comes first.
+fn n_X_debugPoint(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let at = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    if vm.truthy(vm.arg(a, 1)) { vm.dbg.points.insert(at) } else { let _ = vm.dbg.points.remove(at) }
+    .Undef
+}
+
+fn n_X_debugArm(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    vm.arm(mut p, f)
+    .Undef
+}
+
+/// `%debugStep(mode)`, `%debugErrors(mode)`.
+fn n_X_debugStep(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.dbg.mode = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    if vm.truthy(vm.arg(a, 1)) {
+        if vm.dbg.mode == 1 && !vm.dbg.deep {
+            vm.dbg.deep = true
+            vm.dbg.all = false
+        }
+        // Where the calls in progress return to.
+        let files: Vec<u32> = []
+        if vm.dbg.mode != 0 { for f in vm.frames { files.push(p.funs[f.fun.to_u64()].file) } }
+        for f in files { if vm.shown_file(p, f) { vm.arm(mut p, f) } }
+    }
+    if vm.dbg.mode != 0 { vm.arm_all(mut p) }
+    .Undef
+}
+
+fn n_X_debugErrors(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.dbg.errors = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    .Undef
+}
+
+/// The instruction frame `i` of the stopped program is at.
+fn Vm.stopped_at(vm: Vm, i: u64) -> u64 {
+    if i + 1 >= vm.dbg.top { vm.dbg.at } else {
+        let r = vm.real(vm.frames[i + 1].ret)
+        if r == 0 { 0 } else { r - 1 }
+    }
+}
+
+/// `%debugFrames(running)`, the calls a stop or a tick came in the middle of: number, function's number, file, position, the function, its start and name for each, innermost first.
+fn n_X_debugFrames(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let out: Vec<Value> = []
+    if !vm.dbg.inside {
+        if !vm.truthy(vm.arg(a, 0)) { return vm.array(out) }
+        vm.dbg.top = vm.frames.len()
+        vm.dbg.at = 0
+    }
+    let keep = vm.pins.len()
+    let i = std.num.min(vm.dbg.top, vm.frames.len())
+    while i != 0 {
+        i -= 1
+        let (fun, me) = (vm.frames[i].fun.to_u64(), vm.frames[i].me)
+        let file = p.funs[fun].file
+        if !vm.shown_file(p, file) { continue }
+        let at = vm.stopped_at(i)
+        let name = vm.s(vm.h.atoms.names[p.funs[fun].name.to_u64()])
+        let row = vm.array([.Num(i.to_f64()), .Num(fun.to_f64()), .Num(file.to_f64()), .Num(p.pos[at].to_f64()), if me == NONE { .Undef } else { .Obj(me) }, .Num(p.funs[fun].pos.to_f64()), name])
+        vm.pins.push(row)
+        out.push(row)
+    }
+    let r = vm.array(out)
+    vm.pins.truncate(keep)
+    r
+}
+
+/// Where the variables of a stopped frame are that its program can name there, from the outermost in: the name, the cell
+/// or undefined, the register it is in otherwise, and how deep (0 for captures). A capture that never changes is there with its value
+/// and its number.
+fn Vm.seen_at(mut vm: Vm, mut p: Prog, i: u64) -> Vec<(u32, Value, u64, u32)> {
+    let out: Vec<(u32, Value, u64, u32)> = []
+    if i >= vm.dbg.top { return out }
+    let (fun, me, base) = (vm.frames[i].fun.to_u64(), vm.frames[i].me, vm.frames[i].base)
+    let file = p.funs[fun].file
+    vm.look(mut p, file)
+    let first = p.files[file.to_u64()].first.to_u64()
+    let list = vm.dbg.looks.get(file) ?? []
+    if fun < first || fun - first >= list.len() { return out }
+    let l = list[fun - first].clone()
+    let pc = (vm.stopped_at(i) - p.funs[fun].start.to_u64()).to_u32()
+    // What a module imports is in its own scope.
+    let outer: u32 = if p.funs[fun].pos == 0 && p.funs[fun].name == A_EMPTY && p.files[file.to_u64()].how.goal is .Module { 1 } else { 0 }
+    if me != NONE { for k in 0..l.ups.len() { if k < vm.h.rest[me.to_u64()].elems.len() { out.push((l.ups[k], vm.h.rest[me.to_u64()].elems[k], k, outer)) } } }
+    for s in l.seen {
+        if s.from > pc || s.to <= pc || s.home == 2 { continue }
+        let at = base + s.reg.to_u64()
+        out.push((s.atom, if s.home == 1 { vm.regs[at] } else { .Undef }, at, std.num.max(s.depth, 1)))
+    }
+    out
+}
+
+/// What is in a register, for others to have.
+fn Vm.shown(mut vm: Vm, at: u64) -> Value {
+    if vm.regs[at] is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Array { vm.h.objs[o.to_u64()].flags |= F_SHOWN }
+    vm.regs[at]
+}
+
+/// `%debugScope(frame)`: depth, name and value of each variable; one without a value yet is a hole.
+fn n_X_debugScope(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let i = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let out: Vec<Value> = []
+    let keep = vm.pins.len()
+    for (atom, cell, at, depth) in vm.seen_at(mut p, i) {
+        let name = vm.h.atoms.names[atom.to_u64()].clone()
+        if name == "" || name.starts_with("%") || atom == A_THIS || atom == A_NEWT || atom == A_WITH || atom == A_FIELDS { continue }
+        let v = match cell {
+            .Cell(c) => vm.h.cells[c.to_u64()]
+            _ if depth != 0 => vm.shown(at)
+            x => x
+        }
+        if v is .Later(x) { v = vm.bring(mut p, x) }
+        if v is .Hole | .Cell(_) { v = .Undef }
+        let s = vm.s(name)
+        vm.pins.push(s)
+        for x in [Value.Num(depth.to_f64()), s, v] { out.push(x) }
+    }
+    let r = vm.array(out)
+    vm.pins.truncate(keep)
+    r
+}
+
+/// `%debugEval(frame, source)`: runs code as if it stood where the frame is.
+fn n_X_debugEval(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let i = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let src = vm.to_text(mut p, vm.arg(a, 1))?
+    if !vm.dbg.inside || i >= vm.dbg.top { return .Undef }
+    let vars: Vec<(u32, u32, u32)> = []
+    let cells: Vec<Value> = []
+    let back: Vec<(u64, u32)> = []
+    let mine: Vec<(u64, u32)> = []
+    let keep = vm.pins.len()
+    for (atom, cell, at, depth) in vm.seen_at(mut p, i) {
+        let v = cell
+        if !(v is .Cell(_)) {
+            if depth != 0 && at == 0 { continue }
+            let x = if depth == 0 { cell } else { vm.shown(at) }
+            let c = vm.h.cell(x)
+            v = .Cell(c)
+            if depth == 0 { mine.push((at, c)) } else { back.push((at, c)) }
+        }
+        vm.pins.push(v)
+        vars.push((atom, cells.len().to_u32(), 0))
+        cells.push(v)
+    }
+    let (fun, me, base) = (vm.frames[i].fun.to_u64(), vm.frames[i].me, vm.frames[i].base)
+    let how = How { goal: .Eval, trusted: false, params: [], site: .Some(EvalSite { vars, privs: [], strict: p.funs[fun].flags & FN_SLOPPY == 0, host: if p.funs[fun].flags & FN_METHOD != 0 { .Method } else { .Normal } }), look: false, plain: false, natives: false, strict: false, open: false }
+    let home = vm.realm
+    if me != NONE { vm.enter_realm(vm.realm_of(me)) }
+    let made = try { vm.add_source(mut p, src, "", how, 0, 0)? }
+    let r: Result<Value, Thrown> = match move made {
+        .Err(e) => .Err(e)
+        .Ok(f) => {
+            let g = p.files[f.to_u64()].fun
+            let c = vm.closure(mut p, p.files[0].fun, base)
+            if c is .Obj(o) {
+                let own: Vec<Value> = []
+                for from in p.funs[g.to_u64()].ups { own.push(cells[from.to_u64()]) }
+                vm.h.objs[o.to_u64()].a = g
+                vm.h.touch(o.to_u64())
+                vm.h.rest[o.to_u64()].elems = own
+                vm.h.odd[o.to_u64()] = 1
+            }
+            vm.enter_realm(home)
+            let this = vm.regs[base]
+            for (atom, cell, _, depth) in vm.seen_at(mut p, i) { if atom == A_THIS { if cell is .Cell(x) { this = vm.h.cells[x.to_u64()] } else if depth == 0 { this = cell } } }
+            if this is .Hole | .Cell(_) { this = .Undef }
+            try { vm.call(mut p, c, this, [])? }
+        }
+    }
+    vm.enter_realm(home)
+    for (at, c) in back {
+        vm.regs[at] = vm.h.cells[c.to_u64()]
+        let _ = vm.shown(at)
+    }
+    if me != NONE { for (k, c) in mine { vm.h.touch(me.to_u64()); vm.h.rest[me.to_u64()].elems[k] = vm.h.cells[c.to_u64()] } }
+    vm.pins.truncate(keep)
+    r?
+}
+
+/// `%pure(on?)`: while on, changing anything that was there before is an error.
+fn n_X_pure(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.truthy(vm.arg(a, 0)) {
+        vm.pure = vm.h.objs.len().to_u32()
+        vm.pure_cells = vm.h.cells.len().to_u32()
+        vm.pure_depth = vm.frames.len()
+        vm.h.runs.push(vm.h.free_at | vm.h.free_end << 32)
+        vm.pure_free = (std.mem.take(mut vm.h.runs), vm.h.free_cells.clone())
+        vm.h.free_at = 0
+        vm.h.free_end = 0
+        vm.h.lists = NONE
+        vm.h.free_cells = []
+        vm.pure_at = (vm.h.obj_at, vm.h.cell_at)
+        vm.h.obj_at = vm.h.objs.len()
+        vm.h.cell_at = vm.h.cells.len()
+        return .Undef
+    }
+    if vm.pure != 0 {
+        // What was made in the meantime is beyond the places that are still to be given out.
+        for i in vm.pure.to_u64()..vm.h.objs.len() {
+            vm.h.obj_marks[i] = TOUCHED
+            vm.h.grey_objs.push(i.to_u32())
+        }
+        for i in vm.pure_cells.to_u64()..vm.h.cells.len() {
+            vm.h.cell_marks[i] = TOUCHED
+            vm.h.grey_cells.push(i.to_u32())
+        }
+        vm.h.obj_at = vm.pure_at.0
+        vm.h.cell_at = vm.pure_at.1
+        vm.h.obj_low = std.num.min(vm.h.obj_low, vm.h.obj_at)
+        vm.h.cell_low = std.num.min(vm.h.cell_low, vm.h.cell_at)
+    }
+    vm.pure = 0
+    for r in vm.pure_free.0 { if r & 0xffff_ffff != r >> 32 { vm.h.runs.push(r) } }
+    for k in vm.pure_free.1 { vm.h.free_cells.push(k) }
+    vm.pure_free = ([], [])
+    let hit = vm.due.hit == 3
+    if hit { vm.due.hit = 0 }
+    .Bool(hit)
+}
+
+/// `%cover(on?)` and `%coverage(reset?)`: how often functions and their parts ran.
+fn n_X_cover(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    p.counting = vm.truthy(vm.arg(a, 0))
+    .Undef
+}
+
+/// `%coverage()`: file, name, start and end of each function that counts, then start, end and count of its parts. An end
+/// or a start that is not said is -1. The counts begin anew.
+fn n_X_coverage(mut vm: Vm, mut p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    let parts: Map<u32, Vec<u64>> = Map.new()
+    let order: Vec<u32> = []
+    for i in 0..p.slots.len() {
+        let f = p.slots[i].fun
+        if parts.lookup(f) is .None {
+            order.push(f)
+            parts.insert(f, [])
+        }
+        let l = parts.get(f) ?? []
+        l.push(i)
+        parts.insert(f, l)
+    }
+    let rows: Vec<Value> = []
+    let keep = vm.pins.len()
+    // Where characters outside ASCII stand, an index in the bytes is not one in the text.
+    let (known, units): (u32, Vec<u32>) = (NO_INDEX, [])
+    for f in order {
+        if f == NO_INDEX { continue }
+        let x = f.to_u64()
+        let (file, name, pos, end) = (p.funs[x].file, p.funs[x].name, p.funs[x].pos, p.funs[x].end)
+        if file != known {
+            known = file
+            units = []
+            let src = std.bytes.of_str(p.files[file.to_u64()].src)
+            let plain = true
+            for b in src { if b >= 128 { plain = false } }
+            if !plain {
+                let n: u32 = 0
+                for b in src {
+                    units.push(n)
+                    if b < 128 || b >= 192 { n += if b >= 240 { 2 } else { 1 } }
+                }
+                units.push(n)
+            }
+        }
+        if p.guesses.lookup(f) is .Some(g) { if name == A_EMPTY || vm.h.atoms.names[g.to_u64()].ends_with("et ${vm.h.atoms.names[name.to_u64()]}") { name = g } }
+        let row: Vec<Value> = [.Num(file.to_f64()), vm.atom_value(name), .Num(p.funs[x].flags.to_f64())]
+        for at in [pos, end] { row.push(.Num(unit_of(units, at))) }
+        for i in parts.get(f) ?? [] {
+            for at in [p.slots[i].start, p.slots[i].end] { row.push(.Num(unit_of(units, at))) }
+            row.push(.Num(p.slots[i].count.to_f64()))
+            p.slots[i].count = 0
+        }
+        let v = vm.array(row)
+        vm.pins.push(v)
+        rows.push(v)
+    }
+    let out = vm.array(rows)
+    vm.pins.truncate(keep)
+    out
+}
+
+fn unit_of(units: Vec<u32>, at: u32) -> f64 {
+    if at == NO_INDEX { return -1.0 }
+    if at == NO_INDEX - 1 { return -2.0 }
+    if at.to_u64() < units.len() { units[at.to_u64()].to_f64() } else { at.to_f64() }
+}
+
+/// `%debugWhere(function)`: the file it is in and where it starts there, for one with a source.
+fn n_X_debugWhere(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let v = vm.arg(a, 0)
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Func {
+        let f = p.funs[vm.h.objs[o.to_u64()].a.to_u64()]
+        if vm.shown_file(p, f.file) { return vm.array([.Num(f.file.to_f64()), .Num(f.pos.to_f64())]) }
+    }
+    .Undef
+}

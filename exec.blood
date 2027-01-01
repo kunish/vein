@@ -1,0 +1,1305 @@
+/// The interpreter loop. Common cases are handled in place; everything else is a call away.
+namespace vein
+
+/// Runs until the frame marked Nested returns.
+pub fn Vm.run(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } {
+    if vm.depth >= MAX_DEPTH {
+        while vm.frames.len() != 0 {
+            let f = vm.frames.pop() ?? NO_FRAME
+            vm.ip = f.ret
+            if f.kind is .Nested { break }
+        }
+        fail vm.range_error(mut p, "Maximum call stack size exceeded")
+    }
+    vm.depth += 1
+    loop {
+        let r = try { exec(mut vm, mut p)? } catch {
+            Thrown { .. } => match vm.unwind(mut p) {
+                .Go => continue
+                .Out => {
+                    vm.depth -= 1
+                    fail Thrown {}
+                }
+                .Done(v) => v
+            }
+        }
+        vm.depth -= 1
+        return r
+    }
+}
+
+const NO_FRAME: Frame = Frame { fun: 0, me: NONE, base: 0, ret: 0, dst: 0, args: 0, kind: .Drop, nt: .Undef, gen: NONE, code: 0 }
+
+@derive(Copy)
+enum Unwound { Go, Out, Done(Value) }
+
+/// Notes where the program is, or where it called the machine's own code from.
+fn Vm.note_throw(mut vm: Vm, p: Prog) {
+    let i = vm.frames.len()
+    let ip = vm.ip
+    while i != 0 {
+        i -= 1
+        let f = vm.frames[i]
+        if ip != 0 && f.fun.to_u64() < p.funs.len() && !vm.inner_file(p, p.funs[f.fun.to_u64()].file) {
+            vm.threw = (p.funs[f.fun.to_u64()].file, p.pos[ip - 1])
+            return
+        }
+        ip = f.ret
+    }
+}
+
+/// Finds who catches `vm.exc`, dropping the frames in between.
+fn Vm.unwind(mut vm: Vm, mut p: Prog) -> Unwound needs { Host } {
+    let ip = vm.real(vm.ip)
+    if vm.frames.len() != 0 && ip != 0 {
+        let fun = vm.frames[vm.frames.len() - 1].fun.to_u64()
+        let again = vm.flying && vm.flown == vm.exc
+        // At the end of a `finally` the error only goes on.
+        if fun < p.funs.len() && p.code[ip - 1].op is .Throw && p.code[ip - 1].c == 1 { again = true }
+        if !again && fun < p.funs.len() { vm.note_throw(p) }
+        vm.flying = false
+        if !again && vm.dbg.errors != 0 && !vm.dbg.inside && vm.exit is .None && fun < p.funs.len() && !vm.inner_file(p, p.funs[fun].file) && (vm.dbg.errors == 2 || !vm.will_catch(p)) {
+            let at = vm.ip
+            let _ = try { vm.halt(mut p, ip - 1, 3)? }
+            vm.ip = at
+        }
+    }
+    while vm.frames.len() != 0 {
+        let f = vm.frames[vm.frames.len() - 1]
+        // Nothing catches process.exit(), nor does what a time limit was set on notice when it is over.
+        let deaf = vm.exit is .Some(_) || vm.due.hit != 0 && vm.frames.len() > vm.due.depth
+        for h in if deaf { p.funs[0].handlers } else { p.funs[f.fun.to_u64()].handlers } {
+            if !deaf && ip > h.start.to_u64() && ip <= h.end.to_u64() {
+                vm.regs[f.base + h.reg.to_u64()] = vm.exc
+                // What Node's binding layer catches it only passes on.
+                if vm.inner_file(p, p.funs[f.fun.to_u64()].file) {
+                    vm.flying = true
+                    vm.flown = vm.exc
+                }
+                vm.exc = .Undef
+                vm.ip = h.target.to_u64()
+                return .Go
+            }
+        }
+        let _ = vm.frames.pop() ?? NO_FRAME
+        if f.gen != NONE {
+            let g = f.gen.to_u64()
+            let only = vm.not_waited(f.gen)
+            let first = only || vm.h.rest[g].num == 0.0
+            if !only { vm.h.rest[g].num = 3.0 }
+            if !deaf && (only || vm.h.objs[g].flags & F_CTOR != 0) {
+                let q: Value = if only { .Obj(f.gen) } else { vm.h.slot(g, 0) }
+                let e = vm.exc
+                if q is .Obj(o) { vm.reject(mut p, o, e) }
+                vm.ip = f.ret
+                vm.exc = .Undef
+                let v: Value = if first { q } else { .Undef }
+                if f.kind is .Nested { return .Done(v) }
+                vm.deliver_plain(f, v)
+                return .Go
+            }
+            if !deaf && vm.h.objs[g].flags & F_DERIVED != 0 && f.kind is .Nested {
+                let e = vm.exc
+                vm.exc = .Undef
+                vm.h.rest[g].elems = []
+                vm.answer(mut p, f.gen, false, e, true)
+                vm.answer_rest(mut p, f.gen)
+                vm.ip = f.ret
+                return .Done(.Undef)
+            }
+        }
+        if f.kind is .Nested {
+            vm.ip = f.ret
+            vm.flying = true
+            vm.flown = vm.exc
+            return .Out
+        }
+        ip = vm.real(f.ret)
+    }
+    .Out
+}
+
+fn Vm.deliver_plain(mut vm: Vm, f: Frame, v: Value) { if !(f.kind is .Drop) { vm.regs[f.dst] = v } }
+
+@inline(never)
+pub fn Vm.grow(mut vm: Vm, mut p: Prog, want: u64) needs { Host } fails { Thrown } {
+    if want < vm.regs.len() { return }
+    if want > MAX_REGS { fail vm.range_error(mut p, "Maximum call stack size exceeded") }
+    let n = std.num.max(want + 64, vm.regs.len() * 2)
+    while vm.regs.len() < n { vm.regs.push(.Undef) }
+}
+
+/// Whether a function is the constructor of a class that extends another and says nothing about how it is made.
+pub fn passes_on(p: Prog, fun: u32) -> bool { p.funs[fun.to_u64()].flags & FN_DERIVED != 0 && p.code[p.funs[fun.to_u64()].start.to_u64()].op is .Shift }
+
+/// The first constructor at or above this one that does something of its own.
+fn Vm.beyond(vm: Vm, mut p: Prog, o: u32) -> u32 {
+    let q = o
+    while vm.h.objs[q.to_u64()].kind is .Func && passes_on(p, vm.h.objs[q.to_u64()].a) {
+        // There may be fields to fill in.
+        for v in vm.h.rest[q.to_u64()].elems {
+            match v {
+                .Undef | .Null => {}
+                .Cell(k) => if !(vm.h.cells[k.to_u64()] is .Undef | .Null) { return q }
+                _ => return q
+            }
+        }
+        let up = vm.h.proto(q)
+        if up == NONE || !vm.is_ctor(mut p, .Obj(up)) { return q }
+        q = up
+    }
+    q
+}
+
+/// Calls the function in register `at` (its `this` next, then `n` arguments). True when a new frame is
+/// running; false when a native did the work and the result is delivered.
+pub fn Vm.enter(mut vm: Vm, mut p: Prog, at: u64, n: u32, dst: u64, kind: Fk, nt: Value) -> bool needs { Host } fails { Thrown } {
+    let o = if vm.regs[at] is .Obj(o) { o } else { fail vm.not_callable(mut p, vm.regs[at], kind is .New) }
+    let i = o.to_u64()
+    if vm.realm_of(o) != vm.realm {
+        let r = vm.abroad(mut p, at, n, kind is .New, nt)?
+        vm.deliver(mut p, kind, dst, r, vm.ip)?
+        return false
+    }
+    match vm.h.objs[i].kind {
+        .Func => {
+            let fun = vm.h.objs[i].a
+            let flags = p.funs[fun.to_u64()].flags
+            let regs = p.funs[fun.to_u64()].regs.to_u64()
+            let params = p.funs[fun.to_u64()].params
+            if kind is .New {
+                // A class that does not say how it is made: straight on to what it extends. The one that was asked for stays in sight, as
+                // whoever reads the stack expects, unless nothing can go wrong.
+                let q = vm.beyond(mut p, o)
+                if q != o && !(nt is .Obj(top) && top == o) {
+                    vm.regs[at] = .Obj(q)
+                    return vm.enter(mut p, at, n, dst, kind, nt)?
+                }
+                let t = vm.h.objs[q.to_u64()].high
+                if t != 0 && t < MARK_PART && n != 0 && vm.h.objs[q.to_u64()].kind is .Func && vm.realm_of(q) == vm.realm && vm.regs[at + 2] is .Obj(b) && vm.h.objs[b.to_u64()].kind is .Buffer {
+                    let keep = vm.floor
+                    vm.floor = std.num.max(vm.floor, at + n.to_u64() + 2)
+                    let made = try vm.typed_view(mut p, t.to_u32() - 1, vm.regs[at + 2], if n > 1 { vm.regs[at + 3] } else { .Undef }, if n > 2 { vm.regs[at + 4] } else { .Undef }, nt)
+                    vm.floor = keep
+                    let v = made?
+                    if !(v is .Undef) {
+                        // Nobody can give these another prototype, and that they are told to extend another is heard of.
+                        if v is .Obj(x) && nt is .Obj(top) && vm.home == 0.0 && vm.realm_of(top) == 0 && (top == q || vm.h.objs[top.to_u64()].kind is .Func && p.funs[vm.h.objs[top.to_u64()].a.to_u64()].flags & FN_CLASS != 0) {
+                            vm.viewer = Viewer { of: top, epoch: vm.h.epoch, what: t.to_u32() - 1, shape: vm.h.objs[x.to_u64()].shape }
+                        }
+                        vm.deliver(mut p, kind, dst, v, vm.ip)?
+                        return false
+                    }
+                }
+            }
+            if vm.h.debt > vm.h.limit && (vm.settled() || vm.due.on) {
+                let keep = vm.floor
+                vm.floor = std.num.max(vm.floor, at + n.to_u64() + 2)
+                vm.pins.push(nt)
+                let r = try vm.pause(mut p)
+                let _ = vm.pins.pop() ?? .Undef
+                vm.floor = keep
+                r?
+            }
+            let base = at + 1
+            if base + regs + n.to_u64() + 8 >= vm.regs.len() { vm.grow(mut p, base + regs + n.to_u64() + 8)? }
+            if vm.frames.len() >= vm.most { fail vm.range_error(mut p, "Maximum call stack size exceeded") }
+            if n < params { for k in n..params { vm.regs[base + 1 + k.to_u64()] = .Undef } }
+            if kind is .New || flags & FN_CLASS != 0 {
+                if !(kind is .New) && nt is .Undef {
+                    let name = vm.h.atoms.names[p.funs[fun.to_u64()].name.to_u64()].clone()
+                    fail vm.type_error(mut p, if p.files[p.funs[fun.to_u64()].file.to_u64()].path == "vein:prelude" { "Constructor $name requires 'new'" } else { if name == "" { "Class constructors cannot be invoked without 'new'" } else { "Class constructor $name cannot be invoked without 'new'" } })
+                }
+                if flags & (FN_ARROW | FN_METHOD | FN_ASYNC | FN_GEN) != 0 { fail vm.not_callable(mut p, vm.regs[at], true) }
+                vm.regs[base] = if flags & FN_DERIVED != 0 { .Undef } else {
+                    // Asking may run a proxy's trap, which must leave the arguments alone.
+                    let keep = vm.floor
+                    vm.floor = std.num.max(vm.floor, at + n.to_u64() + 2)
+                    let found = try vm.proto_from(mut p, nt, P_OBJECT)
+                    vm.floor = keep
+                    let proto = found?
+                    let fresh = vm.h.obj(.Plain, proto)
+                    // Nothing would say what made it.
+                    if vm.main != 0 && vm.h.find(proto, A_CONSTRUCTOR) == NONE && vm.quiet_get(.Obj(proto), A_CONSTRUCTOR) is .Undef { vm.note_maker(fresh, .Obj(o)) }
+                    .Obj(fresh)
+                }
+            }
+            if vm.clean { for k in base + 1 + std.num.max(n, params).to_u64()..base + regs + 1 { vm.regs[k] = .Undef } }
+            vm.frames.push(Frame { fun, me: o, base, ret: vm.ip, dst, args: n, kind, nt, gen: NONE, code: 0 })
+            vm.ip = p.funs[fun.to_u64()].start.to_u64()
+            vm.jit_call(mut p, fun)
+            true
+        }
+        .Native => {
+            let id = vm.h.objs[i].a
+            if kind is .New && vm.h.objs[i].flags & F_CTOR == 0 { fail vm.not_callable(mut p, vm.regs[at], true) }
+            match nat_of(id) {
+                .Function_prototype_call => {
+                    if n == 0 {
+                        vm.regs[at] = vm.regs[at + 1]
+                        vm.regs[at + 1] = .Undef
+                        return vm.enter(mut p, at, 0, dst, kind, nt)?
+                    }
+                    return vm.enter(mut p, at + 1, n - 1, dst, kind, nt)?
+                }
+                .Function_prototype_apply => {
+                    let list: Value = if n > 1 { vm.regs[at + 3] } else { .Undef }
+                    let this: Value = if n > 0 { vm.regs[at + 2] } else { .Undef }
+                    if !vm.callable(vm.regs[at + 1]) { fail vm.not_applied(mut p, vm.regs[at + 1]) }
+                    vm.regs[at] = vm.regs[at + 1]
+                    vm.regs[at + 1] = this
+                    let count: u32 = if list is .Undef | .Null { 0 } else { vm.spread(mut p, at + 2, list)? }
+                    return vm.enter(mut p, at, count, dst, kind, nt)?
+                }
+                .Reflect_apply => {
+                    if n == 0 || !vm.callable(vm.regs[at + 2]) { fail vm.not_applied(mut p, if n > 0 { vm.regs[at + 2] } else { .Undef }) }
+                    let list: Value = if n > 2 { vm.regs[at + 4] } else { .Undef }
+                    vm.regs[at] = vm.regs[at + 2]
+                    vm.regs[at + 1] = if n > 1 { vm.regs[at + 3] } else { .Undef }
+                    let count = vm.spread(mut p, at + 2, list)?
+                    return vm.enter(mut p, at, count, dst, kind, nt)?
+                }
+                .Generator_prototype_next => return vm.enter_gen(mut p, vm.regs[at + 1], 0, if n > 0 { vm.regs[at + 2] } else { .Undef }, dst, kind)?
+                .Generator_prototype_throw => return vm.enter_gen(mut p, vm.regs[at + 1], 1, if n > 0 { vm.regs[at + 2] } else { .Undef }, dst, kind)?
+                .Generator_prototype_return => return vm.enter_gen(mut p, vm.regs[at + 1], 2, if n > 0 { vm.regs[at + 2] } else { .Undef }, dst, kind)?
+                _ => {}
+            }
+            if vm.pure != 0 { vm.pure_native(nat_of(id), vm.regs[at + 1], if n > 0 { vm.regs[at + 2] } else { .Undef })? }
+            let keep = vm.floor
+            vm.floor = std.num.max(vm.floor, at + n.to_u64() + 2)
+            let a = Args { this: vm.regs[at + 1], at: at + 2, n, nt: if kind is .New { nt } else { .Undef } }
+            let r = try { native(mut vm, mut p, nat_of(id), o, a)? } catch {
+                Thrown { .. } => {
+                    vm.floor = keep
+                    fail Thrown {}
+                }
+            }
+            vm.floor = keep
+            if kind is .Normal {
+                // It was written in two halves: taken as one, the processor would wait until both have arrived.
+                match r {
+                    .Num(x) => vm.regs[dst] = .Num(x)
+                    .Str(s) => vm.regs[dst] = .Str(s)
+                    .Obj(x) => vm.regs[dst] = .Obj(x)
+                    .Bool(x) => vm.regs[dst] = .Bool(x)
+                    .Undef => vm.regs[dst] = .Undef
+                    .Null => vm.regs[dst] = .Null
+                    .Sym(x) => vm.regs[dst] = .Sym(x)
+                    .Big(x) => vm.regs[dst] = .Big(x)
+                    .Cell(x) => vm.regs[dst] = .Cell(x)
+                    .Hole => vm.regs[dst] = .Hole
+                    .Later(x) => vm.regs[dst] = .Later(x)
+                }
+                return false
+            }
+            let v: Value = match r {
+                .Num(x) => .Num(x)
+                .Str(s) => .Str(s)
+                .Obj(x) => .Obj(x)
+                .Bool(x) => .Bool(x)
+                .Undef => .Undef
+                .Null => .Null
+                .Sym(x) => .Sym(x)
+                .Big(x) => .Big(x)
+                .Cell(x) => .Cell(x)
+                .Hole => .Hole
+                .Later(x) => .Later(x)
+            }
+            vm.deliver(mut p, kind, dst, v, vm.ip)?
+            false
+        }
+        .Bound => {
+            let extra = vm.h.rest[i].elems.len() - 2
+            if at + n.to_u64() + extra + 8 >= vm.regs.len() { vm.grow(mut p, at + n.to_u64() + extra + 8)? }
+            let k = n.to_u64()
+            while k != 0 {
+                k -= 1
+                vm.regs[at + 2 + extra + k] = vm.regs[at + 2 + k]
+            }
+            for e in 0..extra { vm.regs[at + 2 + e] = vm.h.rest[i].elems[2 + e] }
+            vm.regs[at] = vm.h.rest[i].elems[0]
+            vm.regs[at + 1] = vm.h.rest[i].elems[1]
+            vm.enter(mut p, at, n + extra.to_u32(), dst, kind, if nt is .Obj(x) && x == o { vm.regs[at] } else { nt })?
+        }
+        .Proxy => {
+            let args: Vec<Value> = []
+            for k in 0..n { args.push(vm.regs[at + 2 + k.to_u64()]) }
+            let r = vm.proxy_call(mut p, o, vm.regs[at + 1], args, kind is .New, nt)?
+            vm.deliver(mut p, kind, dst, r, vm.ip)?
+            false
+        }
+        _ => fail vm.not_callable(mut p, vm.regs[at], kind is .New)
+    }
+}
+
+/// Runs a call to a function of another realm there, start to end.
+fn Vm.abroad(mut vm: Vm, mut p: Prog, at: u64, n: u32, make: bool, nt: Value) -> Value needs { Host } fails { Thrown } {
+    let args: Vec<Value> = []
+    for k in 0..n { args.push(vm.regs[at + 2 + k.to_u64()]) }
+    let (f, this, home) = (vm.regs[at], vm.regs[at + 1], vm.realm)
+    let keep = vm.floor
+    vm.floor = std.num.max(vm.floor, at + n.to_u64() + 2)
+    if f is .Obj(o) { vm.enter_realm(vm.realm_of(o)) }
+    let r = try vm.invoke(mut p, f, this, args, if make { if nt is .Undef { f } else { nt } } else { .Undef })
+    vm.enter_realm(home)
+    vm.floor = keep
+    r?
+}
+
+/// The prototype new objects get from their constructor, or a built-in one.
+pub fn Vm.proto_from(mut vm: Vm, mut p: Prog, nt: Value, fallback: u64) -> u32 needs { Host } fails { Thrown } {
+    if nt is .Obj(o) {
+        vm.ripen(mut p, o)
+        // Where functions of this layout have theirs.
+        let i = o.to_u64()
+        if vm.h.objs[i].kind is .Func | .Native {
+            let s = vm.h.objs[i].shape
+            let k = (s & 7).to_u64()
+            if vm.made_by[k].0 != s {
+                let at = vm.h.find(o, A_PROTOTYPE)
+                vm.made_by[k] = (s, if at == NONE || at >> 24 & P_ACCESSOR.to_u32() != 0 { NONE } else { at & 0xffffff })
+                if vm.h.shapes[s.to_u64()].dict { vm.h.shapes[s.to_u64()].seen = true }
+            }
+            if vm.made_by[k].1 != NONE && vm.h.slot(i, vm.made_by[k].1.to_u64()) is .Obj(x) { return x }
+        }
+        let q = vm.get(mut p, nt, A_PROTOTYPE)?
+        if q is .Obj(x) { return x }
+    }
+    vm.protos[fallback]
+}
+
+/// Copies an array's or array-like's items into registers from `at`; returns how many.
+fn Vm.spread(mut vm: Vm, mut p: Prog, at: u64, list: Value) -> u32 needs { Host } fails { Thrown } {
+    let o = if list is .Obj(o) { o } else { fail vm.type_error(mut p, "CreateListFromArrayLike called on non-object") }
+    let x = o.to_u64()
+    if vm.h.objs[x].kind is .Array {
+        let n = vm.h.rest[x].elems.len()
+        vm.grow(mut p, at + n + 8)?
+        let k: u64 = 0
+        while k < n && !(vm.h.rest[x].elems[k] is .Hole) {
+            vm.regs[at + k] = vm.h.rest[x].elems[k]
+            k += 1
+        }
+        if k == n { return n.to_u32() }
+    }
+    let items = vm.list_of(mut p, o)?
+    vm.grow(mut p, at + items.len() + 8)?
+    for k in 0..items.len() { vm.regs[at + k] = items[k] }
+    items.len().to_u32()
+}
+
+/// The items of an array or of anything with a length.
+pub fn Vm.list_of(mut vm: Vm, mut p: Prog, o: u32) -> Vec<Value> needs { Host } fails { Thrown } {
+    let out: Vec<Value> = []
+    if vm.h.objs[o.to_u64()].kind is .Array | .Args {
+        for i in 0..vm.h.rest[o.to_u64()].elems.len() {
+            let v = vm.h.rest[o.to_u64()].elems[i]
+            out.push(if v is .Hole { vm.get_at(mut p, .Obj(o), i.to_u32())? } else { v })
+        }
+        if vm.h.objs[o.to_u64()].kind is .Array { return out }
+    }
+    let n = vm.length_of(mut p, .Obj(o))?
+    if n > 10000000.0 { fail vm.range_error(mut p, "Invalid array length") }
+    for i in out.len().to_u32()..n.to_u32() { out.push(vm.get_at(mut p, .Obj(o), i)?) }
+    out.truncate(n.to_u64())
+    out
+}
+
+pub fn Vm.length_of(mut vm: Vm, mut p: Prog, v: Value) -> f64 needs { Host } fails { Thrown } {
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Array { return vm.h.rest[o.to_u64()].elems.len().to_f64() }
+    if v is .Str(s) { return vm.h.str_len(s).to_f64() }
+    let l = vm.get(mut p, v, A_LENGTH)?
+    let n = vm.to_int(mut p, l)?
+    if n < 0.0 { 0.0 } else { std.f64.min(n, 9007199254740991.0) }
+}
+
+fn Vm.not_callable(mut vm: Vm, mut p: Prog, v: Value, ctor: bool) -> Thrown needs { Host } {
+    let what = vm.span_text(mut p, .Callee)
+    if what == "" { what = if v is .Obj(_) { vm.describe(mut p, v) } else if v is .Str(_) { "\"${vm.to_text(mut p, v) ?? ""}\"" } else { vm.to_text(mut p, v) ?? "value" } }
+    vm.type_error(mut p, if ctor { "$what is not a constructor" } else { "$what is not a function" })
+}
+
+/// The same for what `apply` was to call.
+fn Vm.not_applied(mut vm: Vm, mut p: Prog, v: Value) -> Thrown needs { Host } {
+    let what = if v is .Obj(_) { vm.describe(mut p, v) } else if v is .Sym(a) { vm.name_of(a) } else { vm.to_text(mut p, v) ?? "value" }
+    let is = if v is .Null { "null" } else {
+        let t = vm.h.text(vm.h.atom_str(vm.type_of(v)))
+        if t == "object" { "an object" } else { "a $t" }
+    }
+    vm.type_error(mut p, "Function.prototype.apply was called on $what, which is $is and not a function")
+}
+
+fn Vm.no_parts(mut vm: Vm, mut p: Prog, v: Value, name: u32) -> Thrown {
+    let (what, is) = (vm.span_text(mut p, .Callee), if v is .Null { "null" } else { "undefined" })
+    if what == "(intermediate value)" && name != A_EMPTY { return vm.type_error(mut p, "Cannot read properties of $is (reading '${vm.name_of(name)}')") }
+    if what == "" { what = is.clone() }
+    let part = if name == A_EMPTY { "" } else { " property '${vm.name_of(name)}' of" }
+    vm.type_error(mut p, "Cannot destructure$part '$what' as it is $is.")
+}
+
+/// The source of what the current instruction calls or iterates.
+fn Vm.span_text(mut vm: Vm, mut p: Prog, why: Said) -> str {
+    if vm.ip == 0 || vm.frames.len() == 0 { return "" }
+    let ip = (vm.real(vm.ip) - 1).to_u32()
+    let (lo, hi) = (0u64, p.spans.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.spans[mid].ip < ip { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= p.spans.len() || p.spans[lo].ip != ip { return "" }
+    let f = p.funs[vm.frames[vm.frames.len() - 1].fun.to_u64()].file.to_u64()
+    if p.files[f].path == "vein:prelude" { return "" }
+    let s = p.files[f].src[p.spans[lo].start.to_u64()..p.spans[lo].end.to_u64()].clone()
+    if s.starts_with("super.") { return "(intermediate value)${s[5..s.len()]}" }
+    // What is taken apart by `?.` as a whole has no name, a part of it does.
+    let next = p.files[f].src[p.spans[lo].end.to_u64()..].trim_start()
+    let whole = !(next.starts_with("(") || next.starts_with("`") || next.starts_with("?."))
+    let said = vm.say_callee(s, whole, why)
+    if why is .Parts | .Loop { return said }
+    if said == "" { "(intermediate value)" } else { said }
+}
+
+/// Puts a finished call's result where its caller wants it. The caller continues at `ret`.
+fn Vm.deliver(mut vm: Vm, mut p: Prog, kind: Fk, dst: u64, v: Value, ret: u64) needs { Host } fails { Thrown } {
+    vm.ip = ret
+    match kind {
+        // See `enter`.
+        .Normal | .New => match v {
+            .Undef => vm.regs[dst] = .Undef
+            .Num(x) => vm.regs[dst] = .Num(x)
+            .Obj(x) => vm.regs[dst] = .Obj(x)
+            .Str(x) => vm.regs[dst] = .Str(x)
+            _ => vm.regs[dst] = v
+        }
+        .Nested => vm.res = v
+        .Drop => {}
+        .Truth => vm.regs[dst] = .Bool(vm.truthy(v))
+        .Next => {
+            if !(v is .Obj(_)) { let msg = "Iterator result ${vm.to_text(mut p, v) ?? "value"} is not an object"; fail vm.type_error(mut p, msg) }
+            let done = vm.get(mut p, v, A_DONE)?
+            if vm.truthy(done) { vm.exhaust(mut p, ret) } else { vm.regs[dst] = vm.get(mut p, v, A_VALUE)? }
+        }
+    }
+}
+
+/// The iterator of the IterNext just before `ret` has run out: take its jump and mark it spent.
+fn Vm.exhaust(mut vm: Vm, mut p: Prog, ret: u64) {
+    let i = p.code[ret - 1]
+    let base = vm.frames[vm.frames.len() - 1].base
+    vm.regs[base + i.b.to_u64()] = .Undef
+    vm.ip = i.c.to_u64()
+}
+
+/// Ends the running function with a value. True when that also ends this run.
+fn Vm.leave(mut vm: Vm, mut p: Prog, v: Value) -> bool needs { Host } fails { Thrown } {
+    let f = vm.frames.pop() ?? NO_FRAME
+    let r = v
+    if f.gen != NONE && vm.not_waited(f.gen) {
+        vm.resolve(mut p, f.gen, v)
+        r = .Obj(f.gen)
+    } else if f.gen != NONE {
+        let g = f.gen.to_u64()
+        let first = vm.h.rest[g].num == 0.0
+        vm.h.rest[g].num = 3.0
+        if vm.h.objs[g].flags & F_CTOR != 0 {
+            let q = vm.h.slot(g, 0)
+            vm.h.rest[g].elems.clear()
+            if q is .Obj(o) { vm.resolve(mut p, o, v) }
+            // Nothing knows of it any more: the next function that waits can have it.
+            if vm.spare.len() < 64 && vm.h.rest[g].elems.cap() <= 64 {
+                vm.h.objs[g].near[0] = .Undef
+                vm.spare.push(f.gen)
+            }
+            if f.kind is .Nested && !first { return vm.over(mut p, f)? }
+            r = if first { q } else { .Undef }
+        } else if vm.h.objs[g].flags & F_DERIVED != 0 {
+            vm.h.rest[g].elems = []
+            vm.answer(mut p, f.gen, true, v, true)
+            vm.answer_rest(mut p, f.gen)
+            if f.kind is .Nested { return vm.over(mut p, f)? }
+            r = .Undef
+        } else {
+            vm.h.rest[g].elems = []
+            if f.kind is .Next {
+                vm.exhaust(mut p, f.ret)
+                return false
+            }
+            r = vm.iter_result(v, true)
+        }
+    } else if f.kind is .New && !(v is .Obj(_)) {
+        r = vm.regs[f.base]
+    } else if f.kind is .Nested && vm.going == vm.frames.len() { return vm.reacted(mut p, v, f.ret) }
+    vm.deliver(mut p, f.kind, f.dst, r, f.ret)?
+    f.kind is .Nested
+}
+
+pub fn Vm.iter_result(mut vm: Vm, v: Value, done: bool) -> Value {
+    let root = vm.h.root_shape(vm.protos[P_OBJECT])
+    if vm.iter_shape.0 == root {
+        let o = vm.h.obj_shaped(.Plain, vm.iter_shape.1)
+        vm.h.debt += 32
+        vm.h.objs[o.to_u64()].near[0] = v
+        vm.h.objs[o.to_u64()].near[1] = .Bool(done)
+        vm.h.objs[o.to_u64()].count = 2
+        return .Obj(o)
+    }
+    let o = vm.plain()
+    vm.h.add_prop(o, A_VALUE, v, P_ALL)
+    vm.h.add_prop(o, A_DONE, .Bool(done), P_ALL)
+    let shape = vm.h.objs[o.to_u64()].shape
+    if vm.h.dicts[o.to_u64()] is .None && !vm.h.shapes[shape.to_u64()].dict { vm.iter_shape = (root, shape) }
+    .Obj(o)
+}
+
+// Generators and async functions: a frame's registers move to an object and back.
+
+/// Takes the running frame off the stack into its activation object. What is left in registers from `live` on is no longer in use.
+fn Vm.suspend(mut vm: Vm, live: u32) -> Frame {
+    let f = vm.frames.pop() ?? NO_FRAME
+    let g = f.gen.to_u64()
+    let n = live.to_u64()
+    vm.h.touch(g)
+    let have = vm.h.rest[g].elems.len()
+    if have != n + 1 {
+        if have > n { vm.h.rest[g].elems.truncate(n + 1) } else {
+            vm.h.rest[g].elems.reserve(n + 1 - have)
+            for _ in have..n + 1 { vm.h.rest[g].elems.push(.Undef) }
+        }
+        vm.h.rest[g].elems[0] = .Obj(f.me)
+    }
+    for i in 0..n { vm.h.rest[g].elems[i + 1] = vm.regs[f.base + i] }
+    vm.h.objs[g].a = vm.ip.to_u32()
+    // Where machine code would go on: nowhere. Async generators have something else there.
+    if vm.h.objs[g].flags & F_DERIVED == 0 { vm.h.objs[g].b = NONE }
+    f
+}
+
+/// The number of registers of the running function.
+fn Vm.whole(vm: Vm, p: Prog) -> u32 { p.funs[vm.frames[vm.frames.len() - 1].fun.to_u64()].regs }
+
+fn Vm.enter_gen(mut vm: Vm, mut p: Prog, gen: Value, mode: u32, v: Value, dst: u64, kind: Fk) -> bool needs { Host } fails { Thrown } {
+    let g = if gen is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Gen && vm.h.objs[o.to_u64()].flags & F_DERIVED == 0 { o } else { let msg = "next method called on incompatible receiver ${vm.describe(mut p, gen)}"; fail vm.type_error(mut p, msg) }
+    let i = g.to_u64()
+    let state = vm.h.rest[i].num
+    if state == 2.0 { fail vm.type_error(mut p, "Generator is already running") }
+    if state == 1.0 && mode != 0 {
+        // Not started yet: nothing inside can notice.
+        vm.h.rest[i].num = 3.0
+        vm.h.rest[i].elems = []
+        state = 3.0
+    }
+    let there: u32 = if state == 3.0 { vm.realm } else if vm.h.rest[i].elems[0] is .Obj(me) { vm.realm_of(me) } else { vm.realm }
+    if there != vm.realm {
+        let home = vm.realm
+        let ip = vm.ip
+        vm.enter_realm(there)
+        let slot = vm.top(mut p) + 1
+        let keep = vm.floor
+        let ok = try {
+            vm.grow(mut p, slot + 8)?
+            vm.floor = std.num.max(vm.floor, slot + 1)
+            if vm.enter_gen(mut p, gen, mode, v, slot, .Nested)? { vm.res = vm.run(mut p)? }
+        }
+        vm.enter_realm(home)
+        vm.floor = keep
+        vm.ip = ip
+        ok?
+        let r = vm.res
+        vm.deliver(mut p, kind, dst, r, vm.ip)?
+        return false
+    }
+    if state == 3.0 {
+        if mode == 1 { fail vm.throw(v) }
+        let last: Value = if mode == 2 { v } else { .Undef }
+        if kind is .Next {
+            vm.exhaust(mut p, vm.ip)
+        } else {
+            let r = vm.iter_result(last, true)
+            vm.deliver(mut p, kind, dst, r, vm.ip)?
+        }
+        return false
+    }
+    vm.resume(mut p, g, mode, v, dst, kind)?
+    true
+}
+
+/// Puts an activation back on the stack, answering what it was waiting for.
+fn Vm.resume(mut vm: Vm, mut p: Prog, g: u32, mode: u32, v: Value, dst: u64, kind: Fk) needs { Host } fails { Thrown } {
+    let i = g.to_u64()
+    let me = if vm.h.rest[i].elems[0] is .Obj(o) { o } else { NONE }
+    let fun = vm.h.objs[me.to_u64()].a
+    let base = vm.top(mut p) + 1
+    let regs = p.funs[fun.to_u64()].regs.to_u64()
+    if base + regs + 16 >= vm.regs.len() { vm.grow(mut p, base + regs + 16)? }
+    if vm.frames.len() >= vm.most { fail vm.range_error(mut p, "Maximum call stack size exceeded") }
+    vm.regs[base - 1] = .Obj(me)
+    let n = vm.h.rest[i].elems.len() - 1
+    for k in 0..n { vm.regs[base + k] = vm.h.rest[i].elems[k + 1] }
+    if vm.clean { for k in n..regs { vm.regs[base + k] = .Undef } }
+    let fresh = vm.h.rest[i].num == 1.0
+    vm.h.rest[i].num = 2.0
+    vm.frames.push(Frame { fun, me, base, ret: vm.ip, dst, args: 0, kind, nt: .Undef, gen: g, code: 0 })
+    vm.ip = vm.h.objs[i].a.to_u64()
+    if fresh { return }
+    let at = p.code[vm.ip - 1]
+    if mode == 1 && !(at.op is .Yield && at.c & 1 == 1) { fail vm.throw(v) }
+    vm.regs[base + at.a.to_u64()] = v
+    if at.op is .Yield {
+        vm.regs[base + at.b.to_u64()] = .Num(mode.to_f64())
+        if mode == 0 && p.code[vm.ip].op is .Resumed { vm.ip = p.code[vm.ip].c.to_u64() }
+    }
+}
+
+fn Vm.gen_start(mut vm: Vm, mut p: Prog, live: u32) -> bool needs { Host } fails { Thrown } {
+    let n = vm.frames.len() - 1
+    let flags = p.funs[vm.frames[n].fun.to_u64()].flags
+    let wait = flags & FN_ASYNC != 0
+    let proto = vm.proto_from(mut p, .Obj(vm.frames[n].me), if wait { P_ASYNC_GENERATOR } else { P_GENERATOR })?
+    let g = vm.h.obj(.Gen, proto)
+    vm.h.rest[g.to_u64()].num = 1.0
+    if wait { vm.h.objs[g.to_u64()].flags = F_DERIVED | vm.h.objs[g.to_u64()].flags & F_MORE }
+    vm.frames[n].gen = g
+    let f = vm.suspend(live)
+    vm.deliver(mut p, f.kind, f.dst, .Obj(g), f.ret)?
+    f.kind is .Nested
+}
+
+fn Vm.async_start(mut vm: Vm, mut p: Prog) needs { Host } {
+    let q = vm.new_promise()
+    // Until it waits for the first time, the promise stands where its activation would: many never do.
+    vm.frames[vm.frames.len() - 1].gen = q
+    if vm.tracing { vm.trace(mut p, T_INIT, .Obj(q), .Undef) }
+}
+
+/// The function in `f`, that a job woke, waits again or has come to its end. True when that ends this run; false when the next job was to wake
+/// another one and that is running now: all the way out and in again would only cost time.
+fn Vm.over(mut vm: Vm, mut p: Prog, f: Frame) -> bool needs { Host } fails { Thrown } {
+    vm.ip = f.ret
+    vm.res = .Undef
+    let k = vm.job_at
+    if vm.jit.pump != f.gen.to_u64() || k >= vm.jobs.len() || vm.jobs[k].what != JOB_RESUME || vm.jit.quiet == 0 || k >= 4096 { return true }
+    if vm.h.debt > vm.h.limit || vm.due.on || vm.exit is .Some(_) { return true }
+    let (g, mode, v) = (vm.jobs[k].who, vm.jobs[k].mode, vm.jobs[k].x)
+    let i = g.to_u64()
+    if vm.h.rest[i].num != 1.25 { return true }
+    if vm.h.rest[i].elems[0] is .Obj(me) && vm.realm_of(me) == vm.realm {} else { return true }
+    vm.job_at = k + 1
+    if vm.job_at == vm.jobs.len() {
+        vm.jobs.clear()
+        vm.job_at = 0
+    }
+    vm.frame = .Undef
+    vm.jit.pump = g.to_u64()
+    vm.resume(mut p, g, mode, v, 0, .Nested)?
+    false
+}
+
+/// Whether the running function was woken by a job, no other job is waiting, and nothing can come between it and the job that would wake it
+/// again: then an `await` for what is known already can as well go on at once.
+@inline
+fn Vm.nothing_else(vm: Vm) -> bool { vm.jit.pump == vm.frames[vm.frames.len() - 1].gen.to_u64() && vm.job_at == vm.jobs.len() && vm.jit.quiet != 0 }
+
+/// What an `await` for `v` gives if that is no matter of waiting, or `.Hole`.
+fn Vm.known_already(mut vm: Vm, v: Value) -> Value {
+    if v is .Obj(o) {
+        if vm.h.objs[o.to_u64()].kind is .Promise && vm.h.objs[o.to_u64()].a == 1 && vm.own_promise(o) { vm.outcome(o) } else { .Hole }
+    } else { v }
+}
+
+/// Whether what a frame has as its activation is only the promise of an async function that has not waited yet.
+@inline
+pub fn Vm.not_waited(vm: Vm, g: u32) -> bool { vm.h.objs[g.to_u64()].kind is .Promise }
+
+/// The activation of the running async function, which it needs now.
+fn Vm.activation(mut vm: Vm) -> u32 {
+    let n = vm.frames.len() - 1
+    let q = vm.frames[n].gen
+    if q == NONE || !vm.not_waited(q) { return q }
+    let g = vm.spare.pop() ?? NONE
+    if g == NONE { g = vm.h.obj(.Gen, NONE) } else {
+        vm.h.objs[g.to_u64()].a = 0
+        vm.h.objs[g.to_u64()].b = NONE
+        vm.h.rest[g.to_u64()].num = 0.0
+    }
+    vm.h.touch(g.to_u64())
+    // Written where it stays: a value made in pieces and copied whole right away keeps the processor waiting.
+    vm.h.objs[g.to_u64()].near[0] = .Obj(q)
+    vm.h.objs[g.to_u64()].count = 1
+    vm.h.objs[g.to_u64()].flags = F_CTOR | vm.h.objs[g.to_u64()].flags & F_MORE
+    vm.frames[n].gen = g
+    g
+}
+
+fn Vm.yield_(mut vm: Vm, mut p: Prog, v: Value, live: u32) -> bool needs { Host } fails { Thrown } {
+    let gen = vm.frames[vm.frames.len() - 1].gen
+    if vm.h.objs[gen.to_u64()].flags & F_DERIVED != 0 {
+        vm.answer(mut p, gen, true, v, false)
+        if vm.asked(gen) is .Some(w) {
+            // Somebody has asked for the next one already.
+            let at = p.code[vm.ip - 1]
+            if w.mode == 1 && at.c & 1 == 0 { fail vm.throw(w.v) }
+            let base = vm.base()
+            vm.regs[base + at.a.to_u64()] = w.v
+            vm.regs[base + at.b.to_u64()] = .Num(w.mode.to_f64())
+            if w.mode == 0 && p.code[vm.ip].op is .Resumed { vm.ip = p.code[vm.ip].c.to_u64() }
+            return false
+        }
+        let f = vm.suspend(live)
+        vm.h.rest[gen.to_u64()].num = 1.5
+        return vm.over(mut p, f)?
+    }
+    let f = vm.suspend(live)
+    let g = f.gen.to_u64()
+    vm.h.rest[g].num = 1.5
+    if f.kind is .Next {
+        vm.ip = f.ret
+        vm.regs[f.dst] = v
+    } else {
+        let r = vm.iter_result(v, false)
+        vm.deliver(mut p, f.kind, f.dst, r, f.ret)?
+    }
+    f.kind is .Nested
+}
+
+// Async generators: who asks gets a promise and waits in line while the body runs for one at a time.
+
+/// How somebody asked: 0 for `next`, 1 for `throw`, 2 for `return`; with what; and the promise that is the answer.
+@derive(Copy)
+struct Asked { mode: u32, v: Value, q: Value }
+
+/// The one who is to get the next answer. They stand in a list that `b` is the number of, in threes, from its `num` on.
+fn Vm.asked(vm: Vm, g: u32) -> Option<Asked> {
+    let l = vm.h.objs[g.to_u64()].b
+    if l == NONE { return .None }
+    let at = vm.h.rest[l.to_u64()].num.to_u64()
+    if at >= vm.h.rest[l.to_u64()].elems.len() { return .None }
+    let e = vm.h.rest[l.to_u64()].elems
+    .Some(Asked { mode: if e[at] is .Num(m) { m.to_u32() } else { 0 }, v: e[at + 1], q: e[at + 2] })
+}
+
+/// The promise that an activation settles next.
+pub fn Vm.owes(vm: Vm, g: u32) -> Value {
+    if vm.h.objs[g.to_u64()].flags & F_DERIVED != 0 { return if vm.asked(g) is .Some(w) { w.q } else { .Undef } }
+    if vm.h.slot_len(g.to_u64()) != 0 { vm.h.slot(g.to_u64(), 0) } else { .Undef }
+}
+
+/// Answers the one whose turn it is.
+fn Vm.answer(mut vm: Vm, mut p: Prog, g: u32, ok: bool, v: Value, done: bool) needs { Host } {
+    let w = vm.asked(g) ?? return
+    let l = vm.h.objs[g.to_u64()].b.to_u64()
+    let at = vm.h.rest[l].num + 3.0
+    if at.to_u64() == vm.h.rest[l].elems.len() {
+        vm.h.rest[l].elems.clear()
+        at = 0.0
+    } else if at > 300.0 {
+        vm.h.rest[l].elems.drop_front(at.to_u64())
+        at = 0.0
+    }
+    vm.h.rest[l].num = at
+    let q = if w.q is .Obj(q) { q } else { return }
+    if !ok { return vm.reject(mut p, q, v) }
+    let r = vm.iter_result(v, done)
+    vm.resolve(mut p, q, r)
+}
+
+/// It has come to its end: so do all others who asked.
+fn Vm.answer_rest(mut vm: Vm, mut p: Prog, g: u32) needs { Host } {
+    loop {
+        let w = vm.asked(g) ?? return
+        if w.mode == 2 {
+            // What it is to return is waited for first.
+            let q = try vm.as_promise(mut p, w.v, w.q)
+            match q {
+                .Ok(q) => {
+                    vm.h.rest[g.to_u64()].num = 4.0
+                    let known = vm.known_wait(mut p, q)
+                    vm.react(q, .Obj(g), .Hole, known)
+                    return
+                }
+                .Err(_) => {
+                    let e = vm.exc
+                    vm.exc = .Undef
+                    vm.answer(mut p, g, false, e, true)
+                }
+            }
+        } else { vm.answer(mut p, g, w.mode == 0, if w.mode == 0 { .Undef } else { w.v }, true) }
+    }
+}
+
+fn n_AsyncGenerator_prototype_next(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { vm.ask_for(mut p, a.this, 0, vm.arg(a, 0))? }
+
+fn n_AsyncGenerator_prototype_throw(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { vm.ask_for(mut p, a.this, 1, vm.arg(a, 0))? }
+
+fn n_AsyncGenerator_prototype_return(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { vm.ask_for(mut p, a.this, 2, vm.arg(a, 0))? }
+
+fn Vm.ask_for(mut vm: Vm, mut p: Prog, who: Value, mode: u32, v: Value) -> Value needs { Host } fails { Thrown } {
+    let q = Value.Obj(vm.new_promise())
+    vm.pins.push(q)
+    if vm.tracing { vm.trace(mut p, T_INIT, q, .Undef) }
+    let g = if who is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Gen && vm.h.objs[o.to_u64()].flags & F_DERIVED != 0 { o } else {
+        let msg = "next method called on incompatible receiver ${vm.describe(mut p, who)}"
+        let e = vm.new_error(mut p, vm.protos[P_TYPE_ERROR], msg)
+        if q is .Obj(o) { vm.reject(mut p, o, .Obj(e)) }
+        vm.pins.truncate(vm.pins.len() - 1)
+        return q
+    }
+    let i = g.to_u64()
+    if vm.h.objs[i].b == NONE {
+        let l = vm.array([])
+        if l is .Obj(l) {
+            vm.h.touch(i)
+            vm.h.objs[i].b = l
+        }
+    }
+    let l = vm.h.objs[i].b.to_u64()
+    vm.h.touch(l)
+    for x in [Value.Num(mode.to_f64()), v, q] { vm.h.rest[l].elems.push(x) }
+    if vm.h.rest[i].num == 1.0 && mode != 0 {
+        // Not started yet: nothing inside can notice.
+        vm.h.rest[i].num = 3.0
+        vm.h.rest[i].elems = []
+    }
+    let state = vm.h.rest[i].num
+    if state == 3.0 { vm.answer_rest(mut p, g) } else if state == 1.0 || state == 1.5 {
+        let r = try vm.wake(mut p, g, mode, v)
+        if r is .Err(_) {
+            vm.pins.truncate(vm.pins.len() - 1)
+            r?
+        }
+    }
+    vm.pins.truncate(vm.pins.len() - 1)
+    q
+}
+
+/// For hooks: the promise that a wait for `q` is known by, if somebody listens.
+fn Vm.known_wait(mut vm: Vm, mut p: Prog, q: u32) -> Value needs { Host } {
+    if !vm.tracing { return .Hole }
+    let t = Value.Obj(vm.new_promise())
+    vm.pins.push(.Obj(q))
+    vm.pins.push(t)
+    vm.trace(mut p, T_INIT, t, .Obj(q))
+    vm.pins.truncate(vm.pins.len() - 2)
+    t
+}
+
+fn Vm.await(mut vm: Vm, mut p: Prog, v: Value, live: u32) -> bool needs { Host } fails { Thrown } {
+    if vm.nothing_else() {
+        let x = vm.known_already(v)
+        if !(x is .Hole) {
+            let base = vm.base()
+            vm.regs[base + p.code[vm.ip - 1].a.to_u64()] = x
+            return false
+        }
+    }
+    let g = vm.activation()
+    if !(v is .Obj(_)) && !vm.tracing {
+        // Nobody could get hold of the promise there would be.
+        let f = vm.suspend(live)
+        let first = vm.h.rest[g.to_u64()].num == 0.0
+        vm.h.rest[g.to_u64()].num = 1.25
+        vm.carry(vm.frame, .Obj(g))
+        vm.enqueue_wake(g, 0, v, .Hole)
+        if f.kind is .Nested && !first { return vm.over(mut p, f)? }
+        vm.deliver(mut p, f.kind, f.dst, if first { vm.h.slot(g.to_u64(), 0) } else { .Undef }, f.ret)?
+        return f.kind is .Nested
+    }
+    let outer = vm.owes(g)
+    let q = if v is .Obj(o) && vm.own_quick(o) { o } else { vm.as_promise(mut p, v, outer)? }
+    let known = vm.known_wait(mut p, q)
+    let f = vm.suspend(live)
+    let first = vm.h.rest[g.to_u64()].num == 0.0
+    vm.h.rest[g.to_u64()].num = 1.25
+    vm.wait_for(q, g, known)
+    if f.kind is .Nested && !first { return vm.over(mut p, f)? }
+    let r = if first { vm.h.slot(g.to_u64(), 0) } else { Value.Undef }
+    vm.deliver(mut p, f.kind, f.dst, r, f.ret)?
+    f.kind is .Nested
+}
+
+/// Stops a module's code between its declarations and its first statement.
+fn Vm.park(mut vm: Vm, mut p: Prog) -> bool needs { Host } fails { Thrown } {
+    let n = vm.frames.len() - 1
+    if vm.frames[n].gen == NONE {
+        let made = vm.h.obj(.Gen, NONE)
+        vm.frames[n].gen = made
+    } else { let _ = vm.activation() }
+    let f = vm.suspend(vm.whole(p))
+    vm.h.rest[f.gen.to_u64()].num = 1.0
+    vm.deliver(mut p, f.kind, f.dst, .Obj(f.gen), f.ret)?
+    f.kind is .Nested
+}
+
+/// Makes what a linked module declares: from then on others can call its functions.
+pub fn Vm.prepare_module(mut vm: Vm, mut p: Prog, file: u32) needs { Host } fails { Thrown } {
+    let f = file.to_u64()
+    if vm.modules[f].parked != NONE { return }
+    let me = vm.file_function(p, file)
+    let cells: Vec<Value> = []
+    for c in vm.modules[f].cells { cells.push(.Cell(c)) }
+    if me is .Obj(o) { vm.h.touch(o.to_u64()); vm.h.rest[o.to_u64()].elems = cells }
+    if vm.call(mut p, me, .Undef, [])? is .Obj(g) { vm.modules[f].parked = g }
+}
+
+/// Runs a module's own code; gives a promise when it awaits at its top.
+pub fn Vm.run_module(mut vm: Vm, mut p: Prog, file: u32) -> Value needs { Host } fails { Thrown } {
+    let f = file.to_u64()
+    vm.prepare_module(mut p, file)?
+    let g = vm.modules[f].parked
+    vm.modules[f].parked = NONE
+    if g == NONE { .Undef } else { vm.unpark(mut p, g)? }
+}
+
+/// Goes on with a module's code from after what it declares.
+pub fn Vm.unpark(mut vm: Vm, mut p: Prog, g: u32) -> Value needs { Host } fails { Thrown } {
+    let ip = vm.ip
+    let q: Value = if vm.h.slot_len(g.to_u64()) != 0 { vm.h.slot(g.to_u64(), 0) } else { .Undef }
+    vm.pins.push(q)
+    let was = vm.open()
+    let ok = try {
+        vm.resume(mut p, g, 0, .Undef, 0, .Nested)?
+        if q is .Undef {
+            let top = vm.frames.len() - 1
+            vm.frames[top].gen = NONE
+        }
+        vm.res = vm.run(mut p)?
+    }
+    vm.safe = was
+    let _ = vm.pins.pop() ?? .Undef
+    vm.ip = ip
+    ok?
+    q
+}
+
+// Calling JavaScript from native code.
+
+pub fn Vm.call(mut vm: Vm, mut p: Prog, f: Value, this: Value, args: [Value]) -> Value needs { Host } fails { Thrown } { vm.invoke(mut p, f, this, args, .Undef)? }
+
+pub fn Vm.construct(mut vm: Vm, mut p: Prog, f: Value, args: [Value], nt: Value) -> Value needs { Host } fails { Thrown } { vm.invoke(mut p, f, .Undef, args, nt)? }
+
+fn Vm.invoke(mut vm: Vm, mut p: Prog, f: Value, this: Value, args: [Value], nt: Value) -> Value needs { Host } fails { Thrown } {
+    let at = vm.top(mut p) + 1
+    vm.grow(mut p, at + args.len() + 8)?
+    vm.regs[at] = f
+    vm.regs[at + 1] = this
+    for i in 0..args.len() { vm.regs[at + 2 + i] = args[i] }
+    let (ip, n) = (vm.ip, vm.frames.len())
+    if nt is .Undef {
+        // Whoever calls may hold values of its own: counted as inside from here on, or a collection on the way in would take them.
+        vm.depth += 1
+        let r = try vm.enter(mut p, at, args.len().to_u32(), 0, .Nested, .Undef)
+        vm.depth -= 1
+        if r? {
+            vm.res = vm.run(mut p)?
+        }
+    } else if vm.is_ctor(mut p, f) {
+        // A constructor's frame answers for `this`, so it cannot also be the Nested one; a register takes the result.
+        let slot = at
+        vm.regs[at + 1] = .Undef
+        vm.depth += 1
+        let r = try vm.enter(mut p, at, args.len().to_u32(), slot, .New, nt)
+        vm.depth -= 1
+        if r? {
+            let top = vm.frames.len() - 1
+            vm.res = vm.run_until(mut p, top)?
+        } else {
+            vm.res = vm.regs[slot]
+        }
+    } else {
+        fail vm.not_callable(mut p, f, true)
+    }
+    let _ = n
+    vm.ip = ip
+    vm.res
+}
+
+/// Runs a constructor frame to its end.
+fn Vm.run_until(mut vm: Vm, mut p: Prog, top: u64) -> Value needs { Host } fails { Thrown } {
+    let this = vm.regs[vm.frames[top].base]
+    vm.frames[top].kind = .Nested
+    let r = vm.run(mut p)?
+    if r is .Obj(_) { r } else { this }
+}
+
+// Iteration from native code.
+
+@derive(Copy)
+pub struct It { pub o: Value, pub next: Value }
+
+/// Whether arrays still iterate the way they were born to.
+pub fn Vm.plain_array(mut vm: Vm, p: Prog, v: Value) -> bool {
+    let o = if v is .Obj(o) { o } else { return false }
+    if !(vm.h.objs[o.to_u64()].kind is .Array) || vm.h.proto(o) != vm.protos[P_ARRAY] { return false }
+    if vm.iter_epoch == vm.h.epoch { return true }
+    let ok = vm.quiet_get(.Obj(vm.protos[P_ARRAY]), SYM_ITERATOR) is .Obj(f) && vm.h.objs[f.to_u64()].kind is .Native && nat_of(vm.h.objs[f.to_u64()].a) is .Array_prototype_values
+    let still = vm.quiet_get(.Obj(vm.protos[P_ARRAY_ITER]), A_NEXT) is .Obj(f) && vm.h.objs[f.to_u64()].kind is .Native
+    if ok && still { vm.iter_epoch = vm.h.epoch }
+    // What stands for native code takes no notice of what became of them.
+    ok && still || vm.frames.len() != 0 && vm.inner_file(p, p.funs[vm.frames[vm.frames.len() - 1].fun.to_u64()].file)
+}
+
+pub fn Vm.iter_open(mut vm: Vm, mut p: Prog, v: Value) -> It needs { Host } fails { Thrown } {
+    if vm.plain_array(p, v) { return It { o: v, next: .Num(0.0) } }
+    if vm.inner_iter(mut p, v)? is .Some(it) { return it }
+    let f: Value = if v is .Undef | .Null { .Undef } else { vm.get(mut p, v, SYM_ITERATOR)? }
+    if !vm.callable(f) { fail vm.not_iterable(mut p, v) }
+    let o = vm.call(mut p, f, v, [])?
+    if !(o is .Obj(_)) { fail vm.type_error(mut p, "Result of the Symbol.iterator method is not an object") }
+    let next = vm.get(mut p, o, A_NEXT)?
+    It { o, next }
+}
+
+fn Vm.not_iterable(mut vm: Vm, mut p: Prog, v: Value) -> Thrown needs { Host } {
+    let at = if vm.ip != 0 { vm.real(vm.ip) - 1 } else { 0 }
+    let op = p.code[at].op
+    if op is .PushAll && p.code[at].c >= 2 {
+        if v is .Undef | .Null {
+            let (what, is) = (vm.span_text(mut p, .Callee), if v is .Null { "null" } else { "undefined" })
+            return vm.type_error(mut p, "${if what == "" { is.clone() } else { what }} is not iterable (cannot read property $is)")
+        }
+        return vm.type_error(mut p, "Spread syntax requires ...iterable[Symbol.iterator] to be a function") }
+    let what = if op is .IterInit { vm.span_text(mut p, if p.code[at].a != p.code[at].b { .Parts } else { .Loop }) } else if op is .PushAll { vm.span_text(mut p, .Callee) } else { "" }
+    if v is .Undef | .Null && what == "" { return vm.type_error(mut p, "${if v is .Null { "null" } else { "undefined" }} is not iterable (cannot read property Symbol(Symbol.iterator))") }
+    if what == "" {
+        let kind = vm.h.atoms.names[vm.type_of(v).to_u64()].clone()
+        let text = if v is .Obj(_) { kind } else { let t = vm.to_text(mut p, v) ?? "value"; "$kind $t" }
+        return vm.type_error(mut p, "$text is not iterable (cannot read property Symbol(Symbol.iterator))")
+    }
+    if what.ends_with("(...)") { return vm.type_error(mut p, "${what[0..what.len() - 5].clone()} is not a function or its return value is not iterable") }
+    vm.type_error(mut p, "${what.replace("(...)", "")} is not iterable")
+}
+
+pub fn Vm.iter_step(mut vm: Vm, mut p: Prog, mut it: It) -> Option<Value> needs { Host } fails { Thrown } {
+    if it.next is .Num(n) && it.o is .Obj(o) {
+        let i = n.to_u64()
+        if i >= vm.h.rest[o.to_u64()].elems.len() {
+            if !(vm.h.objs[o.to_u64()].kind is .Slow) || n >= vm.h.rest[o.to_u64()].num { return .None }
+            it.next = .Num(n + 1.0)
+            return .Some(vm.get_at(mut p, it.o, i.to_u32())?)
+        }
+        it.next = .Num(n + 1.0)
+        let v = vm.h.rest[o.to_u64()].elems[i]
+        return .Some(if v is .Hole { vm.get_at(mut p, it.o, i.to_u32())? } else { v })
+    }
+    if it.o is .Undef { return .None }
+    let r = vm.call(mut p, it.next, it.o, [])?
+    if !(r is .Obj(_)) { let msg = "Iterator result ${vm.to_text(mut p, r) ?? "value"} is not an object"; fail vm.type_error(mut p, msg) }
+    let d = vm.get(mut p, r, A_DONE)?
+    if vm.truthy(d) { return .None }
+    .Some(vm.get(mut p, r, A_VALUE)?)
+}
+
+pub fn Vm.iter_close(mut vm: Vm, mut p: Prog, o: Value, next: Value, quiet: bool) needs { Host } fails { Thrown } {
+    if o is .Undef || next is .Num(_) { return }
+    let keep = vm.exc
+    let done = try {
+        let f = vm.get(mut p, o, A_RETURN)?
+        if !(f is .Undef | .Null) {
+            let r = vm.call(mut p, f, o, [])?
+            if !quiet && !(r is .Obj(_)) { let msg = "${vm.to_text(mut p, r) ?? "value"} is not an object"; fail vm.type_error(mut p, msg) }
+        }
+        true
+    } catch { Thrown { .. } => false }
+    if quiet { vm.exc = keep } else if !done { fail Thrown {} }
+}
+
+/// Every value an iterable gives.
+pub fn Vm.items_of(mut vm: Vm, mut p: Prog, v: Value) -> Vec<Value> needs { Host } fails { Thrown } {
+    if vm.items_at_once(v) is .Some(l) { return l }
+    let it = vm.iter_open(mut p, v)?
+    let mark = vm.pins.len()
+    vm.pins.push(it.o)
+    vm.pins.push(it.next)
+    let out: Vec<Value> = []
+    loop {
+        match vm.iter_step(mut p, mut it)? {
+            .Some(x) => {
+                out.push(x)
+                vm.pins.push(x)
+            }
+            .None => break
+        }
+    }
+    vm.pins.truncate(mark)
+    out
+}
+
+/// Whether a value is that function of the machine's own, of this realm.
+@inline
+fn Vm.is_native(vm: Vm, v: Value, n: Nat) -> bool { v is .Obj(f) && vm.h.objs[f.to_u64()].kind is .Native && nat_of(vm.h.objs[f.to_u64()].a) == n && vm.h.rest[f.to_u64()].num == vm.home }
+
+/// All that maps, sets, texts, typed arrays and what goes through them give, where that runs no code of the program.
+fn Vm.items_at_once(mut vm: Vm, v: Value) -> Option<Vec<Value>> needs { Host } {
+    let out: Vec<Value> = []
+    if v is .Str(s) {
+        if !vm.is_native(vm.quiet_get(.Obj(vm.protos[P_STRING]), SYM_ITERATOR), .String_prototype_iterator) || !vm.is_native(vm.quiet_get(.Obj(vm.protos[P_STRING_ITER]), A_NEXT), .StringIterator_prototype_next) { return .None }
+        vm.h.flat(s)
+        let (i, n) = (s.to_u64(), vm.h.str_len(s))
+        out.reserve(n.to_u64())
+        if !vm.h.texts[i].is_wide {
+            for k in 0..n.to_u64() { out.push(.Str(vm.h.chars[vm.h.texts[i].ascii.byte(k).to_u64()])) }
+            return .Some(out)
+        }
+        let k: u32 = 0
+        while k < n {
+            let c = vm.h.unit(s, k)
+            let to = if c >= 0xd800 && c < 0xdc00 && k + 1 < n && vm.h.unit(s, k + 1) >= 0xdc00 && vm.h.unit(s, k + 1) < 0xe000 { k + 2 } else { k + 1 }
+            out.push(.Str(vm.h.sub(s, k, to)))
+            k = to
+        }
+        return .Some(out)
+    }
+    let o = if v is .Obj(o) { o } else { return .None }
+    let i = o.to_u64()
+    // Whose elements, which of them, and from where on.
+    let (src, what, at) = (o, 0u32, 0u64)
+    let iter = false
+    match vm.h.objs[i].kind {
+        .Map => {
+            let f = vm.quiet_get(v, SYM_ITERATOR)
+            if !vm.is_native(f, .Map_prototype_entries) || !vm.is_native(vm.quiet_get(.Obj(vm.protos[P_MAP_ITER]), A_NEXT), .MapIterator_prototype_next) { return .None }
+            what = 2
+        }
+        .Set => {
+            let f = vm.quiet_get(v, SYM_ITERATOR)
+            if !vm.is_native(f, .Set_prototype_values) || !vm.is_native(vm.quiet_get(.Obj(vm.protos[P_SET_ITER]), A_NEXT), .SetIterator_prototype_next) { return .None }
+        }
+        .Typed => {
+            let f = vm.quiet_get(v, SYM_ITERATOR)
+            if vm.h.rest[i].num == 0.0 || !vm.is_native(f, .TypedArray_prototype_values) || !vm.is_native(vm.quiet_get(.Obj(vm.protos[P_ARRAY_ITER]), A_NEXT), .ArrayIterator_prototype_next) { return .None }
+        }
+        .MapIter | .ArrayIter => {
+            let next = vm.quiet_get(v, A_NEXT)
+            if !(vm.is_native(next, .MapIterator_prototype_next) || vm.is_native(next, .SetIterator_prototype_next) || vm.is_native(next, .ArrayIterator_prototype_next)) { return .None }
+            if vm.quiet_get(v, SYM_ITERATOR) != vm.quiet_get(.Obj(vm.hidden), vm.h.atoms.intern("%itself")) { return .None }
+            if vm.h.rest[i].elems.len() == 0 { return .Some(out) }
+            src = if vm.h.rest[i].elems[0] is .Obj(q) { q } else { return .None }
+            what = vm.h.objs[i].a
+            at = vm.h.rest[i].num.to_u64()
+            iter = true
+        }
+        _ => return .None
+    }
+    let x = src.to_u64()
+    if vm.h.objs[x].kind is .Map | .Set {
+        let n = if vm.h.rest[x].table is .Some(b) { b.view().keys.len() } else { 0 }
+        out.reserve(if vm.h.rest[x].table is .Some(b) { b.view().size.to_u64() } else { 0 })
+        for k in at..n {
+            let (key, val) = if vm.h.rest[x].table is .Some(b) { (b.view().keys[k], b.view().vals[k]) } else { (Value.Hole, Value.Hole) }
+            if key is .Hole { continue }
+            out.push(if what == 1 { key } else if what == 0 { val } else { vm.pair(key, val) })
+        }
+    } else if vm.h.objs[x].kind is .Typed && (vm.h.rest[x].num != 0.0 || !iter) {
+        let n = vm.h.rest[x].num.to_u64()
+        out.reserve(n)
+        for k in at..n {
+            if what == 1 {
+                out.push(.Num(k.to_f64()))
+                continue
+            }
+            let y = vm.typed_get(src, k)
+            out.push(if what == 0 { y } else { vm.pair(.Num(k.to_f64()), y) })
+        }
+    } else if vm.h.objs[x].kind is .Array {
+        let n = vm.h.rest[x].elems.len()
+        for k in at..n { if vm.h.rest[x].elems[k] is .Hole { return .None } }
+        out.reserve(n)
+        for k in at..n {
+            let y = vm.h.rest[x].elems[k]
+            out.push(if what == 1 { .Num(k.to_f64()) } else if what == 0 { y } else { vm.pair(.Num(k.to_f64()), y) })
+        }
+    } else { return .None }
+    // It has run out.
+    if iter { vm.h.rest[i].elems = [] }
+    .Some(out)
+}
+
+/// The next value of a built-in iterator object, without a result object. `None` when it has run out.
+/// The next entry of a map, a set or an array, or none if that is not to be had without running anything or making an object.
+fn Vm.step_pair(mut vm: Vm, o: u32) -> Option<(Value, Value)> {
+    let i = o.to_u64()
+    if vm.h.rest[i].elems.len() == 0 { return .None }
+    let m = if vm.h.rest[i].elems[0] is .Obj(m) { m.to_u64() } else { return .None }
+    let k = vm.h.rest[i].num.to_u64()
+    if vm.h.objs[i].kind is .MapIter {
+        if vm.h.rest[m].table is .Some(b) {
+            let n = b.view().keys.len()
+            while k < n && b.view().keys[k] is .Hole { k += 1 }
+            if k < n {
+                let r = (b.view().keys[k], b.view().vals[k])
+                vm.h.rest[i].num = (k + 1).to_f64()
+                return .Some(r)
+            }
+        }
+        return .None
+    }
+    if !(vm.h.objs[m].kind is .Array) || k >= vm.h.rest[m].elems.len() || vm.h.rest[m].elems[k] is .Hole { return .None }
+    vm.h.rest[i].num = (k + 1).to_f64()
+    .Some((.Num(k.to_f64()), vm.h.rest[m].elems[k]))
+}
+
+/// Whether going through a list still is what it was from the start.
+fn Vm.lists_plain(mut vm: Vm) -> bool {
+    if vm.iter_epoch == vm.h.epoch { return true }
+    let ok = vm.is_native(vm.quiet_get(.Obj(vm.protos[P_ARRAY]), SYM_ITERATOR), .Array_prototype_values) && vm.is_native(vm.quiet_get(.Obj(vm.protos[P_ARRAY_ITER]), A_NEXT), .ArrayIterator_prototype_next)
+    if ok { vm.iter_epoch = vm.h.epoch }
+    ok
+}
+
+pub fn Vm.step(mut vm: Vm, mut p: Prog, o: u32) -> Option<Value> needs { Host } fails { Thrown } {
+    let i = o.to_u64()
+    if vm.h.rest[i].elems.len() == 0 { return .None }
+    let src = vm.h.rest[i].elems[0]
+    let at = vm.h.rest[i].num.to_u32()
+    let what = vm.h.objs[i].a
+    match vm.h.objs[i].kind {
+        .ArrayIter => {
+            if src is .Str(s) {
+                vm.h.flat(s)
+                let n = vm.h.str_len(s)
+                if at >= n {
+                    vm.h.rest[i].elems = []
+                    return .None
+                }
+                let c = vm.h.unit(s, at)
+                let two = c >= 0xd800 && c < 0xdc00 && at + 1 < n && vm.h.unit(s, at + 1) >= 0xdc00 && vm.h.unit(s, at + 1) < 0xe000
+                let to = if two { at + 2 } else { at + 1 }
+                vm.h.rest[i].num = to.to_f64()
+                return .Some(.Str(vm.h.sub(s, at, to)))
+            }
+            let typed = if src is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Typed { q } else { NONE }
+            if typed != NONE && vm.h.rest[typed.to_u64()].num == 0.0 && vm.h.rest[typed.to_u64()].elems[0] is .Obj(b) && vm.h.objs[b.to_u64()].b == 2 {
+                fail vm.type_error(mut p, "Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer")
+            }
+            let n = if typed != NONE { vm.h.rest[typed.to_u64()].num } else { vm.length_of(mut p, src)? }
+            if at.to_f64() >= n {
+                vm.h.rest[i].elems = []
+                return .None
+            }
+            vm.h.rest[i].num = (at + 1).to_f64()
+            if what == 1 { return .Some(.Num(at.to_f64())) }
+            let v = if typed != NONE { vm.typed_get(typed, at.to_u64()) } else { vm.get_at(mut p, src, at)? }
+            if what == 0 { .Some(v) } else { .Some(vm.pair(.Num(at.to_f64()), v)) }
+        }
+        .MapIter => {
+            let m = if src is .Obj(m) { m } else { return .None }
+            let k = at.to_u64()
+            let found: Option<(Value, Value)> = .None
+            if vm.h.rest[m.to_u64()].table is .Some(b) {
+                let n = b.view().keys.len()
+                while k < n && b.view().keys[k] is .Hole { k += 1 }
+                if k < n { found = .Some((b.view().keys[k], b.view().vals[k])) }
+            }
+            match found {
+                .None => {
+                    vm.h.rest[i].elems = []
+                    .None
+                }
+                .Some((key, v)) => {
+                    vm.h.rest[i].num = (k + 1).to_f64()
+                    .Some(if what == 1 { key } else if what == 0 { v } else { vm.pair(key, v) })
+                }
+            }
+        }
+        _ => .None
+    }
+}

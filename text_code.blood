@@ -1,0 +1,892 @@
+/// Small pieces of machine code for strings: parts of them, and which of two comes first.
+namespace vein
+
+/// Where these stand, and the rest of the code after them.
+const CUT: u64 = 9024
+const ORDER: u64 = 10240
+const SAID: u64 = 10752
+const CASE: u64 = 11264
+const FIND: u64 = 11776
+
+/// Where the code for some of the language's functions stands, 0 for all others.
+fn text_place(n: Nat) -> u64 {
+    match n {
+        .String_prototype_slice | .String_prototype_substring | .String_prototype_trim | .String_prototype_trimStart | .String_prototype_trimEnd => CUT
+        .String_prototype_toUpperCase | .String_prototype_toLowerCase => CASE
+        .String_prototype_indexOf | .String_prototype_includes => FIND
+        .Number | .G_parseInt => NUMBER
+        .Object_getPrototypeOf => HEIR
+        .X_dateGet => DAY_OF
+        .Object_is => SAME
+        .Math_max | .Math_min => MOST_OF
+        _ => 0
+    }
+}
+
+/// `slice`, `substring` and `trim` of plain letters, for `native_stub`: rdi is where the call's registers are, edx which function it is and r9
+/// how many arguments there are. The result is in rax and rdx. "Below" if somebody else must do it: also if the part is empty, or
+/// longer than what fits into a text itself.
+fn cut_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    let slice = nat_id(.String_prototype_slice)
+    s.is8(RDI, 16, V_STR)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RSI, RDI, 24)
+    s.text_of(l, RSI)
+    s.is32(RSI, l.tleft, NONE)
+    bad.push(s.jcc(CC_NE))
+    s.is8(RSI, l.tkind, 0)
+    bad.push(s.jcc(CC_NE))
+    s.load32(R8, RSI, l.tlen)
+    s.letters(l, RSI, RSI)
+    s.rr(0, false, 0x8b, R11, R8)
+    s.imm(false, 7, RDX, slice)
+    let cuts = [s.jcc(CC_E), 0]
+    s.imm(false, 7, RDX, nat_id(.String_prototype_substring))
+    cuts[1] = s.jcc(CC_E)
+    // Between the blanks.
+    s.rr(0, false, 0x33, R10, R10)
+    let ends: Vec<u32> = []
+    for end in [false, true] {
+        s.imm(false, 7, RDX, nat_id(if end { .String_prototype_trimStart } else { .String_prototype_trimEnd }))
+        let not_here = s.jcc(CC_E)
+        let round = s.at()
+        s.rr(0, true, 0x3b, R10, R11)
+        bad.push(s.jcc(CC_AE))
+        if end { s.rx(0, false, 0x0fb6, RCX, RSI, R11, 0, NONE) } else { s.rx(0, false, 0x0fb6, RCX, RSI, R10, 0, 0) }
+        s.lea(RAX, RCX, NONE - 8)
+        s.imm(false, 7, RAX, 4)
+        let blank = s.jcc(CC_BE)
+        s.imm(false, 7, RCX, 32)
+        let letter = s.jcc(CC_NE)
+        s.land(blank)
+        s.imm(true, if end { 5 } else { 0 }, if end { R11 } else { R10 }, 1)
+        let again = s.jmp()
+        s.aim(again, round)
+        s.land(letter)
+        s.land(not_here)
+    }
+    let trimmed = s.jmp()
+    for x in cuts { s.land(x) }
+    s.imm(false, 7, R9, 1)
+    bad.push(s.jcc(CC_B))
+    s.imm(false, 7, R9, 2)
+    bad.push(s.jcc(CC_A))
+    for (at, to) in [(32u32, R10), (48, R11)] {
+        if to == R11 {
+            s.imm(false, 7, R9, 2)
+            ends.push(s.jcc(CC_NE))
+        }
+        s.is8(RDI, at, V_NUM)
+        bad.push(s.jcc(CC_NE))
+        s.rm(0xf2, false, 0x0f10, 0, RDI, at + 8)
+        s.rr(0xf2, true, 0x0f2c, RCX, 0)
+        s.rr(0, false, 0x0f57, 1, 1)
+        s.rr(0xf2, true, 0x0f2a, 1, RCX)
+        s.rr(0x66, false, 0x0f2e, 0, 1)
+        bad.push(s.jcc(CC_NE))
+        bad.push(s.jcc(CC_P))
+        s.rr(0, true, 0x85, RCX, RCX)
+        let fine = [s.jcc(9), 0]
+        s.imm(false, 7, RDX, slice)
+        let zero = s.jcc(CC_NE)
+        s.rr(0, true, 0x03, RCX, R8)
+        fine[1] = s.jcc(9)
+        s.land(zero)
+        s.rr(0, false, 0x33, RCX, RCX)
+        for x in fine { s.land(x) }
+        s.rr(0, true, 0x3b, RCX, R8)
+        s.rr(0, true, 0x0f47, RCX, R8)
+        s.mov(to, RCX)
+    }
+    for x in ends { s.land(x) }
+    s.rr(0, true, 0x3b, R10, R11)
+    let right = s.jcc(CC_B)
+    bad.push(s.jcc(CC_E))
+    s.imm(false, 7, RDX, slice)
+    bad.push(s.jcc(CC_E))
+    s.mov(RCX, R10)
+    s.mov(R10, R11)
+    s.mov(R11, RCX)
+    s.land(right)
+    s.land(trimmed)
+    s.mov(RCX, R11)
+    s.rr(0, true, 0x2b, RCX, R10)
+    s.rr(0, true, 0x3b, RCX, R8)
+    let part = s.jcc(CC_NE)
+    s.load32(RDX, RDI, 24)
+    s.found_text()
+    s.land(part)
+    s.imm(false, 7, RCX, 1)
+    let more = s.jcc(CC_NE)
+    s.rx(0, false, 0x0fb6, RAX, RSI, R10, 0, 0)
+    s.load(RDX, RBX, l.chars)
+    s.rx(0, false, 0x8b, RDX, RDX, RAX, 2, 0)
+    s.found_text()
+    s.land(more)
+    s.imm(false, 7, RCX, 23)
+    bad.push(s.jcc(CC_A))
+    s.load(RDX, RBX, l.free_texts + 8)
+    s.rr(0, true, 0x85, RDX, RDX)
+    bad.push(s.jcc(CC_E))
+    s.load(R9, RBX, l.young_texts + 8)
+    s.rm(0, true, 0x3b, R9, RBX, l.young_texts + 16)
+    bad.push(s.jcc(CC_AE))
+    s.rr(0, true, 0x03, RSI, R10)
+    s.mov(R8, RCX)
+    fresh_text(mut s, l)
+    s.load(RCX, RBX, l.texts)
+    s.rr(0, true, 0x69, RDI, RDX)
+    s.d(l.text)
+    s.rr(0, true, 0x03, RCX, RDI)
+    s.save32(RCX, l.tlen, R8)
+    s.put32(RCX, l.tatom, NONE)
+    s.put32(RCX, l.tleft, NONE)
+    // The last byte of 24 says how many there are.
+    s.lea(R10, R8, 128)
+    s.rm(0, false, 0x88, R10, RCX, l.tascii + 23)
+    s.lea(RDI, RCX, l.tascii)
+    s.imm(false, 7, R8, 8)
+    let few = s.jcc(CC_B)
+    s.load(R10, RSI, 0)
+    s.save(RDI, 0, R10)
+    s.imm(false, 7, R8, 16)
+    let last = s.jcc(CC_B)
+    s.load(R10, RSI, 8)
+    s.save(RDI, 8, R10)
+    s.land(last)
+    s.rx(0, true, 0x8b, R10, RSI, R8, 0, neg(8))
+    s.rx(0, true, 0x89, R10, RDI, R8, 0, neg(8))
+    let done = [s.jmp(), 0]
+    s.land(few)
+    s.imm(false, 7, R8, 4)
+    let two = s.jcc(CC_B)
+    s.load32(R10, RSI, 0)
+    s.rx(0, false, 0x8b, R11, RSI, R8, 0, neg(4))
+    s.save32(RDI, 0, R10)
+    s.rx(0, false, 0x89, R11, RDI, R8, 0, neg(4))
+    done[1] = s.jmp()
+    s.land(two)
+    s.rm(0, false, 0x0fb7, R10, RSI, 0)
+    s.rx(0, false, 0x0fb6, R11, RSI, R8, 0, neg(1))
+    s.rm(0x66, false, 0x89, R10, RDI, 0)
+    s.rx(0, false, 0x88, R11, RDI, R8, 0, neg(1))
+    for x in done { s.land(x) }
+    s.rm(0, true, 0x81, 0, RBX, l.debt)
+    s.d(l.text)
+    s.found_text()
+    for x in bad { s.land(x) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// Gives back the text whose number is in edx.
+fn Asm.found_text(mut s: Asm) {
+    s.set(RAX, V_STR)
+    s.b(0xf8)
+    s.b(0xc3)
+}
+
+/// Which of the texts with the numbers in eax and ecx comes first: eax is 0 for that in eax, 1 if they are the same, 2 for the other, and 3 if
+/// the interpreter has to tell.
+fn order_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let (bad, less, equal, greater): (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [], [])
+    s.rr(0, false, 0x3b, RAX, RCX)
+    equal.push(s.jcc(CC_E))
+    for r in [RAX, RCX] {
+        s.text_of(l, r)
+        s.is32(r, l.tleft, NONE)
+        bad.push(s.jcc(CC_NE))
+        s.is8(r, l.tkind, 0)
+        bad.push(s.jcc(CC_NE))
+    }
+    s.load32(R8, RAX, l.tlen)
+    s.load32(R9, RCX, l.tlen)
+    s.letters(l, RSI, RAX)
+    s.letters(l, RDI, RCX)
+    s.mov(R10, R8)
+    s.rr(0, true, 0x3b, R10, R9)
+    s.rr(0, true, 0x0f47, R10, R9)
+    s.rr(0, false, 0x33, R11, R11)
+    let round = s.at()
+    s.lea(RAX, R11, 8)
+    s.rr(0, true, 0x3b, RAX, R10)
+    let short = s.jcc(CC_A)
+    s.rx(0, true, 0x8b, RCX, RSI, R11, 0, 0)
+    s.rx(0, true, 0x8b, RDX, RDI, R11, 0, 0)
+    s.mov(R11, RAX)
+    s.rr(0, true, 0x3b, RCX, RDX)
+    let again = s.jcc(CC_E)
+    s.aim(again, round)
+    // The first letter is the lowest byte: turned round it counts most.
+    for x in [0x48u32, 0x0f, 0xc9, 0x48, 0x0f, 0xca] { s.b(x) }
+    s.rr(0, true, 0x3b, RCX, RDX)
+    less.push(s.jcc(CC_B))
+    greater.push(s.jmp())
+    s.land(short)
+    let single = s.at()
+    s.rr(0, true, 0x3b, R11, R10)
+    let end = s.jcc(CC_AE)
+    s.rx(0, false, 0x0fb6, RCX, RSI, R11, 0, 0)
+    s.rx(0, false, 0x0fb6, RDX, RDI, R11, 0, 0)
+    s.imm(true, 0, R11, 1)
+    s.rr(0, false, 0x3b, RCX, RDX)
+    let alike = s.jcc(CC_E)
+    s.aim(alike, single)
+    less.push(s.jcc(CC_B))
+    greater.push(s.jmp())
+    s.land(end)
+    s.rr(0, true, 0x3b, R8, R9)
+    less.push(s.jcc(CC_B))
+    equal.push(s.jcc(CC_E))
+    for (jumps, x) in [(greater, 2u32), (less, 0), (equal, 1), (bad, 3)] {
+        for p in jumps { s.land(p) }
+        s.set(RAX, x)
+        s.b(0xc3)
+    }
+    s.out
+}
+
+/// How the values in two registers compare that have been strings at least once, in eax: 0 for less, 1 for equal, 2 for greater, and 4 for
+/// numbers that can not be compared.
+fn Comper.order(mut j: Comper, a: u32, b: u32) {
+    let done: Vec<u32> = []
+    let (ta, tb) = (j.tag(a), j.tag(b))
+    if ta != V_STR && tb != V_STR {
+        j.s.is8(REGS, at_reg(a), V_NUM)
+        let not_num = j.s.jcc(CC_NE)
+        j.s.is8(REGS, at_reg(b), V_NUM)
+        j.out_if(CC_NE)
+        j.s.rm(0xf2, false, 0x0f10, 1, REGS, at_val(a))
+        j.s.rr(0, false, 0x33, RCX, RCX)
+        j.s.set(RAX, 4)
+        j.s.rm(0x66, false, 0x0f2e, 1, REGS, at_val(b))
+        done.push(j.s.jcc(CC_P))
+        j.s.rr(0, false, 0x0f97, 0, RCX)
+        j.s.rr(0, false, 0x0f93, 0, RAX)
+        j.s.rr(0, false, 0x0fb6, RAX, RAX)
+        j.s.rr(0, false, 0x03, RAX, RCX)
+        done.push(j.s.jmp())
+        j.s.land(not_num)
+    }
+    for (r, t) in [(a, ta), (b, tb)] {
+        if t == V_STR { continue }
+        j.s.is8(REGS, at_reg(r), V_STR)
+        j.out_if(CC_NE)
+    }
+    j.s.load32(RAX, REGS, at_val(a))
+    j.s.load32(RCX, REGS, at_val(b))
+    j.stub(ORDER)
+    j.s.imm(false, 7, RAX, 3)
+    j.out_if(CC_E)
+    for x in done { j.s.land(x) }
+}
+
+/// The value at the address in rdi as a text, its number in eax: a string is one, and a whole number that is not too large is written out.
+/// "Below" for all else. Uses rax, rcx, rdx, rsi, r8 to r11, xmm0 and xmm1.
+fn said_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.is8(RDI, 0, V_STR)
+    let not_text = s.jcc(CC_NE)
+    s.load32(RAX, RDI, 8)
+    s.b(0xf8)
+    s.b(0xc3)
+    s.land(not_text)
+    s.is8(RDI, 0, V_NUM)
+    bad.push(s.jcc(CC_NE))
+    s.rm(0xf2, false, 0x0f10, 0, RDI, 8)
+    s.rr(0xf2, true, 0x0f2c, RAX, 0)
+    s.rr(0, false, 0x0f57, 1, 1)
+    s.rr(0xf2, true, 0x0f2a, 1, RAX)
+    s.rr(0x66, false, 0x0f2e, 0, 1)
+    bad.push(s.jcc(CC_NE))
+    bad.push(s.jcc(CC_P))
+    s.mov(RSI, RAX)
+    s.imm(true, 7, RAX, 9)
+    let more = s.jcc(CC_A)
+    s.load(RDX, RBX, l.chars)
+    s.rx(0, false, 0x8b, RAX, RDX, RAX, 2, '0' * 4)
+    s.b(0xf8)
+    s.b(0xc3)
+    s.land(more)
+    s.rr(0, true, 0x85, RAX, RAX)
+    let above = s.jcc(9)
+    s.rr(0, true, 0xf7, 3, RAX)
+    s.land(above)
+    s.set64(RCX, 1000000000000000)
+    s.rr(0, true, 0x3b, RAX, RCX)
+    bad.push(s.jcc(CC_AE))
+    s.load(RDX, RBX, l.free_texts + 8)
+    s.rr(0, true, 0x85, RDX, RDX)
+    bad.push(s.jcc(CC_E))
+    s.load(RDX, RBX, l.young_texts + 8)
+    s.rm(0, true, 0x3b, RDX, RBX, l.young_texts + 16)
+    bad.push(s.jcc(CC_AE))
+    // The last digit comes first, and the first letter is the lowest byte of the 16 in r10 and r11.
+    s.rr(0, false, 0x33, R8, R8)
+    s.rr(0, false, 0x33, R10, R10)
+    s.rr(0, false, 0x33, R11, R11)
+    s.set64(R9, 0xcccc_cccc_cccc_cccd)
+    let digit = s.at()
+    s.mov(RCX, RAX)
+    s.rr(0, true, 0xf7, 4, R9)
+    s.shift(true, 5, RDX, 3)
+    s.rx(0, true, 0x8d, RAX, RDX, RDX, 2, 0)
+    s.rr(0, true, 0x03, RAX, RAX)
+    s.rr(0, true, 0x2b, RCX, RAX)
+    s.imm(false, 0, RCX, '0')
+    s.before(RCX)
+    s.mov(RAX, RDX)
+    s.rr(0, true, 0x85, RAX, RAX)
+    let next = s.jcc(CC_NE)
+    s.aim(next, digit)
+    s.rr(0, true, 0x85, RSI, RSI)
+    let plain = s.jcc(9)
+    s.set(RCX, '-')
+    s.before(RCX)
+    s.land(plain)
+    s.load(RDX, RBX, l.free_texts + 8)
+    s.load(R9, RBX, l.young_texts + 8)
+    fresh_text(mut s, l)
+    s.load(RCX, RBX, l.texts)
+    s.rr(0, true, 0x69, RDX, RDX)
+    s.d(l.text)
+    s.rr(0, true, 0x03, RCX, RDX)
+    s.save32(RCX, l.tlen, R8)
+    s.put32(RCX, l.tatom, NONE)
+    s.put32(RCX, l.tleft, NONE)
+    s.save(RCX, l.tascii, R10)
+    s.save(RCX, l.tascii + 8, R11)
+    s.imm(false, 1, R8, 128)
+    s.shift(true, 4, R8, 56)
+    s.save(RCX, l.tascii + 16, R8)
+    s.rm(0, true, 0x81, 0, RBX, l.debt)
+    s.d(l.text)
+    s.b(0xf8)
+    s.b(0xc3)
+    for x in bad { s.land(x) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// Puts the letter in `r` before those in r10 and r11, of which r8 counts.
+fn Asm.before(mut s: Asm, r: u32) {
+    s.rr(0, true, 0x0fa4, R10, R11)
+    s.b(8)
+    s.shift(true, 4, R10, 8)
+    s.rr(0, true, 0x0b, R10, r)
+    s.imm(false, 0, R8, 1)
+}
+
+/// What a register holds as a text, its number in eax, if that is a string or an ordinary number.
+fn Comper.said(mut j: Comper, r: u32) {
+    if j.tag(r) == V_STR { return j.s.load32(RAX, REGS, at_val(r)) }
+    j.s.lea(RDI, REGS, at_reg(r))
+    j.stub(SAID)
+    j.out_if(CC_B)
+}
+
+/// Adds two registers of which one was a string at least once: the text in eax.
+fn Comper.glue(mut j: Comper, b: u32, c: u32) {
+    let (tb, tc) = (j.tag(b), j.tag(c))
+    if tb == V_STR && tc == V_STR {
+        j.s.load32(RAX, REGS, at_val(b))
+        j.s.load32(RCX, REGS, at_val(c))
+    } else if tb == V_STR {
+        j.said(c)
+        j.s.rr(0, false, 0x8b, RCX, RAX)
+        j.s.load32(RAX, REGS, at_val(b))
+    } else {
+        // One of them has to be.
+        let first = NONE
+        if tc != V_STR {
+            j.s.is8(REGS, at_reg(b), V_STR)
+            first = j.s.jcc(CC_E)
+            j.s.is8(REGS, at_reg(c), V_STR)
+            j.out_if(CC_NE)
+        }
+        j.said(b)
+        j.s.load32(RCX, REGS, at_val(c))
+        if first != NONE {
+            let over = j.s.jmp()
+            j.s.land(first)
+            j.said(c)
+            j.s.rr(0, false, 0x8b, RCX, RAX)
+            j.s.load32(RAX, REGS, at_val(b))
+            j.s.land(over)
+        }
+    }
+    j.stub(JOIN)
+    j.out_if(CC_B)
+}
+
+/// `toUpperCase` and `toLowerCase` of up to 23 plain letters, with the registers of `cut_stub`.
+fn case_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.is8(RDI, 16, V_STR)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RSI, RDI, 24)
+    s.text_of(l, RSI)
+    s.is32(RSI, l.tleft, NONE)
+    bad.push(s.jcc(CC_NE))
+    s.is8(RSI, l.tkind, 0)
+    bad.push(s.jcc(CC_NE))
+    // Those of the engine itself are elsewhere even if they are few.
+    s.is8(RSI, l.tascii + 23, 0)
+    bad.push(s.jcc(9))
+    // Which kind of letters is to change: what makes the first of them, and the one after the last, reach 128.
+    s.imm(false, 7, RDX, nat_id(.String_prototype_toUpperCase))
+    s.set64(R9, 0x1f1f_1f1f_1f1f_1f1f)
+    let up = s.jcc(CC_E)
+    s.set64(R9, 0x3f3f_3f3f_3f3f_3f3f)
+    s.land(up)
+    // Eight letters at a time: in r11 all that change, and those that do in 0x20 of each byte of rax.
+    s.rr(0, false, 0x33, R11, R11)
+    for (k, to) in [(0u32, R10), (8, RCX), (16, RDX)] {
+        s.load(to, RSI, l.tascii + k)
+        s.rx(0, true, 0x8d, RAX, to, R9, 0, 0)
+        // 26 further on they are past the last.
+        s.set64(R8, 0x1a1a_1a1a_1a1a_1a1a)
+        s.rr(0, true, 0x2b, RAX, R8)
+        s.rr(0, true, 0x03, R8, RAX)
+        s.rr(0, true, 0xf7, 2, RAX)
+        s.rr(0, true, 0x23, RAX, R8)
+        s.set64(R8, if k == 16 { 0x0080_8080_8080_8080 } else { 0x8080_8080_8080_8080 })
+        s.rr(0, true, 0x23, RAX, R8)
+        s.shift(true, 5, RAX, 2)
+        s.rr(0, true, 0x33, to, RAX)
+        s.rr(0, true, 0x0b, R11, RAX)
+    }
+    s.rr(0, true, 0x85, R11, R11)
+    let change = s.jcc(CC_NE)
+    s.load32(RDX, RDI, 24)
+    s.found_text()
+    s.land(change)
+    s.load32(R8, RSI, l.tlen)
+    // One letter has its text already.
+    s.imm(false, 7, R8, 1)
+    let more = s.jcc(CC_NE)
+    s.rr(0, false, 0x0fb6, RAX, R10)
+    s.load(RDX, RBX, l.chars)
+    s.rx(0, false, 0x8b, RDX, RDX, RAX, 2, 0)
+    s.found_text()
+    s.land(more)
+    s.mov(RSI, RCX)
+    s.mov(R11, RDX)
+    s.load(RDX, RBX, l.free_texts + 8)
+    s.rr(0, true, 0x85, RDX, RDX)
+    bad.push(s.jcc(CC_E))
+    s.load(R9, RBX, l.young_texts + 8)
+    s.rm(0, true, 0x3b, R9, RBX, l.young_texts + 16)
+    bad.push(s.jcc(CC_AE))
+    fresh_text(mut s, l)
+    s.load(RCX, RBX, l.texts)
+    s.rr(0, true, 0x69, RDI, RDX)
+    s.d(l.text)
+    s.rr(0, true, 0x03, RCX, RDI)
+    s.save32(RCX, l.tlen, R8)
+    s.put32(RCX, l.tatom, NONE)
+    s.put32(RCX, l.tleft, NONE)
+    s.save(RCX, l.tascii, R10)
+    s.save(RCX, l.tascii + 8, RSI)
+    s.save(RCX, l.tascii + 16, R11)
+    s.rm(0, true, 0x81, 0, RBX, l.debt)
+    s.d(l.text)
+    s.found_text()
+    for x in bad { s.land(x) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// `indexOf` and `includes` with nothing but a string, where both are plain letters and there are not many to look through.
+fn find_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.imm(false, 7, R9, 1)
+    bad.push(s.jcc(CC_NE))
+    for (at, r) in [(16u32, RAX), (32, RCX)] {
+        s.is8(RDI, at, V_STR)
+        bad.push(s.jcc(CC_NE))
+        s.load32(r, RDI, at + 8)
+        s.text_of(l, r)
+        s.is32(r, l.tleft, NONE)
+        bad.push(s.jcc(CC_NE))
+        s.is8(r, l.tkind, 0)
+        bad.push(s.jcc(CC_NE))
+    }
+    s.load32(R8, RAX, l.tlen)
+    s.load32(R9, RCX, l.tlen)
+    s.imm(false, 7, R8, 48)
+    bad.push(s.jcc(CC_A))
+    s.imm(false, 7, R9, 1)
+    bad.push(s.jcc(CC_B))
+    s.letters(l, RSI, RAX)
+    s.letters(l, RDI, RCX)
+    // r8 is one past the last place it can be at, rax where it is looked for.
+    s.imm(true, 0, R8, 1)
+    s.rr(0, true, 0x2b, R8, R9)
+    let shorter = s.jcc(CC_BE)
+    s.rm(0, false, 0x0fb6, R10, RDI, 0)
+    s.rr(0, false, 0x33, RAX, RAX)
+    let place = s.at()
+    s.rx(0, false, 0x3a, R10, RSI, RAX, 0, 0)
+    let hit = s.jcc(CC_E)
+    let next = s.at()
+    s.imm(true, 0, RAX, 1)
+    s.rr(0, true, 0x3b, RAX, R8)
+    let again = s.jcc(CC_B)
+    s.aim(again, place)
+    s.land(shorter)
+    s.set64(RAX, 0xffff_ffff_ffff_ffff)
+    let none = s.jmp()
+    s.land(hit)
+    s.rx(0, true, 0x8d, RCX, RSI, RAX, 0, 0)
+    s.set(R11, 1)
+    let letter = s.at()
+    s.rr(0, true, 0x3b, R11, R9)
+    let found = s.jcc(CC_AE)
+    s.rx(0, false, 0x0fb6, R10, RDI, R11, 0, 0)
+    s.rx(0, false, 0x3a, R10, RCX, R11, 0, 0)
+    let other = s.jcc(CC_NE)
+    s.imm(true, 0, R11, 1)
+    let more = s.jmp()
+    s.aim(more, letter)
+    s.land(other)
+    s.rm(0, false, 0x0fb6, R10, RDI, 0)
+    let on = s.jmp()
+    s.aim(on, next)
+    s.land(found)
+    s.land(none)
+    s.imm(false, 7, RDX, nat_id(.String_prototype_includes))
+    let number = s.jcc(CC_NE)
+    s.rr(0, true, 0xf7, 2, RAX)
+    s.shift(true, 5, RAX, 63)
+    s.rr(0, false, 0x8b, RDX, RAX)
+    s.set(RAX, V_BOOL)
+    s.b(0xf8)
+    s.b(0xc3)
+    s.land(number)
+    s.rr(0, false, 0x0f57, 0, 0)
+    s.rr(0xf2, true, 0x0f2a, 0, RAX)
+    s.rr(0x66, true, 0x0f7e, 0, RDX)
+    s.set(RAX, V_NUM)
+    s.b(0xf8)
+    s.b(0xc3)
+    for x in bad { s.land(x) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// `Number` and `parseInt` of a few digits, or of what is a number already, for `native_stub` as above.
+fn number_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let (bad, done): (Vec<u32>, Vec<u32>) = ([], [])
+    s.imm(false, 7, R9, 1)
+    bad.push(s.jcc(CC_B))
+    s.imm(false, 7, RDX, nat_id(.Number))
+    let other = s.jcc(CC_E)
+    // The second argument of `parseInt` is nothing or ten.
+    s.imm(false, 7, R9, 1)
+    let plain = s.jcc(CC_E)
+    s.is8(RDI, 48, V_NUM)
+    bad.push(s.jcc(CC_NE))
+    s.set64(RAX, 0x4024_0000_0000_0000)
+    s.rm(0, true, 0x3b, RAX, RDI, 56)
+    bad.push(s.jcc(CC_NE))
+    s.land(plain)
+    s.land(other)
+    s.rr(0, false, 0x8b, 11, RDX)
+    s.is8(RDI, 32, V_STR)
+    let text = s.jcc(CC_E)
+    s.is8(RDI, 32, V_NUM)
+    bad.push(s.jcc(CC_NE))
+    s.load(RDX, RDI, 40)
+    s.imm(false, 7, 11, nat_id(.Number))
+    done.push(s.jcc(CC_E))
+    // Whole, and not the zero below zero.
+    s.rm(0xf2, false, 0x0f10, 0, RDI, 40)
+    s.rr(0xf2, false, 0x0f2c, RAX, 0)
+    s.rr(0, false, 0x0f57, 1, 1)
+    s.rr(0xf2, false, 0x0f2a, 1, RAX)
+    s.rr(0x66, false, 0x0f2e, 0, 1)
+    bad.push(s.jcc(CC_NE))
+    bad.push(s.jcc(CC_P))
+    s.rr(0, false, 0x85, RAX, RAX)
+    done.push(s.jcc(CC_NE))
+    s.rr(0, true, 0x85, RDX, RDX)
+    done.push(s.jcc(CC_E))
+    bad.push(s.jmp())
+    s.land(text)
+    s.load32(RSI, RDI, 40)
+    s.text_of(l, RSI)
+    s.is32(RSI, l.tleft, NONE)
+    bad.push(s.jcc(CC_NE))
+    s.is8(RSI, l.tkind, 0)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RCX, RSI, l.tlen)
+    s.lea(RDX, RCX, 0xffff_ffff)
+    s.imm(false, 7, RDX, 15)
+    bad.push(s.jcc(CC_AE))
+    s.letters(l, RSI, RSI)
+    s.rr(0, false, 0x33, RAX, RAX)
+    s.rr(0, false, 0x33, R8, R8)
+    // 1 as soon as there was a point; from then on ten times as much with every digit.
+    s.rr(0, false, 0x33, R9, R9)
+    s.is8(RSI, 0, 0x2d)
+    let digits = s.jcc(CC_NE)
+    s.imm(false, 7, RCX, 1)
+    bad.push(s.jcc(CC_E))
+    s.set(R8, 1)
+    s.land(digits)
+    let again = s.at()
+    s.rx(0, false, 0x0fb6, RDX, RSI, R8, 0, 0)
+    s.imm(false, 5, RDX, 0x30)
+    s.imm(false, 7, RDX, 10)
+    let point = s.jcc(CC_AE)
+    s.rx(0, true, 0x8d, RAX, RAX, RAX, 2, 0)
+    s.rx(0, true, 0x8d, RAX, RDX, RAX, 1, 0)
+    s.rx(0, true, 0x8d, R9, R9, R9, 2, 0)
+    s.rr(0, true, 0x03, R9, R9)
+    let on = s.at()
+    s.lea(R8, R8, 1)
+    s.rr(0, false, 0x3b, R8, RCX)
+    let more = s.jcc(CC_B)
+    s.aim(more, again)
+    let end = s.jmp()
+    s.land(point)
+    // A point, the first and not the last there is; `parseInt` leaves that to others.
+    s.imm(false, 7, RDX, 0xffff_fffe)
+    bad.push(s.jcc(CC_NE))
+    s.imm(false, 7, 11, nat_id(.Number))
+    bad.push(s.jcc(CC_NE))
+    s.rr(0, false, 0x85, R9, R9)
+    bad.push(s.jcc(CC_NE))
+    s.set(R9, 1)
+    s.lea(RDX, R8, 1)
+    s.rr(0, false, 0x3b, RDX, RCX)
+    bad.push(s.jcc(CC_AE))
+    let back = s.jmp()
+    s.aim(back, on)
+    s.land(end)
+    s.rr(0, false, 0x0f57, 0, 0)
+    s.rr(0xf2, true, 0x0f2a, 0, RAX)
+    s.rr(0, true, 0x85, R9, R9)
+    let whole = s.jcc(CC_E)
+    s.rr(0, false, 0x0f57, 1, 1)
+    s.rr(0xf2, true, 0x0f2a, 1, R9)
+    s.rr(0xf2, false, 0x0f5e, 0, 1)
+    s.land(whole)
+    s.rr(0x66, true, 0x0f7e, 0, RDX)
+    s.is8(RSI, 0, 0x2d)
+    done.push(s.jcc(CC_NE))
+    s.set64(RAX, 0x8000_0000_0000_0000)
+    s.rr(0, true, 0x33, RDX, RAX)
+    for p in done { s.land(p) }
+    s.set(RAX, V_NUM)
+    s.b(0xf8)
+    s.b(0xc3)
+    for p in bad { s.land(p) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// `Object.getPrototypeOf`.
+fn heir_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.imm(false, 7, R9, 1)
+    bad.push(s.jcc(CC_B))
+    s.is8(RDI, 32, V_OBJ)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RSI, RDI, 40)
+    s.object_of(RSI, RSI)
+    s.is8(RSI, l.kind, K_PROXY)
+    bad.push(s.jcc(CC_E))
+    s.load32(RDX, RSI, l.shape)
+    s.rr(0, true, 0x69, RDX, RDX)
+    s.d(std.mem.size_of<Shape>().to_u32())
+    s.rm(0, true, 0x03, RDX, RBX, l.shapes)
+    s.load32(RDX, RDX, l.sproto)
+    s.set(RAX, V_OBJ)
+    s.imm(false, 7, RDX, NONE)
+    let some = s.jcc(CC_NE)
+    s.set(RAX, V_NULL)
+    s.rr(0, false, 0x33, RDX, RDX)
+    s.land(some)
+    s.b(0xf8)
+    s.b(0xc3)
+    for p in bad { s.land(p) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// `%dateGet` of the date that was taken apart last.
+fn day_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.imm(false, 7, R9, 3)
+    bad.push(s.jcc(CC_NE))
+    s.is8(RDI, 32, V_OBJ)
+    bad.push(s.jcc(CC_NE))
+    s.is8(RDI, 48, V_NUM)
+    bad.push(s.jcc(CC_NE))
+    s.is8(RDI, 64, V_BOOL)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RSI, RDI, 40)
+    s.object_of(RSI, RSI)
+    s.is8(RSI, l.kind, l.kdate)
+    bad.push(s.jcc(CC_NE))
+    s.rx(0xf2, false, 0x0f10, 0, RSI, R15, 0, l.num)
+    s.rm(0x66, false, 0x0f2e, 0, RBX, l.day_of)
+    bad.push(s.jcc(CC_NE))
+    bad.push(s.jcc(CC_P))
+    s.load8(RAX, RDI, 72)
+    s.rm(0, false, 0x3a, RAX, RBX, l.day_local)
+    bad.push(s.jcc(CC_NE))
+    s.rm(0xf2, false, 0x0f2c, RCX, RDI, 56)
+    s.imm(false, 4, RCX, 7)
+    s.rr(0, false, 0x0f57, 0, 0)
+    s.rx(0xf2, true, 0x0f2a, 0, RBX, RCX, 3, l.day)
+    s.rr(0x66, true, 0x0f7e, 0, RDX)
+    s.set(RAX, V_NUM)
+    s.b(0xf8)
+    s.b(0xc3)
+    for p in bad { s.land(p) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// `Object.is` of what can be told without looking at letters or digits.
+fn same_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.imm(false, 7, R9, 2)
+    bad.push(s.jcc(CC_B))
+    s.load8(RAX, RDI, 32)
+    s.load8(RCX, RDI, 48)
+    s.rr(0, false, 0x33, RDX, RDX)
+    s.rr(0, false, 0x3b, RAX, RCX)
+    let no = s.jcc(CC_NE)
+    s.imm(false, 7, RAX, V_NULL)
+    let yes = s.jcc(CC_BE)
+    s.load(RSI, RDI, 40)
+    s.load(R8, RDI, 56)
+    s.imm(false, 7, RAX, V_NUM)
+    let number = s.jcc(CC_E)
+    s.imm(false, 7, RAX, V_BOOL)
+    let truth = s.jcc(CC_E)
+    s.rr(0, false, 0x3b, RSI, R8)
+    let one = s.jcc(CC_E)
+    s.imm(false, 7, RAX, V_OBJ)
+    let other = s.jcc(CC_E)
+    s.imm(false, 7, RAX, V_SYM)
+    bad.push(s.jcc(CC_NE))
+    s.land(other)
+    let differ = s.jmp()
+    s.land(truth)
+    s.rr(0, false, 0x33, RSI, R8)
+    s.imm(false, 4, RSI, 255)
+    let alike = s.jcc(CC_E)
+    let unlike = s.jmp()
+    s.land(number)
+    s.rr(0, true, 0x3b, RSI, R8)
+    let equal = s.jcc(CC_E)
+    // Two that are no numbers are the same one.
+    s.rm(0xf2, false, 0x0f10, 0, RDI, 40)
+    s.rm(0x66, false, 0x0f2e, 0, RDI, 40)
+    bad.push(s.jcc(CC_P))
+    let apart = s.jmp()
+    s.land(yes)
+    s.land(one)
+    s.land(alike)
+    s.land(equal)
+    s.set(RDX, 1)
+    s.land(no)
+    s.land(differ)
+    s.land(unlike)
+    s.land(apart)
+    s.set(RAX, V_BOOL)
+    s.b(0xf8)
+    s.b(0xc3)
+    for p in bad { s.land(p) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// `Math.max.apply(…, list)` and `Math.min.apply(…, list)` of a list of numbers, where `apply` stands where the function called does;
+/// or, with `list` false, `Math.max` and `Math.min` of what stands there.
+fn most_stub(l: Lay, list: bool) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    if list {
+        s.is8(RDI, 16, V_OBJ)
+        bad.push(s.jcc(CC_NE))
+        s.is8(RDI, 48, V_OBJ)
+        bad.push(s.jcc(CC_NE))
+        s.load32(RSI, RDI, 24)
+        s.object_of(RSI, RSI)
+        s.is8(RSI, l.kind, l.native)
+        bad.push(s.jcc(CC_NE))
+        s.load32(RAX, RSI, l.oa)
+        s.load32(RSI, RDI, 56)
+        s.object_of(RSI, RSI)
+        s.is8(RSI, l.kind, K_ARRAY)
+        bad.push(s.jcc(CC_NE))
+        s.rx(0, true, 0x8b, RCX, RSI, R15, 0, l.elems + 8)
+        s.rx(0, true, 0x8b, RSI, RSI, R15, 0, l.elems)
+    } else {
+        s.rr(0, false, 0x8b, RAX, RDX)
+        s.rr(0, false, 0x8b, RCX, R9)
+        s.lea(RSI, RDI, 32)
+    }
+    s.rr(0, true, 0x85, RCX, RCX)
+    bad.push(s.jcc(CC_E))
+    s.rm(0xf2, false, 0x0f10, 0, RSI, 8)
+    s.imm(false, 7, RAX, nat_id(.Math_min))
+    let least = s.jcc(CC_E)
+    s.imm(false, 7, RAX, nat_id(.Math_max))
+    bad.push(s.jcc(CC_NE))
+    for small in [false, true] {
+        if small { s.land(least) }
+        let again = s.at()
+        s.is8(RSI, 0, V_NUM)
+        bad.push(s.jcc(CC_NE))
+        s.rm(0xf2, false, 0x0f10, 1, RSI, 8)
+        s.rr(0x66, false, 0x0f2e, 1, 0)
+        bad.push(s.jcc(CC_P))
+        let same = s.jcc(CC_E)
+        let not = s.jcc(if small { CC_A } else { CC_B })
+        s.rr(0, false, 0x0f28, 0, 1)
+        let on = s.at()
+        s.land(not)
+        s.imm(true, 0, RSI, 16)
+        s.imm(true, 5, RCX, 1)
+        let more = s.jcc(CC_NE)
+        s.aim(more, again)
+        s.rr(0x66, true, 0x0f7e, 0, RDX)
+        s.set(RAX, V_NUM)
+        s.b(0xf8)
+        s.b(0xc3)
+        // Of two zeros it matters which.
+        s.land(same)
+        s.rr(0, false, if small { 0x0f56 } else { 0x0f54 }, 0, 1)
+        let back = s.jmp()
+        s.aim(back, on)
+    }
+    for p in bad { s.land(p) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}

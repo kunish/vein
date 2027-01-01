@@ -1,0 +1,64 @@
+/// Whole programs run in a world held in memory. `cases/` compares longer ones with Node.
+namespace vein
+
+/// Runs one file. Gives its output with errors marked by `!`, and the exit status when that is not 0.
+priv fn run(src: str) -> str { run_all([("/main.ts", src.clone())]) }
+
+priv fn run_all(files: Vec<(str, str)>) -> str {
+    let (code, out) = perform(files, 1700000000000.0, 0.0)
+    let text: Vec<u8> = []
+    for b in out { if b == 2 { text.push('!') } else if b > 2 { text.push(b) } }
+    let s = std.text.from_utf8_lossy(text)
+    if code == 0 { s } else { "${s}exit $code\n" }
+}
+
+test "types are left out and the rest runs" {
+    assert run("interface P { x: number }\nconst f = <T extends P>(p: T): number => (p as P).x!\nconsole.log(f({ x: 3 } satisfies P))") == "3\n"
+}
+
+test "enums, namespaces and parameter properties are compiled" {
+    assert run("enum E { A = 1, B = A << 2, C = 'c' }\nnamespace N { export const k = E.B }\nclass P { constructor(readonly q: number) {} }\nconsole.log(E.C, N.k, E[4], new P(7).q)") == "c 4 B 7\n"
+}
+
+test "numbers print as the shortest text that names them" {
+    assert run("console.log(0.1 + 0.2, 1e21, 1 / 3, -0, 5e-324, 123456789012345680000)") == "0.30000000000000004 1e+21 0.3333333333333333 -0 5e-324 123456789012345680000\n"
+    assert run("console.log((2 ** 57).toString(3), (0.1).toString(2).length, (1.005).toFixed(2))") == "221220221212112102120020110012020000 57 1.00\n"
+}
+
+test "strings hold UTF-16, not bytes" {
+    assert run("console.log('汉😀'.length, [...'汉😀'].length, '😀'.charCodeAt(1), 'münchen'.toUpperCase(), 'ΑΣ'.toLowerCase())") == "3 2 56832 MÜNCHEN ας\n"
+}
+
+test "jobs run before timers, and timers in order" {
+    assert run("setTimeout(() => console.log('b'), 20); setTimeout(() => console.log('a'), 10)\nPromise.resolve().then(() => console.log('job')); console.log('now')\nawait new Promise((f) => setTimeout(f, 30)); console.log('end')") == "now\njob\na\nb\nend\n"
+}
+
+test "closures in a loop each keep their own variable" {
+    assert run("const fs: (() => number)[] = []; for (let i = 0; i < 3; i++) fs.push(() => i++)\nconsole.log(fs[0](), fs[0](), fs[1](), fs[2]())") == "0 1 1 2\n"
+}
+
+test "leaving a loop early closes its iterator" {
+    assert run("function* g() { try { yield 1; yield 2 } finally { console.log('closed') } }\nfor (const x of g()) { console.log(x); break }\nconst [y] = g(); console.log(y)") == "1\nclosed\nclosed\n1\n"
+}
+
+test "modules share live bindings, even in a circle" {
+    assert run_all([("/main.ts", "import { n, up } from './a'\nup(); console.log(n)"), ("/a.ts", "import { twice } from './b.ts'\nexport let n = 1; export const up = () => { n = twice(n + 1) }"), ("/b.ts", "import { n } from './a'\nexport const twice = (x: number) => x * 2 + n")]) == "5\n"
+}
+
+test "an error nobody catches ends the program with its trace" {
+    let out = run("function f() { null!.x }\nf()")
+    assert out.starts_with("!") && out.contains("TypeError") && out.contains("at f (file:///main.ts:1:22)") && out.ends_with("exit 1\n")
+}
+
+test "a syntax error is reported where it is, before anything runs" {
+    let out = run("console.log(1)\nlet a = ;")
+    assert out.contains("SyntaxError") && out.contains("/main.ts:2") && !out.contains("1\n!") && out.ends_with("exit 1\n")
+}
+
+test "garbage in circles is collected and what is used stays" {
+    assert run("let keep: any; for (let i = 0; i < 700000; i++) { const a: any = { i }; a.a = a; if (i === 5) keep = a }\nconsole.log(keep.a.i, process.memoryUsage().heapUsed < 2e8)") == "5 true\n"
+}
+
+test "files in the held world can be written, listed and removed" {
+    assert run("import * as fs from 'node:fs'\nfs.writeFileSync('/d/x.txt', 'one'); fs.appendFileSync('/d/x.txt', ' two')\nconsole.log(fs.readFileSync('/d/x.txt', 'utf8'), fs.readdirSync('/d')); fs.rmSync('/d/x.txt'); console.log(fs.existsSync('/d/x.txt'))") == "one two [ 'x.txt' ]\nfalse\n"
+}

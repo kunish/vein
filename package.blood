@@ -1,0 +1,6 @@
+/// vein: a TypeScript runtime. Its own lexer, parser, compiler, register VM, garbage collector and event loop.
+Package {
+    name: "vein"
+    entry: "vein.main"
+    ffi: Ffi { symbols: ["vein_*", "dlopen", "dlsym", "__errno_location", "memmove", "@indirect"] }
+}

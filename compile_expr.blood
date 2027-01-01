@@ -1,0 +1,1027 @@
+/// Expressions. `ex` puts a value in a given register; `rv` says which register already holds it.
+namespace vein
+
+/// The register a plain local variable lives in, when it can be used in place.
+fn Comp.in_place(mut c: Comp, id: u32) -> Option<u32> {
+    let n = c.t.node(id)
+    if n.k is .Ident && c.local(n.a) is .Some(v) && v.home is .Reg && !v.late && !v.lent && n.pos >= v.ready { return .Some(v.reg) }
+    if n.k is .This && c.us[c.top()].flags & FN_ARROW == 0 && c.top() != 0 && c.us[c.top()].find(A_THIS) is .None { return .Some(0) }
+    .None
+}
+
+fn Comp.rv(mut c: Comp, id: u32) -> u32 fails { SyntaxFault } {
+    if c.in_place(id) is .Some(r) { return r }
+    let r = c.reg()
+    c.fresh = r
+    c.ex(id, r)?
+    r
+}
+
+/// Like `rv`, but safe to hold while `later` runs.
+fn Comp.rv_before(mut c: Comp, id: u32, later: u32) -> u32 fails { SyntaxFault } {
+    if c.in_place(id) is .Some(r) {
+        let l = c.t.node(later)
+        if later == 0 || l.k is .Num | .Str | .Ident || !c.t.writes_in(l.pos, l.end + 1) { return r }
+        let copy = c.reg()
+        c.op(.Mov, copy, r, 0)
+        return copy
+    }
+    let r = c.reg()
+    c.fresh = r
+    c.ex(id, r)?
+    r
+}
+
+fn Comp.ex(mut c: Comp, id: u32, dst: u32) fails { SyntaxFault } {
+    let n = c.t.node(id)
+    let keep = c.mark()
+    let fresh = c.fresh == dst && c.fresh != NO_INDEX
+    c.fresh = NO_INDEX
+    c.at(n.pos)
+    match n.k {
+        .Num => {
+            let x = c.t.nums[n.a.to_u64()]
+            if x >= 0.0 && x < 4294967296.0 && x.to_u32().to_f64() == x && std.f64.to_bits(x) != 0x8000_0000_0000_0000 {
+                c.op(.Int, dst, x.to_u32(), 0)
+            } else {
+                let k = c.num(x)
+                c.op(.Num, dst, k, 0)
+            }
+        }
+        .Str => c.op(.Str, dst, n.a, 0)
+        .Big => c.op(.Big, dst, n.a, 0)
+        .Null => c.op(.Null, dst, 0, 0)
+        .True => c.op(.True, dst, 0, 0)
+        .False => c.op(.False, dst, 0, 0)
+        .Regex => c.op(.Regex, dst, n.a, n.b)
+        .Ident => if n.a == A_UNDEFINED && c.unknown(n.a) { c.op(.Undef, dst, 0, 0) } else {
+            let (first, place) = c.us[c.top()].fresh
+            if first == c.here() { c.at(place) }
+            c.load(n.a, dst, n.pos)
+        }
+        .This => c.load_this(dst)
+        .NewTarget => c.load_extra(A_NEWT, .NewTarget, dst)
+        .ImportMeta => c.op(.ImportMeta, dst, 0, 0)
+        .ImportCall => {
+            let r = c.rv(n.a)?
+            let more = if n.b == 0 { 0u32 } else { c.rv(n.b)? }
+            c.op(.ImportCall, dst, r, more)
+        }
+        .Func => c.closure(n.a, dst)?
+        .Class => c.class(id, dst)?
+        .Tpl => c.template(n, dst)?
+        .Tagged => c.tagged(n, dst)?
+        .Array => c.array(n.a, dst, 0)?
+        .Object => c.object(n, dst)?
+        .Bin => c.binary(n, dst)?
+        .Not | .Neg | .Plus | .BitNot | .Typeof => {
+            let x = c.t.node(n.a)
+            if n.k is .Typeof && x.k is .Ident && c.resolve(x.a) is .None {
+                let b = c.base(x.a)
+                if b == 0 { c.op(.TypeofGlobal, dst, x.a, 0) } else {
+                    let own = c.emit(.JUndef, b, 0, 0)
+                    c.op(.Get, dst, b, x.a)
+                    c.op(.Typeof, dst, dst, 0)
+                    let done = c.emit(.Jmp, 0, 0, 0)
+                    c.patch(own)
+                    c.op(.TypeofGlobal, dst, x.a, 0)
+                    c.patch(done)
+                }
+            } else {
+                let r = c.rv(n.a)?
+                c.at(n.pos)
+                c.op(match n.k {
+                    .Not => .Not
+                    .Neg => .Neg
+                    .Plus => .Plus
+                    .BitNot => .BitNot
+                    _ => .Typeof
+                }, dst, r, 0)
+            }
+        }
+        .Void => {
+            let _ = c.rv(n.a)?
+            c.op(.Undef, dst, 0, 0)
+        }
+        .Delete => c.delete(n.a, dst, n.pos)?
+        .Update => c.update(n, dst)?
+        .And | .Or | .Coalesce => {
+            c.ex(n.a, dst)?
+            let j = c.emit(if n.k is .And { .JFalse } else if n.k is .Or { .JTrue } else { .JNotNullish }, dst, 0, 0)
+            c.count_right(n)
+            c.ex(n.b, dst)?
+            c.patch(j)
+        }
+        .Cond => {
+            let no: Vec<u32> = []
+            c.branch(n.a, false, mut no)?
+            c.free(keep)
+            c.count(c.slot(c.seek(c.t.node(n.a).end), c.t.node(n.b).end))
+            c.ex(n.b, dst)?
+            let done = c.emit(.Jmp, 0, 0, 0)
+            c.patch_all(no)
+            c.count(c.slot(c.seek(c.t.node(n.b).end), c.t.node(n.c).end))
+            c.ex(n.c, dst)?
+            c.patch(done)
+        }
+        .Assign | .AndAssign | .OrAssign | .QQAssign => c.assignment(n, dst)?
+        .Seq => {
+            let count = c.t.len(n.a)
+            for i in 0..count - 1 {
+                let _ = c.rv(c.t.item(n.a, i))?
+                c.free(keep)
+            }
+            c.ex(c.t.item(n.a, count - 1), dst)?
+        }
+        .Member | .Index | .Private => c.get(n, dst, NO_INDEX)?
+        .Chain => {
+            let u = c.top()
+            c.us[u].chains.push([])
+            c.ex(n.a, dst)?
+            c.end_chain(dst)
+        }
+        .Call => c.call(n, dst, fresh)?
+        .New => {
+            let args = n.b
+            let r = c.regs(2)
+            c.ex(n.a, r)?
+            c.op(.Undef, r + 1, 0, 0)
+            c.spread = n.pos
+            let spread = c.arguments(args, r + 2)?
+            c.at(n.pos)
+            c.span(c.t.node(n.a).pos, c.t.node(n.a).end)
+            c.op(if spread { .NewArr } else { .New }, dst, r, c.t.len(args))
+        }
+        .PrivateIn => {
+            let only = c.private(n.a, n.pos)?
+            let r = c.rv(n.b)?
+            c.op(.HasPriv, dst, only, r)
+        }
+        .Await => {
+            let r = if fresh { dst } else { c.reg() }
+            c.fresh = r
+            c.ex(n.a, r)?
+            c.at(n.pos)
+            let rest = c.after(c.past(n.end))
+            c.op(.Await, r, c.us[c.top()].next, 0)
+            c.count(rest)
+            c.op(.Mov, dst, r, 0)
+        }
+        .Yield => {
+            let r = c.regs(2)
+            if n.a != 0 { c.ex(n.a, r)? } else { c.op(.Undef, r, 0, 0) }
+            let rest = c.after(c.past(n.end))
+            c.yield_(r)?
+            c.count(rest)
+            c.op(.Mov, dst, r, 0)
+        }
+        .YieldStar => c.yield_star(n, dst)?
+        .Spread => return c.fail_at("Unexpected token '...'", n.pos)?
+        .Super => return c.fail_at("'super' keyword unexpected here", n.pos)?
+        _ => return c.fail_at("Unexpected token", n.pos)?
+    }
+    c.free(keep)
+}
+
+fn Comp.count_right(mut c: Comp, n: Node) { c.count(c.slot(c.seek(c.t.node(n.a).end), c.t.node(n.b).end)) }
+
+fn Comp.end_chain(mut c: Comp, dst: u32) {
+    let u = c.top()
+    let jumps = c.us[u].chains.pop() ?? []
+    if jumps.len() == 0 { return }
+    let over = c.emit(.Jmp, 0, 0, 0)
+    c.patch_all(jumps)
+    c.op(.Undef, dst, 0, 0)
+    c.patch(over)
+}
+
+/// Jumps past the rest of an optional chain when `r` is null or undefined.
+fn Comp.optional(mut c: Comp, r: u32) {
+    let j = c.emit(.JNullish, r, 0, 0)
+    let u = c.top()
+    let n = c.us[u].chains.len()
+    if n != 0 { c.us[u].chains[n - 1].push(j) }
+}
+
+fn Comp.span(mut c: Comp, start: u32, end: u32) {
+    let (u, ip) = (c.top(), c.here())
+    c.us[u].spans.push(Span { ip, start, end })
+}
+
+/// Hands out register `r` and acts on how the generator was resumed.
+fn Comp.yield_(mut c: Comp, r: u32) fails { SyntaxFault } {
+    if c.us[c.top()].flags & FN_ASYNC != 0 { c.op(.Await, r, c.us[c.top()].next, 0) }
+    c.op(.Yield, r, r + 1, c.us[c.top()].next * 2)
+    let on = c.emit(.Resumed, r, r + 1, 0)
+    if c.us[c.top()].flags & FN_ASYNC != 0 { c.op(.Await, r, c.us[c.top()].next, 0) }
+    c.exit(.Return, r, 0)?
+    c.patch(on)
+}
+
+fn Comp.yield_star(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
+    let r = c.regs(5)
+    let wait = c.us[c.top()].flags & FN_ASYNC != 0
+    c.ex(n.a, r)?
+    c.at(n.pos)
+    c.op(.IterInit, r, r, if wait { 3 } else { 2 })
+    c.op(.Int, r + 2, 0, 0)
+    c.op(.Undef, r + 3, 0, 0)
+    let again = c.here()
+    let done: u32 = 0
+    if wait {
+        c.op(.IterCall, r + 3, r, 1)
+        c.op(.Await, r + 3, c.us[c.top()].next, 0)
+        done = c.emit(.IterUnpack, r + 3, r + 3, 0)
+    } else {
+        done = c.emit(.Deleg, r, 0, 0)
+    }
+    c.op(.Yield, r + 3, r + 2, c.us[c.top()].next * 2 + 1)
+    c.op(.Jmp, 0, 0, again)
+    c.patch(done)
+    // The inner generator finished; if that was because of a return, this one returns too.
+    let on = c.emit(.Resumed, r + 3, r + 2, 0)
+    c.exit(.Return, r + 3, 0)?
+    c.patch(on)
+    c.op(.Mov, dst, r + 3, 0)
+}
+
+// Conditions.
+
+/// 1 for `undefined`, 2 for `null`, and 0 for anything else.
+fn Comp.nothing(mut c: Comp, id: u32) -> u32 {
+    let n = c.t.node(id)
+    if n.k is .Null { return 2 }
+    if n.k is .Ident && n.a == A_UNDEFINED && c.unknown(n.a) { 1 } else { 0 }
+}
+
+/// Jumps when the condition's truth equals `when`; falls through otherwise.
+fn Comp.branch(mut c: Comp, id: u32, when: bool, mut jumps: Vec<u32>) fails { SyntaxFault } {
+    let n = c.t.node(id)
+    let keep = c.mark()
+    let none = if n.k is .Bin { c.nothing(n.c) } else { 0 }
+    match n.k {
+        .Not => return c.branch(n.a, !when, mut jumps)?
+        .And | .Or => {
+            if n.k is .And == !when {
+                c.branch(n.a, when, mut jumps)?
+                c.count_right(n)
+                c.branch(n.b, when, mut jumps)?
+            } else {
+                let skip: Vec<u32> = []
+                c.branch(n.a, !when, mut skip)?
+                c.count_right(n)
+                c.branch(n.b, when, mut jumps)?
+                c.patch_all(skip)
+            }
+        }
+        .Bin if Bop.of(n.a) is .SEq | .SNe && none != 0 => {
+            let r = c.rv(n.b)?
+            let equal = Bop.of(n.a) is .SEq == when
+            let j = if none == 1 { c.emit(if equal { .JUndef } else { .JNotUndef }, r, 0, 0) } else { c.emit(if equal { .JNull } else { .JNotNull }, r, 0, 0) }
+            jumps.push(j)
+        }
+        .Bin if Bop.of(n.a) is .Lt | .Gt | .Le | .Ge | .SEq | .SNe => {
+            let l = c.rv_before(n.b, n.c)?
+            let r = c.rv(n.c)?
+            c.at(n.a >> 5)
+            let j = match Bop.of(n.a) {
+                .Lt => c.emit(if when { .JLt } else { .JNLt }, l, r, 0)
+                .Gt => c.emit(if when { .JLt } else { .JNLt }, r, l, 0)
+                .Le => c.emit(if when { .JLe } else { .JNLe }, l, r, 0)
+                .Ge => c.emit(if when { .JLe } else { .JNLe }, r, l, 0)
+                .SEq => c.emit(if when { .JSEq } else { .JSNe }, l, r, 0)
+                _ => c.emit(if when { .JSNe } else { .JSEq }, l, r, 0)
+            }
+            jumps.push(j)
+        }
+        _ => {
+            let r = c.rv(id)?
+            jumps.push(c.emit(if when { .JTrue } else { .JFalse }, r, 0, 0))
+        }
+    }
+    c.free(keep)
+}
+
+fn bin_op(b: Bop) -> Op {
+    match b {
+        .Add => .Add
+        .Sub => .Sub
+        .Mul => .Mul
+        .Div => .Div
+        .Mod => .Mod
+        .Exp => .Exp
+        .Shl => .Shl
+        .Shr => .Shr
+        .UShr => .UShr
+        .BitAnd => .BitAnd
+        .BitOr => .BitOr
+        .BitXor => .BitXor
+        .Lt => .Lt
+        .Gt => .Gt
+        .Le => .Le
+        .Ge => .Ge
+        .Eq => .Eq
+        .Ne => .Ne
+        .SEq => .SEq
+        .SNe => .SNe
+        .In => .In
+        .InstanceOf => .InstanceOf
+    }
+}
+
+fn Comp.binary(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
+    if c.t.node(n.b).k is .Num && c.t.node(n.c).k is .Num {
+        // Both known: `2 ** 8`.
+        let (x, y) = (c.t.nums[c.t.node(n.b).a.to_u64()], c.t.nums[c.t.node(n.c).a.to_u64()])
+        let r: Option<f64> = match Bop.of(n.a) {
+            .Add => .Some(x + y)
+            .Sub => .Some(x - y)
+            .Mul => .Some(x * y)
+            .Div => .Some(x / y)
+            .Exp => .Some(power(x, y))
+            .Shl => .Some((to_uint32(x) << (to_uint32(y) & 31)).to_i32().to_f64())
+            _ => .None
+        }
+        if r is .Some(v) {
+            c.at(n.a >> 5)
+            c.op(.Num, dst, c.num(v), 0)
+            return
+        }
+    }
+    let l = c.rv_before(n.b, n.c)?
+    let op = Bop.of(n.a)
+    let right = c.t.node(n.c)
+    if right.k is .Num && op is .Add | .Sub | .BitAnd | .Shr {
+        let k = c.num(c.t.nums[right.a.to_u64()])
+        c.at(n.a >> 5)
+        c.op(match op {
+            .Add => .AddN
+            .Sub => .SubN
+            .BitAnd => .BitAndN
+            _ => .ShrN
+        }, dst, l, k)
+        return
+    }
+    let r = c.rv(n.c)?
+    c.at(n.a >> 5)
+    c.op(bin_op(op), dst, l, r)
+}
+
+fn Comp.template(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
+    let r = c.regs(2)
+    let count = c.t.len(n.a)
+    let have = false
+    for i in 0..count {
+        let x = c.t.item(n.a, i)
+        if i % 2 == 0 {
+            if x == A_EMPTY && !(i + 1 == count && !have) { continue }
+            c.op(.Str, if have { r + 1 } else { r }, x, 0)
+        } else {
+            let to = if have { r + 1 } else { r }
+            c.ex(x, to)?
+            c.op(.ToStr, to, to, 0)
+        }
+        if have { c.op(.Add, r, r, r + 1) }
+        have = true
+    }
+    c.op(.Mov, dst, r, 0)
+}
+
+fn Comp.tagged(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
+    let r = c.regs(2)
+    c.callee(n.a, r)?
+    let _ = c.reg()
+    let pieces: Vec<(u32, u32)> = []
+    for i in 0..c.t.len(n.b) { pieces.push(c.t.tpls[c.t.item(n.b, i).to_u64()]) }
+    c.p.tpls.push(move pieces)
+    c.op(.Template, r + 2, (c.p.tpls.len() - 1).to_u32(), 0)
+    let count = c.t.len(n.c)
+    for i in 0..count {
+        let a = c.reg()
+        c.ex(c.t.item(n.c, i), a)?
+    }
+    c.at(c.sign_after(c.t.node(n.a).end))
+    c.span(c.t.node(n.a).pos, c.t.node(n.a).end)
+    c.op(.Call, dst, r, count + 1)
+}
+
+fn Comp.array(mut c: Comp, list: u32, dst: u32, why: u32) fails { SyntaxFault } {
+    let call = c.spread
+    let r = c.reg()
+    let count = c.t.len(list)
+    if why == 2 && count == 1 {
+        let from = c.t.node(c.t.node(c.t.item(list, 0)).a)
+        let v = c.lent_in(c.t.node(c.t.item(list, 0)).a) ?? c.rv(c.t.node(c.t.item(list, 0)).a)?
+        c.at(call)
+        c.span(from.pos, from.end)
+        c.op(.PushAll, r, v, 3)
+        c.op(.Mov, dst, r, 0)
+        return
+    }
+    c.op(.Array, r, count, 0)
+    for i in 0..count {
+        let x = c.t.item(list, i)
+        let keep = c.mark()
+        if x == 0 {
+            c.op(.PushHole, r, 0, 0)
+        } else if c.t.node(x).k is .Spread {
+            let from = c.t.node(c.t.node(x).a)
+            let v = c.lent_in(c.t.node(x).a) ?? c.rv(c.t.node(x).a)?
+            c.at(if why == 2 { call } else if from.k is .Call { c.call_place(from) } else { from.pos })
+            c.span(from.pos, from.end)
+            c.op(.PushAll, r, v, why)
+        } else {
+            let v = c.rv(x)?
+            c.op(.Push, r, v, 0)
+        }
+        c.free(keep)
+    }
+    c.op(.Mov, dst, r, 0)
+}
+
+fn Comp.object(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
+    if n.d & N_TWO_PROTOS != 0 { return c.fail_at("Duplicate __proto__ fields are not allowed in object literals", n.pos)? }
+    let o = c.reg()
+    // The first properties, when nothing is special about them, are put into a new object all at once.
+    let names: Vec<u32> = []
+    for i in 0..c.t.len(n.a) {
+        let p = c.t.node(c.t.item(n.a, i))
+        if names.len() == 11 || p.k is .Spread || p.c & (PF_COVER | PF_METHOD | PF_COMPUTED) != 0 || p.a == A_DUNDER_PROTO || names.contains(p.a) { break }
+        names.push(p.a)
+    }
+    let first = names.len()
+    if first == 0 { c.op(.Object, o, 0, 0) } else {
+        let keep = c.mark()
+        let from: Vec<u32> = []
+        for i in 0..first { from.push(c.t.node(c.t.item(n.a, i.to_u32())).b) }
+        for i in 0..first {
+            let r = c.in_place(from[i]) ?? NO_INDEX
+            if r == NO_INDEX { r = c.rv(from[i])? } else {
+                for k in i + 1..first {
+                    let l = c.t.node(from[k])
+                    if l.k is .Num | .Str | .Ident || !c.t.writes_in(l.pos, l.end + 1) { continue }
+                    let copy = c.reg()
+                    c.op(.Mov, copy, r, 0)
+                    r = copy
+                    break
+                }
+            }
+            from[i] = r
+        }
+        c.op(.Make, o, 0, first.to_u32())
+        for i in 0..first { c.op(.Def, o, names[i], from[i]) }
+        c.free(keep)
+    }
+    for i in first.to_u32()..c.t.len(n.a) {
+        let p = c.t.node(c.t.item(n.a, i))
+        let keep = c.mark()
+        if p.k is .Spread {
+            let r = c.rv(p.a)?
+            c.op(.CopyProps, o, r, 0)
+        } else if p.c & PF_COVER != 0 {
+            return c.fail_at("Invalid shorthand property initializer", p.pos)?
+        } else if p.c & PF_METHOD != 0 {
+            let r = c.regs(2)
+            if p.c & PF_COMPUTED != 0 {
+                c.ex(p.a, r)?
+                c.op(.ToKey, r, r, 0)
+            } else {
+                c.op(.Str, r, p.a, 0)
+            }
+            c.closure(c.t.node(p.b).a, r + 1)?
+            c.op(.DefMethod, o, r, (p.c & 0x1ff) | PF_FIELD)
+        } else if p.c & PF_COMPUTED != 0 {
+            let r = c.reg()
+            c.ex(p.a, r)?
+            c.op(.ToKey, r, r, 0)
+            let v = c.rv(p.b)?
+            if c.t.node(p.b).k is .Func | .Class { c.op(.SetName, v, r, 0) }
+            c.op(.DefIdx, o, r, v)
+        } else {
+            let v = c.rv(p.b)?
+            if p.a == A_DUNDER_PROTO && p.c & PF_SHORT == 0 { c.op(.DefProto, o, v, 0) } else { c.op(.Def, o, p.a, v) }
+        }
+        c.free(keep)
+    }
+    c.op(.Mov, dst, o, 0)
+}
+
+// Properties and calls.
+
+/// Reads a property. When `keep` is a register, the object is left there, as the `this` of a call.
+fn Comp.get(mut c: Comp, n: Node, dst: u32, keep: u32) fails { SyntaxFault } {
+    if c.t.node(n.a).k is .Super {
+        let r = c.regs(3)
+        c.load_extra(A_HOME, .Home, r)
+        c.load_this(r + 1)
+        if keep != NO_INDEX { c.op(.Mov, keep, r + 1, 0) }
+        if n.k is .Member { c.op(.GetSuper, dst, r, n.b) } else {
+            c.ex(n.b, r + 2)?
+            c.op(.GetSuperIdx, dst, r, r + 2)
+        }
+        return
+    }
+    let o = keep
+    let lent = if keep == NO_INDEX && (n.k is .Index || n.k is .Member && n.b == A_LENGTH) { c.lent_in(n.a) } else { Option<u32>.None }
+    if keep != NO_INDEX { c.ex(n.a, keep)? } else if lent is .Some(r) { o = r } else { o = if n.k is .Index { c.rv_before(n.a, n.b)? } else { c.rv(n.a)? } }
+    if n.c == 1 { c.optional(o) }
+    c.at(n.d)
+    match n.k {
+        .Member => if n.b == A_LENGTH {
+            let u = c.top()
+            if c.us[u].given.0 != NO_INDEX && c.us[u].given.1 == o && c.t.node(n.a).k is .Ident && c.t.node(n.a).a == A_ARGUMENTS && keep == NO_INDEX && n.c != 1 { c.us[u].asked.push(c.here()) }
+            c.op(.GetLen, dst, o, 0)
+        } else { c.op(.Get, dst, o, n.b) }
+        .Private => {
+            let only = c.private(n.b, n.pos)?
+            c.op(.GetPriv, dst, o, only)
+        }
+        _ => {
+            let k = c.rv(n.b)?
+            c.at(n.d)
+            c.op(.GetIdx, dst, o, k)
+        }
+    }
+}
+
+/// Puts the function in register `r` and its `this` in the next one.
+fn Comp.callee(mut c: Comp, id: u32, r: u32) fails { SyntaxFault } {
+    let n = c.t.node(id)
+    match n.k {
+        .Member if c.own && n.c != 1 && (n.b == A_CALL || n.b == A_PUSH) && !(c.t.node(n.a).k is .Super) => {
+            c.ex(n.a, r + 1)?
+            c.at(n.d)
+            c.op(.GetGlobal, r, if n.b == A_CALL { A_OWN_CALL } else { A_OWN_PUSH }, 0)
+            c.free(r + 2)
+        }
+        .Member | .Index | .Private => {
+            c.get(n, r, r + 1)?
+            c.free(r + 2)
+        }
+        .Chain => {
+            let u = c.top()
+            c.us[u].chains.push([])
+            c.callee(n.a, r)?
+            c.end_chain(r)
+        }
+        .Ident if c.withs != 0 => {
+            let b = c.base(n.a)
+            c.load_at(n.a, b, r, n.pos)
+            if b == 0 { c.op(.Undef, r + 1, 0, 0) } else { c.op(.ThisOf, r + 1, b, 0) }
+            c.free(r + 2)
+        }
+        _ => {
+            c.ex(id, r)?
+            c.op(.Undef, r + 1, 0, 0)
+        }
+    }
+}
+
+/// Puts arguments in consecutive registers from `at`, or with a spread, in one array there. True for the latter.
+fn Comp.arguments(mut c: Comp, list: u32, at: u32) -> bool fails { SyntaxFault } {
+    let count = c.t.len(list)
+    let spread = false
+    for i in 0..count { if c.t.node(c.t.item(list, i)).k is .Spread { spread = true } }
+    if spread {
+        let r = c.reg()
+        c.array(list, r, 2)?
+        return true
+    }
+    for i in 0..count {
+        let r = c.reg()
+        c.ex(c.t.item(list, i), r)?
+    }
+    let _ = at
+    false
+}
+
+/// The register with the list of a rest parameter that a name stands for.
+fn Comp.rest_in(mut c: Comp, id: u32) -> Option<u32> {
+    let n = c.t.node(id)
+    if n.k is .Ident && c.local(n.a) is .Some(v) && v.lent && v.gift == NO_INDEX { return .Some(v.reg) }
+    .None
+}
+
+/// Whether none of the first arguments is spread.
+fn Comp.plain_before(c: Comp, list: u32, count: u32) -> bool {
+    for i in 0..count { if c.t.node(c.t.item(list, i)).k is .Spread { return false } }
+    true
+}
+
+/// Where a call shows up in stack traces: at the name called, else at the parenthesis.
+fn Comp.call_place(c: Comp, n: Node) -> u32 {
+    let f = c.t.node(n.a)
+    if f.k is .Member { f.d } else if f.k is .Ident | .Super { n.pos } else { n.d }
+}
+
+/// `fresh`: nothing is in `dst` yet, so the call can begin there.
+fn Comp.call(mut c: Comp, n: Node, dst: u32, fresh: bool) fails { SyntaxFault } {
+    let asks = std.mem.replace(mut c.asks, false)
+    let f = c.t.node(n.a)
+    if f.k is .Super {
+        let r = c.regs(2)
+        c.load_extra(A_SELF, .Callee, r)
+        c.load_extra(A_NEWT, .NewTarget, r + 1)
+        c.spread = c.call_place(n)
+        let spread = c.arguments(n.b, r + 2)?
+        c.at(n.pos)
+        c.op(if spread { .SuperArr } else { .SuperCall }, r, r, c.t.len(n.b))
+        // `this` comes to life here, and the fields right after.
+        if c.resolve(A_THIS) is .Some(v) { c.op(.BindThis, v.reg, r, if v.home is .Up { 1 } else { 0 }) }
+        c.init_fields(r)
+        c.init_props(r)
+        c.op(.Mov, dst, r, 0)
+        return
+    }
+    let r = if fresh { dst } else { c.reg() }
+    let _ = c.reg()
+    c.callee(n.a, r)?
+    if n.c == 1 { c.optional(r) }
+    c.after_call(n)
+    c.spread = c.call_place(n)
+    let count = c.t.len(n.b)
+    let list = if count == 2 || count == 3 { c.rest_in(c.t.item(n.b, count - 1)) } else { Option<u32>.None }
+    // `apply` takes such a list apart at once.
+    let whole = list is .Some(_) && c.plain_before(n.b, count - 1)
+    let spread = if list is .Some(own) && whole {
+        for i in 0..count - 1 {
+            let to = c.reg()
+            c.ex(c.t.item(n.b, i), to)?
+        }
+        let to = c.reg()
+        if asks { c.asked = c.emit(.Ask, 0, 0, 0) }
+        c.op(.Mov, to, own, 0)
+        c.op(.Lend, own, r, 0)
+        false
+    } else { c.arguments(n.b, r + 2)? }
+    c.at(c.call_place(n))
+    c.span(f.pos, n.d)
+    if f.k is .Ident && f.a == A_EVAL && n.c != 1 && !spread {
+        let site = c.eval_site()
+        c.op(.CallEval, dst, r, c.t.len(n.b))
+        c.op(.Nop, site, 0, 0)
+        return
+    }
+    if asks && !whole { c.asked = c.emit(.Ask, 0, 0, 0) }
+    c.op(if spread { .CallArr } else { .Call }, dst, r, c.t.len(n.b))
+}
+
+fn Comp.delete(mut c: Comp, id: u32, dst: u32, from: u32) fails { SyntaxFault } {
+    let n = c.t.node(id)
+    match n.k {
+        .Chain => {
+            let u = c.top()
+            c.us[u].chains.push([])
+            c.delete(n.a, dst, from)?
+            let jumps = c.us[u].chains.pop() ?? []
+            let over = c.emit(.Jmp, 0, 0, 0)
+            c.patch_all(jumps)
+            c.op(.True, dst, 0, 0)
+            c.patch(over)
+        }
+        .Member | .Index => {
+            let o = c.reg()
+            c.ex(n.a, o)?
+            if n.c == 1 { c.optional(o) }
+            if n.k is .Member {
+                if c.t.node(n.a).k is .Ident { c.at(from) }
+                c.op(.Del, dst, o, n.b)
+            } else {
+                let k = c.rv(n.b)?
+                c.at(from)
+                c.op(.DelIdx, dst, o, k)
+            }
+        }
+        .Private => return c.fail_at("Private fields can not be deleted", n.pos)?
+        .Ident => {
+            // Only sloppy code gets here. Variables stay; the global object's properties can go.
+            let b = c.base(n.a)
+            let done: Vec<u32> = []
+            if b != 0 {
+                let own = c.emit(.JUndef, b, 0, 0)
+                c.op(.Del, dst, b, n.a)
+                done.push(c.emit(.Jmp, 0, 0, 0))
+                c.patch(own)
+            }
+            if c.resolve(n.a) is .Some(_) { c.op(.False, dst, 0, 0) } else {
+                let g = c.reg()
+                c.op(.GetGlobal, g, A_GLOBAL_THIS, 0)
+                c.op(.Del, dst, g, n.a)
+            }
+            c.patch_all(done)
+        }
+        _ => {
+            let _ = c.rv(id)?
+            c.op(.True, dst, 0, 0)
+        }
+    }
+}
+
+// Assignment.
+
+/// A place that can be read and written: its object and key are worked out once.
+@derive(Copy)
+struct Place { kind: Nk, a: u32, b: u32, pos: u32, is_super: bool }
+
+fn Comp.place(mut c: Comp, id: u32) -> Place fails { SyntaxFault } {
+    let n = c.t.node(id)
+    match n.k {
+        .Ident => Place { kind: .Ident, a: n.a, b: c.base(n.a), pos: n.pos, is_super: false }
+        .Member | .Index if c.t.node(n.a).k is .Super => {
+            let r = c.regs(3)
+            c.load_extra(A_HOME, .Home, r)
+            c.load_this(r + 1)
+            if n.k is .Member { c.op(.Str, r + 2, n.b, 0) } else { c.ex(n.b, r + 2)? }
+            Place { kind: .Index, a: r, b: r + 2, pos: n.d, is_super: true }
+        }
+        .Member => {
+            let o = c.reg()
+            c.ex(n.a, o)?
+            Place { kind: .Member, a: o, b: n.b, pos: n.d, is_super: false }
+        }
+        .Private => {
+            let o = c.reg()
+            c.ex(n.a, o)?
+            Place { kind: .Private, a: o, b: c.private(n.b, n.pos)?, pos: n.d, is_super: false }
+        }
+        .Index => {
+            let o = c.regs(2)
+            c.ex(n.a, o)?
+            c.ex(n.b, o + 1)?
+            Place { kind: .Index, a: o, b: o + 1, pos: n.d, is_super: false }
+        }
+        _ => return c.fail_at("Invalid left-hand side in assignment", n.pos)?
+    }
+}
+
+fn Comp.read(mut c: Comp, p: Place, dst: u32) {
+    if !(p.kind is .Ident) { c.at(p.pos) }
+    match p.kind {
+        .Ident => c.load_at(p.a, p.b, dst, p.pos)
+        .Member => if p.b == A_LENGTH { c.op(.GetLen, dst, p.a, 0) } else { c.op(.Get, dst, p.a, p.b) }
+        .Private => c.op(.GetPriv, dst, p.a, p.b)
+        _ => if p.is_super { c.op(.GetSuperIdx, dst, p.a, p.b) } else { c.op(.GetIdx, dst, p.a, p.b) }
+    }
+}
+
+fn Comp.write(mut c: Comp, p: Place, src: u32) {
+    if !(p.kind is .Ident) { c.at(p.pos) }
+    match p.kind {
+        .Ident => c.store_at(p.a, p.b, src, p.pos, false)
+        .Member => c.op(.Set, p.a, p.b, src)
+        .Private => c.op(.SetPriv, p.a, p.b, src)
+        _ => if p.is_super { c.op(.SetSuper, p.a, 0, src) } else { c.op(.SetIdx, p.a, p.b, src) }
+    }
+}
+
+/// Writes where the operator stands at `sign`: that is the place errors name.
+fn Comp.write_at(mut c: Comp, place: Place, src: u32, sign: u32) {
+    let p = place
+    if p.kind is .Ident { c.at(sign) } else { p.pos = sign }
+    c.write(p, src)
+}
+
+fn Comp.assignment(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
+    let target = c.t.node(n.b)
+    let sign = c.sign_after(target.end)
+    if !(n.k is .Assign) {
+        let p = c.place(n.b)?
+        let r = c.reg()
+        if !(p.kind is .Ident) { p.pos = n.pos }
+        c.read(p, r)
+        let j = c.emit(if n.k is .AndAssign { .JFalse } else if n.k is .OrAssign { .JTrue } else { .JNotNullish }, r, 0, 0)
+        if c.nameless(n.c) && target.k is .Member | .Index | .Private {
+            let place = "${c.around()}${c.path(n.b)}"
+            c.guess(n.c, place, true)
+        }
+        c.ex(n.c, r)?
+        c.write_at(p, r, sign)
+        c.patch(j)
+        c.op(.Mov, dst, r, 0)
+        return
+    }
+    if n.a != 0 {
+        let op = Bop.of(n.a - 1)
+        // `x += y` on a plain local works in its register.
+        if c.in_place(n.b) is .Some(v) && target.k is .Ident && c.local(target.a) is .Some(w) && w.fixed == 0 {
+            let l = c.rv_before(n.b, n.c)?
+            let right = c.t.node(n.c)
+            if right.k is .Num && op is .Add | .Sub {
+                let k = c.num(c.t.nums[right.a.to_u64()])
+                c.at(c.t.node(n.c).pos)
+                c.op(if op is .Add { .AddN } else { .SubN }, v, l, k)
+            } else {
+                let r = c.rv(n.c)?
+                c.at(c.t.node(n.c).pos)
+                c.op(bin_op(op), v, l, r)
+            }
+            if dst != v { c.op(.Mov, dst, v, 0) }
+            return
+        }
+        let p = c.place(n.b)?
+        let r = c.reg()
+        if !(p.kind is .Ident) { p.pos = n.pos }
+        c.read(p, r)
+        let v = c.rv(n.c)?
+        c.at(c.t.node(n.c).pos)
+        c.op(bin_op(op), r, r, v)
+        c.write_at(p, r, sign)
+        c.op(.Mov, dst, r, 0)
+        return
+    }
+    if c.nameless(n.c) && target.k is .Ident | .Member | .Index | .Private {
+        let place = "${c.around()}${c.path(n.b)}"
+        c.guess(n.c, place, !(target.k is .Ident))
+    }
+    match target.k {
+        .Ident => {
+            if c.local(target.a) is .Some(v) && v.home is .Reg && !v.late && !v.lent && v.fixed == 0 && target.pos >= v.ready && atomic(c.t.node(n.c).k) {
+                c.ex(n.c, v.reg)?
+                if v.reg != dst { c.op(.Mov, dst, v.reg, 0) }
+                return
+            }
+            let b = c.base(target.a)
+            let r = c.rv(n.c)?
+            c.at(sign)
+            c.store_at(target.a, b, r, target.pos, false)
+            if r != dst { c.op(.Mov, dst, r, 0) }
+        }
+        .Array | .Object => {
+            let r = c.rv(n.c)?
+            let u = c.top()
+            c.us[u].from = (c.t.node(n.c).pos, c.t.node(n.c).end)
+            c.assign_to(n.b, r, false)?
+            c.op(.Mov, dst, r, 0)
+        }
+        _ => {
+            // The object and key can stay where they are unless the value changes them.
+            let p = if target.k is .Member | .Index && !(c.t.node(target.a).k is .Super) {
+                let o = c.rv_before(target.a, if target.k is .Index { target.b } else { n.c })?
+                if target.k is .Index {
+                    if o < c.mark() && c.in_place(target.a) is .Some(_) { o = c.rv_before(target.a, n.c)? }
+                    let k = c.rv_before(target.b, n.c)?
+                    Place { kind: .Index, a: o, b: k, pos: target.d, is_super: false }
+                } else {
+                    Place { kind: .Member, a: o, b: target.b, pos: target.d, is_super: false }
+                }
+            } else { c.place(n.b)? }
+            let r = c.rv(n.c)?
+            c.write_at(p, r, sign)
+            if r != dst { c.op(.Mov, dst, r, 0) }
+        }
+    }
+}
+
+/// `++` and `--`. With no `dst` the result is not wanted.
+fn Comp.update(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
+    let op: Op = if n.a == 1 { .Inc } else { .Dec }
+    let target = c.t.node(n.b)
+    c.at(n.pos)
+    if target.k is .Ident && c.local(target.a) is .Some(v) && v.home is .Reg && !v.late && !v.lent && v.fixed == 0 && target.pos >= v.ready {
+        if dst == NO_INDEX || n.c == 1 {
+            c.op(op, v.reg, v.reg, 0)
+            if dst != NO_INDEX && dst != v.reg { c.op(.Mov, dst, v.reg, 0) }
+        } else {
+            let r = c.reg()
+            c.op(.ToNumeric, r, v.reg, 0)
+            c.op(op, v.reg, r, 0)
+            c.op(.Mov, dst, r, 0)
+        }
+        return
+    }
+    let p = c.place(n.b)?
+    let r = c.regs(2)
+    let sign = if n.c == 1 { n.pos } else { c.sign_after(target.end) }
+    if !(p.kind is .Ident) { p.pos = n.pos }
+    c.read(p, r)
+    c.op(.ToNumeric, r, r, 0)
+    c.op(op, r + 1, r, 0)
+    c.write_at(p, r + 1, sign)
+    if dst != NO_INDEX { c.op(.Mov, dst, if n.c == 1 { r + 1 } else { r }, 0) }
+}
+
+/// Stores `src` in a target or takes it apart by a pattern. `first` when this declares the variables.
+/// Leaves what was written since `at` out of the innermost statement's handler.
+fn Comp.gap(mut c: Comp, at: u32) {
+    let (u, end) = (c.top(), c.here())
+    let i = c.us[u].ctls.len() - 1
+    c.us[u].ctls[i].gaps.push((at, end))
+}
+
+fn Comp.assign_to(mut c: Comp, id: u32, src: u32, first: bool) fails { SyntaxFault } {
+    let n = c.t.node(id)
+    let keep = c.mark()
+    let u = c.top()
+    let from = c.us[u].from
+    c.us[u].from = (0, 0)
+    match n.k {
+        .Ident => c.store(n.a, src, n.pos, first)
+        .Assign => {
+            let r = c.reg()
+            c.op(.Mov, r, src, 0)
+            let j = c.emit(.JNotUndef, r, 0, 0)
+            c.ex(n.c, r)?
+            c.patch(j)
+            c.assign_to(n.b, r, first)?
+        }
+        .Array => {
+            let it = c.regs(3)
+            c.at(if from.1 != 0 { from.0 } else { n.pos })
+            c.span(from.0, from.1)
+            c.op(.IterInit, it, src, 0)
+            let v = c.reg()
+            let count = c.t.len(n.a)
+            let rest = false
+            // Anything but a plain name can throw, or leave a generator, half way.
+            let risky = false
+            for i in 0..count {
+                let x = c.t.node(c.t.item(n.a, i))
+                if x.k is .Spread { x = c.t.node(x.a) }
+                if !(x.k is .Ident) && c.t.item(n.a, i) != 0 { risky = true }
+            }
+            if risky { c.push_ctl(new_ctl(.Iter, it)) }
+            let start = c.here()
+            for i in 0..count {
+                let x = c.t.item(n.a, i)
+                let at = c.here()
+                if x != 0 && c.t.node(x).k is .Spread {
+                    c.op(.Array, v, 0, 0)
+                    c.op(.PushAll, v, it, 1)
+                    c.op(.Undef, it, 0, 0)
+                    if risky { c.gap(at) }
+                    c.assign_to(c.t.node(x).a, v, first)?
+                    rest = true
+                    break
+                }
+                // A finished iterator marks itself, so later elements just come out undefined.
+                let done = c.emit(.IterNext, v, it, 0)
+                let over = c.emit(.Jmp, 0, 0, 0)
+                c.patch(done)
+                c.op(.Undef, v, 0, 0)
+                c.op(.Undef, it, 0, 0)
+                c.patch(over)
+                if risky { c.gap(at) }
+                if x != 0 { c.assign_to(x, v, first)? }
+            }
+            let stop = c.here()
+            let gaps: Vec<(u32, u32)> = if risky { c.pop_ctl().gaps } else { [] }
+            if !rest { c.op(.IterClose, it, 0, 0) }
+            if risky {
+                let over = c.emit(.Jmp, 0, 0, 0)
+                c.close_on_throw(it, start, stop, gaps, false)
+                c.patch(over)
+            }
+        }
+        .Object => {
+            let count = c.t.len(n.a)
+            let has_rest = count != 0 && c.t.node(c.t.item(n.a, count - 1)).k is .Spread
+            let used: u32 = 0
+            if has_rest {
+                used = c.reg()
+                c.op(.Array, used, count, 0)
+            }
+            let o = src
+            if !first && c.t.writes_in(n.pos, n.end) {
+                o = c.reg()
+                c.op(.Mov, o, src, 0)
+            }
+            let one = c.t.node(if count == 0 { id } else { c.t.item(n.a, 0) })
+            c.at(if count == 0 { n.pos } else { one.pos })
+            let j = c.emit(.JNotNullish, o, 0, 0)
+            c.span(from.0, from.1)
+            c.op(.NoParts, o, if count == 0 || one.k is .Spread || one.c & PF_COMPUTED != 0 { A_EMPTY } else { one.a }, 0)
+            c.patch(j)
+            for i in 0..count {
+                let p = c.t.node(c.t.item(n.a, i))
+                let mark = c.mark()
+                let v = c.reg()
+                c.at(p.pos)
+                if p.k is .Spread {
+                    c.op(.CopyRest, v, o, used)
+                    c.assign_to(p.a, v, first)?
+                } else if p.c & PF_COMPUTED != 0 {
+                    let k = c.reg()
+                    c.ex(p.a, k)?
+                    c.op(.ToKey, k, k, 0)
+                    if has_rest { c.op(.Push, used, k, 0) }
+                    c.op(.GetIdx, v, o, k)
+                    c.assign_to(p.b, v, first)?
+                } else {
+                    if has_rest {
+                        c.op(.Str, v, p.a, 0)
+                        c.op(.Push, used, v, 0)
+                    }
+                    if p.a == A_LENGTH { c.op(.GetLen, v, o, 0) } else { c.op(.Get, v, o, p.a) }
+                    c.assign_to(p.b, v, first)?
+                }
+                c.free(mark)
+            }
+        }
+        _ => {
+            let p = c.place(id)?
+            if !(p.kind is .Ident) { p.pos = n.pos }
+            c.write(p, src)
+        }
+    }
+    c.free(keep)
+}

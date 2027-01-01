@@ -1,0 +1,314 @@
+/// The register bytecode: what each instruction does with its three operands.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    // Jumps come first; `c` is always the target.
+    Jmp
+    JTrue       // a
+    JFalse      // a
+    JNullish    // a
+    JNotNullish // a
+    JNotUndef   // a
+    JUndef      // a
+    JNull       // a
+    JNotNull    // a
+    JLt         // a < b
+    JNLt        // !(a < b)
+    JLe
+    JNLe
+    JSEq        // a === b
+    JSNe
+    IterNext    // a = next value of iterator b, or jump when done
+    PairNext    // a and a+1 = the two parts of the next pair iterator b gives, if nobody can see that no pair is made; otherwise jump
+    IterUnpack  // a = value of iterator result b, or jump when done
+    Resumed     // jump unless b says the generator was asked to return a
+    Deleg       // one step of yield*: iterator at a, mode at a+2, value at a+3; jump when done
+    JNotKind    // jump unless register a holds number b
+    JNotLike    // only for machine code: jump unless a is an object with the layout noted for this instruction
+    JNotObj     // only for machine code: jump unless a is object number b
+    // From here on `c` is an operand.
+    Mov         // a = b
+    Fixed       // only for machine code: a = object number b
+    Undef
+    Null
+    True
+    False
+    Hole
+    Num         // a = nums[b]
+    Int         // a = b as a small number
+    Str         // a = atom b
+    Big         // a = atom b
+    Regex       // a = /b/c
+    NewCell     // a = cell holding a
+    FreshCell   // a = new cell holding what cell a holds
+    GetCell     // a = cell b, checked; c names it
+    SetCell     // cell a = b, checked; c names it
+    InitCell    // cell a = b
+    GetUp       // a = captured b, checked; c names it
+    SetUp       // captured a = b, checked; c names it
+    InitUp      // captured a = b
+    CheckHole   // fail unless a is initialised; b names it
+    NoParts     // taking a apart failed, b being the first property wanted
+    ConstErr    // assignment to constant b
+    GetGlobal   // a = global b
+    TypeofGlobal
+    SetGlobal   // global a = b
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Exp
+    Shl
+    Shr
+    UShr
+    BitAnd
+    BitOr
+    BitXor
+    Lt
+    Gt
+    Le
+    Ge
+    Eq
+    Ne
+    SEq
+    SNe
+    In
+    InstanceOf
+    AddN        // a = b + nums[c]
+    SubN        // a = b - nums[c]
+    BitAndN
+    ShrN
+    Not         // a = !b
+    Neg
+    Plus
+    BitNot
+    Typeof
+    ToNumeric
+    Inc
+    Dec
+    Get         // a = b.c
+    GetLen      // a = b.length
+    Set         // a.b = c
+    GetIdx      // a = b[c]
+    SetIdx      // a[b] = c
+    Del         // a = delete b.c
+    DelIdx      // a = delete b[c]
+    GetSuper    // a = super.c, with home b and this at b+1
+    GetSuperIdx // a = super[c]
+    SetSuper    // super[a+1] = c, with home a and this at a+2; b unused
+    GetPriv     // a = b.#c
+    SetPriv     // a.#b = c
+    AddPriv     // a.#b = c, new
+    HasPriv     // a = #b in c
+    Object      // a = {}
+    Make        // a = an object with what the next c instructions, all Def, say of a; they are done with then
+    Array       // a = [], room for b
+    Push        // a.push(b)
+    PushHole
+    PushAll     // a.push(...b)
+    Def         // a.b = c, own and enumerable
+    DefIdx      // a[b] = c, own and enumerable
+    DefProto    // __proto__: b
+    DefMethod   // a[key at b] = function at b+1, flags c; sets its home and name
+    CopyProps   // {...b} into a
+    CopyRest    // a = b without the keys in array c
+    Closure     // a = function b
+    Nest        // a = the functions of row b, for `Late`
+    Late        // a = the function of element c & 0x3fff in nest b, made by row c >> 14, or what stands for it
+    Wake        // makes the function in a if nobody has yet
+    Class       // a = class of function b, a+1 = its prototype; parent in c unless NONE
+    SetHome     // function a gets home b
+    SetName     // name the function a, which has no name of its own, by the key b
+    Call        // a = b(this at b+1, c arguments after it)
+    CallArr     // a = b(this at b+1, arguments in the array at b+2)
+    New         // a = new b(c arguments from b+2)
+    NewArr
+    SuperCall   // a = super constructor of the function at b, called with new.target b+1 and c arguments from b+2
+    Shift       // everything the function was called with moves two registers on, behind the function itself and its new.target
+    SuperAll    // a super call with just that
+    SuperArr    // the same with the arguments in the array at b+2
+    BindThis    // variable a (a register) becomes b, once
+    Ret         // return a
+    RetUndef
+    RetDerived  // return a if it is an object, else b
+    Throw       // a
+    Callee      // a = the running function
+    Home        // a = its home object
+    NewTarget
+    Args        // a = arguments
+    Rest        // a = arguments from b on
+    ArgCount    // a = how many arguments there are
+    Keep        // the list in a, made for a rest parameter, is about to be seen by others
+    Lend        // the same, unless the function in b only takes the list apart
+    Drop        // nobody has the list in a any more, if nobody has seen it
+    Gift        // the list in a, new and seen by nobody, is about to be returned
+    Ask         // the function about to be called may return such a list
+    Take        // a = whether b is one that was just returned
+    Leave       // the same as Drop, if b is true
+    Template    // a = the frozen strings of tagged template b
+    ImportMeta
+    ImportCall  // a = import(b)
+    ToKey       // a = b as a property key
+    ToStr       // a = `${b}`
+    IterInit    // iterator at a from b; c is 1 for async
+    IterCall    // a = result object of calling next on iterator b
+    IterClose   // a; b is 1 when an error is already on its way
+    IterCloseA  // b = result of calling return on async iterator a, or undefined
+    StillIn     // goes to c when the object b no longer has the property named a
+    Keys        // a = array of the names for..in visits on b
+    GenStart    // hand the caller a generator that continues here
+    AsyncStart
+    Yield       // hand out a; on resuming, a is what came in and b how
+    Await       // a = await a; registers from b on are free
+    Park        // a module's declarations are made: hand back an activation that goes on here
+    EnumSet     // a[atom b] = c, and back again when c is a number
+    Dispose     // run the disposers in array a; b holds the completion kind, b+1 its value
+    AddDispose  // a.push(b), checked; c is 1 for async
+    SelfThis    // a sloppy function's `this`: never undefined, never a bare primitive
+    DeclVar     // the global object gets a property a, unless it has it
+    DeclLex     // global let or const a, not yet initialised; b is 1 for const
+    InitLex     // gives global let or const a the value b
+    // Names that are looked up while running.
+    HasBind     // a = object b, if that has a variable c
+    ThisOf      // a = the `this` a function found in object b is called with
+    VarScope    // a = an object for the variables that `eval` adds to a function
+    DeclIn      // object a gets a variable b, unless it has it
+    ToObj       // a = b as an object
+    CallEval    // like Call; the `a` of the next instruction says which site, should it be `eval`
+    Dbg         // the `debugger` statement
+    Count       // slots[a] += 1
+    Brk         // stands where an instruction was that a debugger may stop at; c = where that one went
+    Nop
+}
+
+/// What code given to `eval` at one place can see, from the outermost variable in.
+pub struct EvalSite {
+    /// A name, where its cell is as `FunCode.ups` has it, and 1 when constant, 2 the name of a function expression,
+    /// 4 more when a `var` may not repeat it.
+    pub vars: Vec<(u32, u32, u32)>
+    pub privs: Vec<(u32, u32)>
+    pub strict: bool
+    pub host: FunKind
+}
+
+@derive(Copy)
+pub struct Ins { pub op: Op, pub a: u32, pub b: u32, pub c: u32 }
+
+pub const UP_LOCAL: u32 = 0x8000_0000
+/// The variable gets its value once, and never another one.
+pub const UP_ONCE: u32 = 0x4000_0000
+/// It is the value itself and no cell with it.
+pub const UP_VALUE: u32 = 0x2000_0000
+pub const UP_PLACE: u32 = 0x1fff_ffff
+
+pub const FN_ARROW: u32 = 1
+pub const FN_ASYNC: u32 = 2
+pub const FN_GEN: u32 = 4
+pub const FN_METHOD: u32 = 8
+pub const FN_CLASS: u32 = 16
+pub const FN_DERIVED: u32 = 32
+pub const FN_SLOPPY: u32 = 64
+/// Those that call it get copies of their own, see `twin.blood`; and such a copy.
+pub const FN_TWIN: u32 = 128
+pub const FN_COPY: u32 = 256
+
+pub struct FunCode {
+    pub name: u32
+    pub start: u32
+    pub len: u32
+    pub regs: u32
+    pub params: u32
+    /// What `.length` says.
+    pub arity: u32
+    pub flags: u32
+    pub file: u32
+    pub pos: u32
+    pub end: u32
+    /// Where each captured cell comes from: a register of the enclosing function, or one of its captures.
+    pub ups: Vec<u32>
+    pub handlers: Vec<Handler>
+}
+
+/// A throw between `start` and `end` lands on `target` with the error in register `reg`; with `fin` it only passes there.
+@derive(Copy)
+pub struct Handler { pub start: u32, pub end: u32, pub target: u32, pub reg: u32, pub fin: bool }
+
+/// The source text of a callee, for "x.y is not a function".
+@derive(Copy)
+pub struct Span { pub ip: u32, pub start: u32, pub end: u32 }
+
+pub struct File {
+    pub path: str
+    pub src: str
+    /// Its outermost function, which comes last, and the first of them all.
+    pub fun: u32
+    pub first: u32
+    pub how: How
+    pub imports: Vec<Import>
+    pub exports: Vec<Export>
+    pub stars: Vec<u32>
+    pub requests: Vec<u32>
+    /// For code from a string: what the code that ran it is called, when that is not `shown`.
+    pub caller: str
+    /// Atoms of the module function's captures: imports first, then exported variables.
+    pub links: Vec<u32>
+    pub has_await: bool
+    /// What stack traces call it, and where its first line is said to begin.
+    pub shown: str
+    pub line: u32
+    pub col: u32
+    /// Attributes written after each request: how many keys, then keys and values. And where requests are.
+    pub attrs: Vec<(u32, Vec<(u32, u32)>)>
+}
+
+/// Stands where a program begins, for machine code to be told where that is.
+@repr(C) @align(64) @derive(Copy)
+pub struct Mark { pub x: u64 }
+
+pub struct Prog {
+    pub mark: Mark
+    pub code: Vec<Ins>
+    pub pos: Vec<u32>
+    pub nums: Vec<f64>
+    pub funs: Vec<FunCode>
+    pub spans: Vec<Span>
+    pub files: Vec<File>
+    /// Tagged templates: (cooked, raw) atoms.
+    pub tpls: Vec<Vec<(u32, u32)>>
+    pub sites: Vec<EvalSite>
+    pub looks: Vec<Look>
+    /// Whether code compiled from now on counts how often its parts run, and those counts.
+    pub counting: bool
+    /// Whether a debugger is there, see `How.open`.
+    pub watching: bool
+    /// What functions without a name are called for where they were put: `o.x` in `o.x = () => 1`.
+    pub guesses: Map<u32, u32>
+    /// Private methods and accessors, by key: their class's name, what the receiver must be, and the mark it must carry: that holds the
+    /// object the method sits on. Static ones have none and sit on the class. The marks are in here as well.
+    pub brands: Map<u32, (u32, str, u32)>
+    pub slots: Vec<Slot>
+    pub nests: Vec<Nest>
+}
+
+/// Functions declared together: the registers they need, in order, which functions, how often each was made and all of them asked for.
+pub struct Nest { pub caught: Vec<u32>, pub funs: Vec<u32>, pub used: Vec<u32>, pub times: u32 }
+
+/// How often a part of a function ran. One without an end goes on until the next begins; one without a start is the whole.
+@derive(Copy)
+pub struct Slot { pub fun: u32, pub start: u32, pub end: u32, pub count: u32 }
+
+/// What a debugger wants to know about a function: where its statements begin (instruction, position in the source),
+/// which variables there are, and the names of its captures.
+pub struct Look { pub marks: Vec<(u32, u32)>, pub seen: Vec<Seen>, pub ups: Vec<u32> }
+
+/// A variable: in a register (0), in a cell in one (1) or a capture (2), between two instructions.
+@derive(Copy)
+pub struct Seen { pub atom: u32, pub reg: u32, pub home: u32, pub from: u32, pub to: u32, pub depth: u32 }
+
+pub fn Prog.new() -> Prog { Prog { mark: Mark { x: 0 }, code: [], pos: [], nums: [], funs: [], spans: [], files: [], tpls: [], sites: [], looks: [], counting: false, watching: false, guesses: Map.new(), brands: Map.new(), slots: [], nests: [] } }
+
+pub fn jumps(op: Op) -> bool {
+    op is .Jmp | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .IterNext | .PairNext | .IterUnpack | .Resumed | .Deleg | .JNotKind | .JNotLike | .JNotObj | .StillIn
+}

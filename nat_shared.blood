@@ -1,0 +1,223 @@
+/// Memory that threads share, and what a machine in a thread of its own needs.
+///
+/// A shared buffer is a block from C: its length, how many machines and messages refer to it, then from `FAR_HEAD` the bytes.
+namespace vein
+
+pub const FAR_HEAD: u64 = 32
+
+/// The block a worker shares with the one who started it: set to stop it, 1 running 2 left early 3 over, its exit status,
+/// what to write to when it is over, and the memory all threads share.
+pub const W_KILL: u64 = 0
+pub const W_STATE: u64 = 4
+pub const W_CODE: u64 = 8
+pub const W_PARENT: u64 = 12
+pub const W_HUB: u64 = 16
+/// 1 when it was stopped for using too much memory.
+pub const W_WHY: u64 = 24
+/// Something the thread that started this one waits for: `%askReport` answers.
+pub const W_ASK: u64 = 92
+
+fn turn(v0: u64, size: u32) -> u64 {
+    let (v, out) = (v0, 0u64)
+    for _ in 0..size {
+        out = out << 8 | v & 255
+        v >>= 8
+    }
+    out
+}
+
+/// Memory that is someone else's has a block too, whose address counts one more: the place the bytes are at is in it, after the counter.
+pub fn far_data(f: u64) -> u64 needs { Host } { if f & 1 == 0 { f + FAR_HEAD } else { Host.peek(f + 15, 8) } }
+
+pub fn Heap.extent(h: Heap, k: u64) -> u64 needs { Host } { if h.far[k] == 0 { h.buffers[k].len() } else { Host.peek(h.far[k] - (h.far[k] & 1), 8) } }
+
+pub fn Heap.bytes(h: Heap, k: u64, from: u64, to: u64) -> Vec<u8> needs { Host } { if h.far[k] == 0 { h.buffers[k][from..to].to_vec() } else { Host.fetch(far_data(h.far[k]) + from, to - from) } }
+
+pub fn Heap.paste(mut h: Heap, k: u64, at: u64, b: [u8]) needs { Host } {
+    if h.far[k] != 0 { return Host.put(far_data(h.far[k]) + at, b) }
+    if b.len() > 24 && at + b.len() <= h.buffers[k].len() { return Host.put(Host.address(h.buffers[k]) + at, b) }
+    for i in 0..b.len() { h.buffers[k][at + i] = b[i] }
+}
+
+pub fn Heap.base(h: Heap, k: u64) -> u64 needs { Host } { if h.far[k] == 0 { Host.address(h.buffers[k]) } else { far_data(h.far[k]) } }
+
+/// A SharedArrayBuffer on a block that already counts it.
+fn Vm.far_buffer(mut vm: Vm, proto: u32, at: u64) -> u32 {
+    let o = vm.new_buffer(proto, [])
+    vm.h.objs[o.to_u64()].b = 1
+    vm.h.far[vm.h.objs[o.to_u64()].a.to_u64()] = at
+    o
+}
+
+/// Where the hub keeps the files a worker starts with, once there was one (see `boot/worker.js`); there may be no descriptor left
+/// to open them with. First the length of what comes before `boot/main.js`, then that file's own.
+pub const HUB_LIBRARY: u64 = 184
+/// Inside another program: what it wants done, and where the library lies.
+pub const HUB_JOB: u64 = 192
+pub const HUB_HOME: u64 = 200
+
+/// The program that starts Node.
+pub fn Vm.first_file(vm: Vm, path: str) -> Vec<u8> needs { Host } fails { HostError } {
+    let at = if vm.hub == 0 { 0 } else { Host.peek(vm.hub + HUB_LIBRARY, 8) }
+    if at == 0 { Host.read(path)? } else { Host.fetch(at + 16 + Host.peek(at, 8), Host.peek(at + 8, 8)) }
+}
+
+/// The files a program that is whole in itself carries (`tools/embed.py` puts them there): before `vein-home:` at its end stand
+/// `vein-library:` and their length in eight bytes, and before that they, as a worker finds them.
+fn own_library() -> u64 needs { Host } {
+    let (room, _) = Host.ccall(Host.symbol("", "calloc"), [1025, 1])
+    Host.put(room, std.bytes.of_str("/proc/self/exe"))
+    let (fd, _) = Host.ccall(Host.symbol("", "open"), [room, 0x80000])
+    if (fd & 0x8000_0000) != 0 { return 0 }
+    let (size, _) = Host.ccall(Host.symbol("", "lseek"), [fd, 0, 2])
+    let n = 0u64
+    if size >= 1024 {
+        let (got, _) = Host.ccall(Host.symbol("", "pread"), [fd, room, 1024, size - 1024])
+        n = got
+    }
+    let found = 0u64
+    if n == 1024 {
+        let len = Host.peek(room + 1020, 4)
+        if len > 0 && len < 900 {
+            let mark = room + 1020 - len - 10 - 8 - 13
+            if std.text.from_utf8_lossy(Host.fetch(mark, 13)) == "vein-library:" {
+                let long = Host.peek(mark + 13, 8)
+                let (at, _) = Host.ccall(Host.symbol("", "mmap"), [0, size, 1, 2, fd, 0])
+                if at < 0xffff_ffff_ffff_f000 { found = at + size - 1024 + (mark - room) - long }
+            }
+        }
+    }
+    let _ = Host.ccall(Host.symbol("", "close"), [fd])
+    let _ = Host.ccall(Host.symbol("", "free"), [room])
+    found
+}
+
+/// The hub, made when first asked for.
+pub fn Vm.need_hub(mut vm: Vm) needs { Host } {
+    if vm.hub != 0 { return }
+    let (at, _) = Host.ccall(Host.symbol("", "calloc"), [1, 4096])
+    vm.hub = at
+    Host.poke(at + HUB_LIBRARY, 8, own_library())
+}
+
+fn Vm.lock(vm: Vm, on: bool) needs { Host } { if vm.hub != 0 { let _ = Host.ccall(Host.symbol("", if on { "pthread_mutex_lock" } else { "pthread_mutex_unlock" }), [vm.hub]) } }
+
+/// Gives back the blocks the last collection found nobody to use here.
+pub fn Vm.let_go(mut vm: Vm) needs { Host } {
+    if vm.h.lost.len() == 0 { return }
+    let list = std.mem.replace(mut vm.h.lost, [])
+    vm.lock(true)
+    for f in list {
+        let at = f - (f & 1)
+        let n = Host.peek(at + 8, 8) - 1
+        Host.poke(at + 8, 8, n)
+        if n == 0 { let _ = Host.ccall(Host.symbol("", "free"), [at]) }
+    }
+    vm.lock(false)
+}
+
+fn Vm.far_of(vm: Vm, v: Value) -> u64 { if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Buffer { vm.h.far[vm.h.objs[o.to_u64()].a.to_u64()] } else { 0 } }
+
+/// `%sharedTo(buffer)`: its address for another machine, counted for it. `%sharedAt(address, prototype)` makes a buffer there.
+fn n_X_sharedTo(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.far_of(vm.arg(a, 0))
+    if f != 0 {
+        let at = f - (f & 1)
+        vm.lock(true)
+        Host.poke(at + 8, 8, Host.peek(at + 8, 8) + 1)
+        vm.lock(false)
+    }
+    .Num(f.to_f64())
+}
+
+/// `%farBuffer(address, size, shared)`: a buffer on memory that belongs to someone else.
+fn n_X_farBuffer(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (data, size) = (vm.to_num(mut p, vm.arg(a, 0))?.to_u64(), vm.to_num(mut p, vm.arg(a, 1))?.to_u64())
+    let (at, _) = Host.ccall(Host.symbol("", "calloc"), [1, FAR_HEAD])
+    Host.poke(at, 8, size)
+    Host.poke(at + 8, 8, 1)
+    Host.poke(at + 16, 8, data)
+    let o = vm.far_buffer(if vm.arg(a, 3) is .Obj(q) { q } else { vm.protos[P_BUFFER] }, at + 1)
+    if !vm.truthy(vm.arg(a, 2)) { vm.h.objs[o.to_u64()].b = 0 }
+    .Obj(o)
+}
+
+fn n_X_sharedAt(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let at = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    .Obj(vm.far_buffer(if vm.arg(a, 1) is .Obj(q) { q } else { vm.protos[P_BUFFER] }, at))
+}
+
+/// `%peek(address, size)`, `%poke(address, size, number)`.
+fn n_X_peek(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let at = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    .Num(Host.peek(at, vm.to_num(mut p, vm.arg(a, 1))?.to_u32()).to_f64())
+}
+
+fn n_X_poke(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let at = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let v = vm.to_num(mut p, vm.arg(a, 2))?.to_i64().to_u64()
+    Host.poke(at, vm.to_num(mut p, vm.arg(a, 1))?.to_u32(), v)
+    .Undef
+}
+
+/// `%hub()`: the memory all threads share; its first bytes are the lock `%lock(on)` is about. `%worker()`: this thread's own block.
+fn n_X_hub(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.need_hub()
+    .Num(vm.hub.to_f64())
+}
+
+fn n_X_lock(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let on = vm.truthy(vm.arg(a, 0))
+    vm.held = on
+    vm.lock(on)
+    .Undef
+}
+
+fn n_X_worker(vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } { .Num(vm.worker.to_f64()) }
+
+/// `%cap(bytes)`: how much memory this worker may use.
+fn n_X_cap(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.cap = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    if vm.cap == 1 { vm.h.debt = std.num.max(vm.h.debt, vm.due.limit + 1) }
+    .Undef
+}
+
+/// `%most(part)`: calls may go only this part as deep as they otherwise do.
+fn n_X_most(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.most = (std.num.min(1.0, vm.to_num(mut p, vm.arg(a, 0))?) * MAX_FRAMES.to_f64()).to_u64()
+    .Undef
+}
+
+fn n_X_threadEntry(_vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } { .Num(Host.entry().to_f64()) }
+
+/// `%atomic(operation, array, index, value, other)` in one go for all threads: 0 load, 1 store, 2 add, 3 and, 4 exchange,
+/// 5 or, 6 sub, 7 xor, 8 store `other` where `value` is. Gives what was there.
+fn n_X_atomic(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let what = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    let o = if vm.arg(a, 1) is .Obj(o) { o } else { return .Undef }
+    let i = o.to_u64()
+    let t = vm.h.objs[i].a
+    let size = T_SIZE[t.to_u64()]
+    let k = vm.to_num(mut p, vm.arg(a, 2))?
+    let v = if what == 0 { 0u64 } else { vm.to_element(mut p, t, vm.arg(a, 3))? }
+    let w = if what == 8 { vm.to_element(mut p, t, vm.arg(a, 4))? } else { 0u64 }
+    if k >= vm.h.rest[i].num { return .Undef }
+    let (buf, at) = (vm.buffer_of(o), vm.h.start(i) + k.to_u64() * size.to_u64())
+    let far = vm.h.far[buf] != 0
+    if far { vm.lock(true) }
+    let old = vm.h.load(buf, at, size, true)
+    let mask = if size == 8 { ~0u64 } else { (1u64 << (size.to_u64() * 8)) - 1 }
+    let new = match what {
+        0 => old
+        1 | 4 => v
+        2 => std.u64.wrapping_add(old, v)
+        3 => old & v
+        5 => old | v
+        6 => std.u64.wrapping_sub(old, v)
+        7 => old ^ v
+        _ => if old == v & mask { w } else { old }
+    }
+    if what != 0 { vm.h.store(buf, at, size, true, new & mask) }
+    if far { vm.lock(false) }
+    vm.decode(t, old)
+}

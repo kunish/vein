@@ -1,0 +1,5 @@
+export const EOL = "\n", platform = () => "linux", type = () => "Linux", arch = () => "x64", release = () => "0", hostname = () => { try { return %%readFile("/etc/hostname", true).trim() } catch { return "localhost" } }
+export const homedir = () => process.env.HOME ?? "/", tmpdir = () => process.env.TMPDIR ?? "/tmp", cpus = () => { try { return Array.from(%%readFile("/proc/cpuinfo", true).matchAll(/^model name\s*:\s*(.*)$/gm), (m: any) => ({ model: m[1], speed: 0 })) } catch { return [] } }
+const mem = (k: string) => { try { return +(new RegExp(`${k}:\\s+(\\d+)`).exec(%%readFile("/proc/meminfo", true))![1]) * 1024 } catch { return 0 } }
+export const totalmem = () => mem("MemTotal"), freemem = () => mem("MemAvailable"), uptime = () => +%%readFile("/proc/uptime", true).split(" ")[0], availableParallelism = () => Math.max(1, cpus().length), endianness = () => "LE", userInfo = () => ({ username: process.env.USER ?? "root", homedir: homedir() })
+export default { EOL, platform, type, arch, release, hostname, homedir, tmpdir, cpus, totalmem, freemem, uptime, availableParallelism, endianness, userInfo }

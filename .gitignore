@@ -1,0 +1,12 @@
+# Built by build.sh, dev.sh and release.sh
+/vein
+/vein-bare
+/dist/
+/node/bin/
+/node/libs/
+/web/vein.wasm
+/web/vein.txt
+__pycache__/
+
+# Node's own library, copied from its repository; see NODE.md
+/node/lib/

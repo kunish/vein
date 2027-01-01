@@ -1,0 +1,147 @@
+/// Joins modules: imports are made to share the exporting module's cells.
+namespace vein
+
+/// Finds the namespace object's entry for each exported name.
+@derive(Copy)
+enum Bind { Missing, Unclear, Cell(u32), Space(u32) }
+
+/// The module a specifier written in another one was linked to.
+fn Vm.request(vm: Vm, file: u32, spec: u32) -> u32 {
+    for (s, t) in vm.modules[file.to_u64()].targets { if s == spec { return t } }
+    NONE
+}
+
+/// Which cell `name` of a module leads to, following re-exports.
+fn Vm.resolve_export(mut vm: Vm, mut p: Prog, file: u32, name: u32, mut seen: Vec<(u32, u32)>) -> Bind {
+    if seen.contains((file, name)) { return .Missing }
+    seen.push((file, name))
+    let f = file.to_u64()
+    for i in 0..p.files[f].exports.len() {
+        let e = p.files[f].exports[i]
+        if e.name != name { continue }
+        if e.spec != 0 {
+            let t = vm.request(file, e.spec)
+            if e.local == A_STAR { return .Space(t) }
+            return vm.resolve_export(mut p, t, e.local, mut seen)
+        }
+        for k in 0..p.files[f].imports.len() {
+            let m = p.files[f].imports[k]
+            if m.local == e.local {
+                let t = vm.request(file, m.spec)
+                if m.name == A_STAR { return .Space(t) }
+                return vm.resolve_export(mut p, t, m.name, mut seen)
+            }
+        }
+        for k in 0..p.files[f].links.len() { if p.files[f].links[k] == e.local { return .Cell(vm.modules[f].cells[k]) } }
+    }
+    if name == A_DEFAULT { return .Missing }
+    let found: Bind = .Missing
+    for i in 0..p.files[f].stars.len() {
+        let t = vm.request(file, p.files[f].stars[i])
+        let b = vm.resolve_export(mut p, t, name, mut seen)
+        match (found, b) {
+            (_, .Missing) => {}
+            (.Missing, _) => found = b
+            (.Cell(x), .Cell(y)) => if x != y { return .Unclear }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// A name that nobody offers, or two do.
+fn Vm.unlinked(mut vm: Vm, p: Prog, f: u64, spec: u32, name: u32, at: str) -> Broken {
+    let (from, what) = (asked_for(vm.h.atoms.names[spec.to_u64()]), vm.h.atoms.names[name.to_u64()].clone())
+    vm.fault = "The requested module '$from' does not provide an export named '$what'"
+    let why = vm.fault.clone()
+    Broken { msg: "${p.files[f].path}:$at\nSyntaxError: $why" }
+}
+
+fn Vm.export_names(mut vm: Vm, mut p: Prog, file: u32, mut out: Vec<u32>, mut seen: Vec<u32>) {
+    if seen.contains(file) { return }
+    seen.push(file)
+    let f = file.to_u64()
+    for e in p.files[f].exports { if !out.contains(e.name) { out.push(e.name) } }
+    let stars = p.files[f].stars.clone()
+    for s in stars {
+        let t = vm.request(file, s)
+        let more: Vec<u32> = []
+        vm.export_names(mut p, t, mut more, mut seen)
+        for n in more { if n != A_DEFAULT && !out.contains(n) { out.push(n) } }
+    }
+}
+
+/// A module's namespace object: its slots are the exporting cells themselves, so reads are always current.
+fn Vm.namespace_of(mut vm: Vm, mut p: Prog, file: u32) -> u32 {
+    let f = file.to_u64()
+    if vm.modules[f].ns != NONE { return vm.modules[f].ns }
+    let o = vm.h.obj(.Module, NONE)
+    vm.modules[f].ns = o
+    let names: Vec<u32> = []
+    let seen: Vec<u32> = []
+    vm.export_names(mut p, file, mut names, mut seen)
+    names.sort_by(|a, b| vm.h.atoms.names[a.to_u64()].cmp(vm.h.atoms.names[b.to_u64()]))
+    for n in names {
+        let trail: Vec<(u32, u32)> = []
+        match vm.resolve_export(mut p, file, n, mut trail) {
+            .Cell(c) => vm.h.add_prop(o, n, .Cell(c), P_WRITE | P_ENUM)
+            .Space(t) => {
+                let q = vm.namespace_of(mut p, t)
+                vm.h.add_prop(o, n, .Obj(q), P_WRITE | P_ENUM)
+            }
+            _ => {}
+        }
+    }
+    let tag = vm.s("Module")
+    vm.h.add_prop(o, SYM_TO_STRING_TAG, tag, 0)
+    vm.h.objs[o.to_u64()].flags |= F_CLOSED
+    o
+}
+
+/// Gives every module its cells, then points imports at the exporters' cells.
+pub fn Vm.join_modules(mut vm: Vm, mut p: Prog) fails { Broken } {
+    let fresh: Vec<u64> = []
+    for f in 0..p.files.len() {
+        if vm.modules[f].state != 0 || vm.modules[f].held { continue }
+        fresh.push(f)
+        vm.modules[f].state = 1
+        for _ in 0..p.files[f].links.len() { vm.modules[f].cells.push(vm.h.cell(.Hole)) }
+    }
+    for f in fresh {
+        let path = p.files[f].path.clone()
+        let typed = !vm.plain && (path.ends_with("ts") || path.ends_with("tsx"))
+        for e in p.files[f].exports.clone() {
+            if e.spec == 0 || e.local == A_STAR { continue }
+            let trail: Vec<(u32, u32)> = []
+            let t = vm.request(f.to_u32(), e.spec)
+            if vm.resolve_export(mut p, t, e.local, mut trail) is .Missing | .Unclear {
+                if typed { continue }
+                let at = pointer(p.files[f].src, e.pos)
+                if e.local != e.name { at = "${at[..at.len() - 1]}${std.text.repeat("^", vm.h.atoms.names[e.name.to_u64()].len() + 4)}\n" }
+                fail vm.unlinked(p, f, e.spec, e.local, at)
+            }
+        }
+        for k in 0..p.files[f].imports.len() {
+            let m = p.files[f].imports[k]
+            let t = vm.request(f.to_u32(), m.spec)
+            if m.name == A_STAR {
+                let o = vm.namespace_of(mut p, t)
+                vm.h.set_cell(vm.modules[f].cells[k], .Obj(o))
+                continue
+            }
+            let trail: Vec<(u32, u32)> = []
+            match vm.resolve_export(mut p, t, m.name, mut trail) {
+                .Cell(c) => vm.modules[f].cells[k] = c
+                .Space(q) => {
+                    let o = vm.namespace_of(mut p, q)
+                    vm.h.set_cell(vm.modules[f].cells[k], .Obj(o))
+                }
+                .Missing | .Unclear => if m.used || !typed {
+                    let at = pointer(p.files[f].src, m.pos)
+                    fail vm.unlinked(p, f, m.spec, m.name, at)
+                }
+            }
+        }
+    }
+}
+

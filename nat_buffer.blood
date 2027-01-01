@@ -1,0 +1,266 @@
+/// Bytes to text and back in the encodings `Buffer` knows, numbered as Node numbers them.
+namespace vein
+
+const E_ASCII: u32 = 0
+const E_UTF8: u32 = 1
+const E_BASE64: u32 = 2
+const E_UCS2: u32 = 3
+const E_LATIN1: u32 = 4
+const E_HEX: u32 = 5
+const E_BASE64URL: u32 = 7
+
+const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const B64URL: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+const HEXES: str = "0123456789abcdef"
+
+/// Which buffer a view or ArrayBuffer looks at, from where, and how many bytes.
+fn Vm.bytes_of(mut vm: Vm, mut p: Prog, v: Value) -> (u64, u64, u64) needs { Host } fails { Thrown } {
+    if v is .Obj(o) {
+        let i = o.to_u64()
+        if vm.h.objs[i].kind is .Typed { return (vm.buffer_of(o), vm.h.start(i), vm.h.rest[i].num.to_u64() * T_SIZE[vm.h.objs[i].a.to_u64()].to_u64()) }
+        if vm.h.objs[i].kind is .View && vm.h.rest[i].elems[0] is .Obj(q) { return (vm.h.objs[q.to_u64()].a.to_u64(), vm.h.start(i), vm.h.rest[i].num.to_u64()) }
+        if vm.h.objs[i].kind is .Buffer { return (vm.h.objs[i].a.to_u64(), 0, vm.h.extent(vm.h.objs[i].a.to_u64())) }
+    }
+    fail vm.type_error(mut p, "argument must be a buffer")
+}
+
+fn sextet(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c - 'A' }
+    if c >= 'a' && c <= 'z' { return c - 'a' + 26 }
+    if c >= '0' && c <= '9' { return c - '0' + 52 }
+    if c == '+' || c == '-' { return 62 }
+    if c == '/' || c == '_' { return 63 }
+    255
+}
+
+fn hex_digit(c: u16) -> u8 {
+    if c >= 0x30 && c <= 0x39 { return (c - 0x30).to_u8() }
+    let d = c | 0x20
+    if d >= 0x61 && d <= 0x66 { (d - 0x61 + 10).to_u8() } else { 255 }
+}
+
+fn base64_text(b: [u8], url: bool) -> str { std.enc.base64_str(b, if url { .UrlNoPad } else { .Standard }) }
+
+fn push_utf8(mut out: Vec<u8>, c: u32) {
+    let u = c
+    if u < 0x80 { out.push(u.to_u8()) } else if u < 0x800 {
+        out.push((0xc0 | u >> 6).to_u8())
+        out.push((0x80 | u & 63).to_u8())
+    } else if u < 0x10000 {
+        out.push((0xe0 | u >> 12).to_u8())
+        out.push((0x80 | u >> 6 & 63).to_u8())
+        out.push((0x80 | u & 63).to_u8())
+    } else {
+        out.push((0xf0 | u >> 18).to_u8())
+        out.push((0x80 | u >> 12 & 63).to_u8())
+        out.push((0x80 | u >> 6 & 63).to_u8())
+        out.push((0x80 | u & 63).to_u8())
+    }
+}
+
+/// The bytes of a text in an encoding. Wrong hex ends it; base64 skips what it does not know.
+fn Vm.encode(mut vm: Vm, s: u32, enc: u32) -> Vec<u8> {
+    match enc {
+        E_UTF8 => {
+            // Halves of pairs are U+FFFD in it already.
+            let t = vm.h.text(s)
+            std.bytes.of_str(t).clone()
+        }
+        E_UCS2 => {
+            let w = vm.h.units(s)
+            let out: Vec<u8> = Vec.with_capacity(w.len() * 2)
+            for c in w {
+                out.push((c & 255).to_u8())
+                out.push((c >> 8).to_u8())
+            }
+            out
+        }
+        E_HEX => {
+            let w = vm.h.units(s)
+            let out: Vec<u8> = []
+            let i: u64 = 0
+            while i + 1 < w.len() {
+                let (x, y) = (hex_digit(w[i]), hex_digit(w[i + 1]))
+                if x == 255 || y == 255 { break }
+                out.push(x << 4 | y)
+                i += 2
+            }
+            out
+        }
+        E_BASE64 | E_BASE64URL => {
+            let out: Vec<u8> = []
+            let (held, bits) = (0u32, 0u32)
+            for c in vm.h.units(s) {
+                if c == 0x3d { break }
+                let v = if c < 128 { sextet(c.to_u8()) } else { 255 }
+                if v == 255 { continue }
+                held = (held << 6 | v.to_u32()) & 0xffffff
+                bits += 6
+                if bits >= 8 {
+                    bits -= 8
+                    out.push((held >> bits & 255).to_u8())
+                }
+            }
+            out
+        }
+        _ => {
+            let out: Vec<u8> = []
+            for c in vm.h.units(s) { out.push((c & 255).to_u8()) }
+            out
+        }
+    }
+}
+
+fn Vm.decode_text(mut vm: Vm, b: [u8], enc: u32) -> Value {
+    match enc {
+        E_UTF8 | 6 => if is_ascii(b) { .Str(vm.h.ascii(std.bytes.to_str_ascii(b) ?? "")) } else { .Str(vm.h.true_str(std.text.from_utf8_lossy(b))) }
+        E_UCS2 => {
+            let w: Vec<u16> = Vec.with_capacity(b.len() / 2)
+            let i: u64 = 0
+            while i + 1 < b.len() {
+                w.push(b[i].to_u16() | b[i + 1].to_u16() << 8)
+                i += 2
+            }
+            .Str(vm.h.wide(w))
+        }
+        E_HEX => {
+            .Str(vm.h.ascii(std.enc.hex_str(b)))
+        }
+        E_BASE64 => .Str(vm.h.ascii(base64_text(b, false)))
+        E_BASE64URL => .Str(vm.h.ascii(base64_text(b, true)))
+        E_ASCII => {
+            let out: Vec<u8> = Vec.with_capacity(b.len())
+            for c in b { out.push(c & 127) }
+            .Str(vm.h.ascii(std.text.from_utf8_lossy(out)))
+        }
+        _ => {
+            if is_ascii(b) { return .Str(vm.h.ascii(std.bytes.to_str_ascii(b) ?? "")) }
+            let w: Vec<u16> = Vec.with_capacity(b.len())
+            for c in b { w.push(c.to_u16()) }
+            .Str(vm.h.wide(w))
+        }
+    }
+}
+
+/// `%bufText(view, start, end, encoding)`
+fn n_X_bufText(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (k, from, n) = vm.bytes_of(mut p, vm.arg(a, 0))?
+    let start = if vm.arg(a, 1) is .Undef { 0u64 } else { std.num.min(vm.to_num(mut p, vm.arg(a, 1))?.to_u64(), n) }
+    let end = if vm.arg(a, 2) is .Undef { n } else { std.num.min(vm.to_num(mut p, vm.arg(a, 2))?.to_u64(), n) }
+    let enc = vm.to_num(mut p, vm.arg(a, 3))?.to_u32()
+    if end <= start { return vm.s("") }
+    let b = vm.h.bytes(k, from + start, from + end)
+    vm.h.debt += b.len()
+    vm.decode_text(b, enc)
+}
+
+/// `%bufWrite(view, text, offset, most, encoding)`: how many bytes went in, never part of a character.
+fn n_X_bufWrite(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    // Mostly it is a view and plain text, of which each letter is a byte.
+    if std.os.linux() && a.n == 5 && vm.arg(a, 0) is .Obj(o) && vm.arg(a, 1) is .Str(s) && vm.arg(a, 2) is .Num(at) && vm.arg(a, 3) is .Num(most) && vm.arg(a, 4) is .Num(enc) && vm.h.objs[o.to_u64()].kind is .Typed {
+        let i = o.to_u64()
+        vm.h.flat(s)
+        let (k, n) = (vm.buffer_of(o), vm.h.rest[i].num)
+        if vm.h.objs[i].a <= 2 && !vm.h.texts[s.to_u64()].is_wide && (enc == E_UTF8.to_f64() || enc == E_LATIN1.to_f64() || enc == E_ASCII.to_f64()) && at >= 0.0 && at <= n && most >= 0.0 {
+            let len = std.num.min(vm.h.texts[s.to_u64()].len.to_u64(), std.num.min(most.to_u64(), n.to_u64() - at.to_u64()))
+            // Short ones have no address of their own.
+            Host.put(vm.h.base(k) + vm.h.start(i) + at.to_u64(), std.bytes.of_str(vm.h.texts[s.to_u64()].ascii)[0..len])
+            return .Num(len.to_f64())
+        }
+    }
+    let s = vm.to_str(mut p, vm.arg(a, 1))?
+    let (k, from, n) = vm.bytes_of(mut p, vm.arg(a, 0))?
+    let at = if vm.arg(a, 2) is .Undef { 0u64 } else { std.num.min(vm.to_num(mut p, vm.arg(a, 2))?.to_u64(), n) }
+    let most = if vm.arg(a, 3) is .Undef { n - at } else { std.num.min(vm.to_num(mut p, vm.arg(a, 3))?.to_u64(), n - at) }
+    let enc = vm.to_num(mut p, vm.arg(a, 4))?.to_u32()
+    let b = vm.encode(s, enc)
+    let len = std.num.min(b.len(), most)
+    if len < b.len() {
+        if enc == E_UTF8 { while len != 0 && b[len] & 0xc0 == 0x80 { len -= 1 } }
+        if enc == E_UCS2 { len = len & ~1u64 }
+    }
+    vm.h.paste(k, from + at, b[0..len])
+    .Num(len.to_f64())
+}
+
+/// `%bufBytes(text, encoding)`: a new ArrayBuffer.
+fn n_X_bufBytes(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let s = vm.to_str(mut p, vm.arg(a, 0))?
+    let enc = vm.to_num(mut p, vm.arg(a, 1))?.to_u32()
+    let b = vm.encode(s, enc)
+    .Obj(vm.new_buffer(vm.protos[P_BUFFER], b))
+}
+
+/// `%bufFind(view, what, from, to, step)`: the first (`from` <= `to`) or last place `what` begins, or -1.
+fn n_X_bufFind(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (k, from, n) = vm.bytes_of(mut p, vm.arg(a, 0))?
+    let (j, start, m) = vm.bytes_of(mut p, vm.arg(a, 1))?
+    let i = vm.to_num(mut p, vm.arg(a, 2))?.to_i64()
+    let end = vm.to_num(mut p, vm.arg(a, 3))?.to_i64()
+    let step = vm.to_num(mut p, vm.arg(a, 4))?.to_i64()
+    if m == 0 || m > n { return .Num(-1.0) }
+    let last = (n - m).to_i64()
+    if step == 1 && i >= 0 {
+        if i > end || i > last { return .Num(-1.0) }
+        if vm.h.far[k] == 0 && vm.h.far[j] == 0 {
+            let to = from + std.num.min(end, last).to_u64() + m
+            let r = std.bytes.find(vm.h.buffers[k], from + i.to_u64(), to, vm.h.buffers[j][start..start + m])
+            return .Num(if r == to { -1.0 } else { (r - from).to_f64() })
+        }
+        let f = Host.symbol("", "memmem")
+        if f != 0 {
+            let (at, what) = (vm.h.base(k) + from, vm.h.base(j) + start)
+            let (r, _) = Host.ccall(f, [at + i.to_u64(), (std.num.min(end, last) - i).to_u64() + m, what, m])
+            return .Num(if r == 0 { -1.0 } else { (r - at).to_f64() })
+        }
+    }
+    if vm.h.far[k] != 0 || vm.h.far[j] != 0 {
+        // Not worth a second loop: look in copies.
+        let (x, y) = (vm.h.bytes(k, from, from + n), vm.h.bytes(j, start, start + m))
+        k = vm.new_buffer(vm.protos[P_BUFFER], move x).to_u64()
+        j = vm.new_buffer(vm.protos[P_BUFFER], move y).to_u64()
+        k = vm.h.objs[k].a.to_u64()
+        j = vm.h.objs[j].a.to_u64()
+        from = 0
+        start = 0
+    }
+    loop {
+        if step > 0 { if i > end || i > last { return .Num(-1.0) } } else if i < end || i < 0 { return .Num(-1.0) }
+        if i <= last {
+            let same = true
+            for x in 0..m {
+                if vm.h.buffers[k][from + i.to_u64() + x] != vm.h.buffers[j][start + x] {
+                    same = false
+                    break
+                }
+            }
+            if same { return .Num(i.to_f64()) }
+        }
+        i += step
+    }
+}
+
+/// `%utf8Length(text)`
+fn n_X_utf8Length(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let s = vm.to_str(mut p, vm.arg(a, 0))?
+    vm.h.flat(s)
+    if !vm.h.texts[s.to_u64()].is_wide { return .Num(vm.h.str_len(s).to_f64()) }
+    .Num(vm.encode(s, E_UTF8).len().to_f64())
+}
+
+/// `%wide(text)`: whether it has anything beyond ASCII.
+fn n_X_wide(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Str(s) {
+        vm.h.flat(s)
+        return .Bool(vm.h.texts[s.to_u64()].is_wide)
+    }
+    .Bool(false)
+}
+
+/// `%viewed(view, set)`: whether a program could have seen the buffer behind a view; V8 makes one for a small view only when asked.
+fn n_X_viewed(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) { o.to_u64() } else { return .Bool(false) }
+    let b = if vm.h.objs[o].kind is .Buffer { o } else if vm.h.rest[o].elems.len() != 0 && vm.h.rest[o].elems[0] is .Obj(b) { b.to_u64() } else { return .Bool(false) }
+    if vm.arg(a, 1) is .Bool(true) { vm.h.objs[b].flags = vm.h.objs[b].flags | F_CLASS }
+    .Bool(vm.h.objs[b].flags & F_CLASS != 0 || vm.h.extent(vm.h.objs[b].a.to_u64()) > 64)
+}

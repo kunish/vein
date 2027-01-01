@@ -1,0 +1,1 @@
+const vm = require('vm'); for (const c of ['(1234567.891).toLocaleString()', 'new Date(0).toLocaleDateString("de")', '"ä".localeCompare("z", "sv")', '"İ".toLocaleLowerCase("tr")', '"a".localeCompare("B")', 'typeof Intl', 'new Intl.NumberFormat("de").format(1234.5)', '12345678901234567890n.toLocaleString("de")']) console.log(c, vm.runInNewContext(c))

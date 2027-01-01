@@ -1,0 +1,672 @@
+/// JSON in both directions.
+namespace vein
+
+/// `texts` are the short strings read of late, by what they look like.
+/// `ways` tell what an object got where many ways lead on.
+struct Reader { b: Vec<u8>, i: u64, texts: Vec<u32>, ways: Vec<(u32, u32, u32)> }
+
+const TEXTS: u64 = 256
+const WAYS: u64 = 32
+
+fn n_X_jsonParse(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let s = vm.to_str(mut p, vm.arg(a, 0))?
+    vm.h.flat(s)
+    let r = Reader { b: [], i: 0, texts: Vec.filled(TEXTS, NONE), ways: Vec.filled(WAYS, (NONE, 0u32, 0u32)) }
+    if vm.h.texts[s.to_u64()].is_wide { put_units(mut r.b, vm.h.texts[s.to_u64()].wide) } else { r.b.push_bytes(std.bytes.of_str(vm.h.texts[s.to_u64()].ascii)) }
+    r.space()
+    let v = vm.json_value(mut p, mut r, 0)?
+    r.space()
+    if r.i < r.b.len() { fail vm.json_expected(mut p, r, "Unexpected non-whitespace character after JSON", false) }
+    v
+}
+
+@inline
+fn Reader.space(mut r: Reader) { while r.i < r.b.len() && r.b[r.i] <= ' ' && (r.b[r.i] == ' ' || r.b[r.i] == '\n' || r.b[r.i] == '\t' || r.b[r.i] == '\r') { r.i += 1 } }
+
+@inline
+fn Reader.at(r: Reader) -> u8 { if r.i < r.b.len() { r.b[r.i] } else { 0 } }
+
+/// The input as units, and which of them the reader stands at.
+fn Reader.place(r: Reader) -> (Vec<u16>, u64) {
+    let (all, before): (Vec<u16>, Vec<u16>) = ([], [])
+    take_units(mut all, r.b)
+    take_units(mut before, r.b[0..r.i])
+    (all, before.len())
+}
+
+/// V8's wording for something that begins no value.
+fn Vm.json_error(mut vm: Vm, mut p: Prog, r: Reader) -> Thrown {
+    if r.i >= r.b.len() { return vm.error(mut p, P_SYNTAX_ERROR, "Unexpected end of JSON input") }
+    let c = r.b[r.i]
+    if c == '-' || is_digit(c) { return vm.json_expected(mut p, r, "Unexpected number", true) }
+    if c == '"' { return vm.json_expected(mut p, r, "Unexpected string", true) }
+    let text = std.text.from_utf8_lossy(r.b)
+    if text == "NaN" || text == "Infinity" || text == "undefined" || text == "[object Object]" { return vm.error(mut p, P_SYNTAX_ERROR, "\"$text\" is not valid JSON") }
+    let (w, at) = r.place()
+    let n = w.len()
+    // Long inputs are shown as a window around the trouble.
+    let shown = if n < 21 { "\"${units_text(w, false)}\"" } else if at < 10 { "\"${units_text(w[0..at + 10], false)}\"..." } else if at >= n - 10 { "...\"${units_text(w[at - 10..n], false)}\"" } else { "...\"${units_text(w[at - 10..at + 10], false)}\"..." }
+    vm.error(mut p, P_SYNTAX_ERROR, "Unexpected token '${units_text(w[at..at + 1], false)}', $shown is not valid JSON")
+}
+
+fn Vm.json_expected(mut vm: Vm, mut p: Prog, r: Reader, what: str, inside: bool) -> Thrown {
+    let (w, at) = r.place()
+    let (line, from, i) = (1u32, 0u64, 0u64)
+    while i < at {
+        // Both together end one line.
+        if w[i] == 13 && i + 1 < at && w[i + 1] == 10 { i += 1 }
+        i += 1
+        if w[i - 1] == 10 || w[i - 1] == 13 {
+            line += 1
+            from = i
+        }
+    }
+    vm.error(mut p, P_SYNTAX_ERROR, "$what${if inside { " in JSON" } else { "" }} at position $at (line $line column ${at - from + 1})")
+}
+
+fn Vm.json_value(mut vm: Vm, mut p: Prog, mut r: Reader, depth: u32) -> Value needs { Host } fails { Thrown } {
+    if depth > 3000 { fail vm.range_error(mut p, "Maximum call stack size exceeded") }
+    let c = r.at()
+    if c == '"' { return .Str(vm.json_string(mut p, mut r)?) }
+    if c == '{' {
+        r.i += 1
+        let o = vm.plain()
+        r.space()
+        if r.at() == '}' {
+            r.i += 1
+            return .Obj(o)
+        }
+        if r.at() != '"' { fail vm.json_expected(mut p, r, "Expected property name or '}'", true) }
+        loop {
+            // Most likely the next name is what it was the last time.
+            let was = vm.h.objs[o.to_u64()].shape
+            let to = vm.json_next(mut r, was)
+            let (key, start) = (NONE, r.i + 1)
+            if to == NONE {
+                let k = vm.json_string(mut p, mut r)?
+                key = vm.h.atom_of(k)
+            }
+            r.space()
+            if r.at() != ':' { fail vm.json_expected(mut p, r, "Expected ':' after property name", true) }
+            r.i += 1
+            r.space()
+            let v = vm.json_value(mut p, mut r, depth + 1)?
+            if to != NONE {
+                vm.h.debt += 16
+                vm.h.touch(o.to_u64())
+                vm.h.reshape(o.to_u64(), to)
+                vm.h.slot_push(o.to_u64(), v)
+            } else {
+                vm.h.put(o, key, v, P_ALL)
+                // One further, and no dictionary: this way again, maybe.
+                let now = vm.h.objs[o.to_u64()].shape
+                if vm.h.shapes[now.to_u64()].parent == was && vm.h.shapes[was.to_u64()].next.len() > 2 && vm.h.shapes[now.to_u64()].key == key { r.ways[was.to_u64() * 7 + r.b[start].to_u64() & WAYS - 1] = (was, key, now) }
+            }
+            r.space()
+            if r.at() == ',' {
+                r.i += 1
+                r.space()
+                if r.at() != '"' { fail vm.json_expected(mut p, r, "Expected double-quoted property name", true) }
+                continue
+            }
+            if r.at() == '}' { break }
+            fail vm.json_expected(mut p, r, "Expected ',' or '}' after property value", true)
+        }
+        r.i += 1
+        return .Obj(o)
+    }
+    if c == '[' {
+        r.i += 1
+        let items: Vec<Value> = []
+        r.space()
+        if r.at() == ']' {
+            r.i += 1
+            return vm.array([])
+        }
+        loop {
+            items.push(vm.json_value(mut p, mut r, depth + 1)?)
+            r.space()
+            if r.at() == ',' {
+                r.i += 1
+                r.space()
+                continue
+            }
+            if r.at() == ']' { break }
+            fail vm.json_expected(mut p, r, "Expected ',' or ']' after array element", true)
+        }
+        r.i += 1
+        return vm.array(move items)
+    }
+    if c == '-' || is_digit(c) { return .Num(vm.json_number(mut p, mut r)?) }
+    let words: [(str, Value); 3] = [("true", .Bool(true)), ("false", .Bool(false)), ("null", .Null)]
+    for (w, v) in words {
+        if c == w.byte(0) {
+            for k in 0..w.len() {
+                if r.at() != w.byte(k) { fail vm.json_error(mut p, r) }
+                r.i += 1
+            }
+            return v
+        }
+    }
+    fail vm.json_error(mut p, r)
+}
+
+fn Vm.json_number(mut vm: Vm, mut p: Prog, mut r: Reader) -> f64 needs { Host } fails { Thrown } {
+    let (from, minus) = (r.i, r.at() == '-')
+    // All digits as one number, while there are few enough, and how many of them stand behind the point.
+    let (m, n, after) = (0u64, 0u64, 0u64)
+    if minus { r.i += 1 }
+    if !is_digit(r.at()) { fail vm.json_expected(mut p, r, "No number after minus sign", true) }
+    if r.at() == '0' {
+        r.i += 1
+        if is_digit(r.at()) { fail vm.json_expected(mut p, r, "Unexpected number", true) }
+    } else {
+        while is_digit(r.at()) {
+            if n < 16 { m = m * 10 + (r.b[r.i] - '0').to_u64() }
+            n += 1
+            r.i += 1
+        }
+    }
+    if r.at() == '.' {
+        r.i += 1
+        if !is_digit(r.at()) { fail vm.json_expected(mut p, r, "Unterminated fractional number", true) }
+        while is_digit(r.at()) {
+            if n < 16 { m = m * 10 + (r.b[r.i] - '0').to_u64() }
+            n += 1
+            after += 1
+            r.i += 1
+        }
+    }
+    if r.at() | 32 == 'e' {
+        n = 99
+        r.i += 1
+        if r.at() == '-' || r.at() == '+' { r.i += 1 }
+        if !is_digit(r.at()) { fail vm.json_expected(mut p, r, "Exponent part is missing a number", true) }
+        while is_digit(r.at()) { r.i += 1 }
+    }
+    if n > 15 { return std.num.parse_f64_bytes(r.b[from..r.i]) ?? 0.0 }
+    let x = m.to_f64()
+    if after != 0 {
+        let by: u64 = 1
+        for _ in 0..after { by *= 10 }
+        x = x / by.to_f64()
+    }
+    if minus { -x } else { x }
+}
+
+/// Reads a name if it is one that an object of this layout got next before; then the layout it had with it, else NONE.
+@inline
+fn Vm.json_next(vm: Vm, mut r: Reader, shape: u32) -> u32 {
+    let s = shape.to_u64()
+    let n = vm.h.shapes[s].next.len()
+    if vm.h.shapes[s].count >= 32 || r.i + 1 >= r.b.len() { return NONE }
+    if n > 2 {
+        let (was, key, to) = r.ways[s * 7 + r.b[r.i + 1].to_u64() & WAYS - 1]
+        return if was == shape && vm.json_named(r, key) { r.pass(vm.h.atoms.names[key.to_u64()].len(), to) } else { NONE }
+    }
+    for k in 0..n {
+        let (key, flags, to) = vm.h.shapes[s].next[k]
+        if flags == P_ALL && vm.h.atoms.kinds[key.to_u64()] is .Text && vm.json_named(r, key) { return r.pass(vm.h.atoms.names[key.to_u64()].len(), to) }
+    }
+    NONE
+}
+
+fn Reader.pass(mut r: Reader, n: u64, to: u32) -> u32 {
+    r.i += n + 2
+    to
+}
+
+/// Whether this name stands here, between quotes.
+@inline
+fn Vm.json_named(vm: Vm, r: Reader, key: u32) -> bool {
+    let end = r.i + 1 + vm.h.atoms.names[key.to_u64()].len()
+    end < r.b.len() && r.b[end] == '"' && reads(r.b, r.i + 1, vm.h.atoms.names[key.to_u64()]) && goes_plain(r.b[r.i + 1..end])
+}
+
+/// The string whose text begins here and ends before `end`, all of it ASCII.
+fn Vm.json_short(mut vm: Vm, mut r: Reader, end: u64) -> u32 {
+    let (from, n) = (r.i, end - r.i)
+    if n == 0 { return vm.h.atom_str(A_EMPTY) }
+    let look = n + r.b[from].to_u64() * 5 + r.b[from + n / 2].to_u64() * 17 + r.b[end - 1].to_u64() * 67
+    if n > 1 { look += r.b[end - 2].to_u64() * 29 }
+    let k = look % TEXTS
+    let t = r.texts[k]
+    if t != NONE && vm.h.texts[t.to_u64()].ascii.len() == n && reads(r.b, from, vm.h.texts[t.to_u64()].ascii) { return t }
+    let id = vm.h.ascii(std.bytes.to_str_ascii(r.b[from..end]) ?? "")
+    r.texts[k] = id
+    id
+}
+
+@overflow(wrap)
+fn Vm.json_string(mut vm: Vm, mut p: Prog, mut r: Reader) -> u32 needs { Host } fails { Thrown } {
+    r.i += 1
+    let (from, end, n) = (r.i, r.i, r.b.len())
+    let (ones, tops) = (0x0101_0101_0101_0101u64, 0x8080_8080_8080_8080u64)
+    while end + 8 <= n {
+        let x = std.bytes.load_u64_le(r.b, end)
+        let (q, e) = (x ^ ones * 34, x ^ ones * 92)
+        if (x | (x - ones * 32) | (q - ones) | (e - ones)) & tops != 0 { break }
+        end += 8
+    }
+    while end < n && r.b[end] != '"' && r.b[end] != '\\' && r.b[end] >= 32 && r.b[end] < 128 { end += 1 }
+    if end < n && r.b[end] == '"' {
+        // Short strings repeat: field names, tags. Sharing them makes later lookups quick.
+        let s = if end - from <= 24 { vm.json_short(mut r, end) } else { vm.h.ascii(std.bytes.to_str_ascii(r.b[from..end]) ?? "") }
+        r.i = end + 1
+        return s
+    }
+    let raw: Vec<u8> = []
+    raw.push_bytes(r.b[from..end])
+    r.i = end
+    let out: Vec<u16> = []
+    loop {
+        if r.i >= r.b.len() { fail vm.json_expected(mut p, r, "Unterminated string", true) }
+        let c = r.b[r.i]
+        if c == '"' { break }
+        if c < 32 { fail vm.json_expected(mut p, r, "Bad control character in string literal", true) }
+        r.i += 1
+        if c != '\\' {
+            raw.push(c)
+            continue
+        }
+        if r.i >= r.b.len() { fail vm.json_error(mut p, r) }
+        let e = r.at()
+        r.i += 1
+        match e {
+            '"' | '\\' | '/' => raw.push(e)
+            'n' => raw.push(10)
+            't' => raw.push(9)
+            'r' => raw.push(13)
+            'b' => raw.push(8)
+            'f' => raw.push(12)
+            'u' => {
+                let v = vm.json_hex(mut p, mut r)?
+                if v >= 0xd800 && v < 0xdc00 && r.at() == '\\' && r.i + 1 < r.b.len() && r.b[r.i + 1] == 'u' {
+                    let back = r.i
+                    r.i += 2
+                    let w = vm.json_hex(mut p, mut r)?
+                    if w >= 0xdc00 && w < 0xe000 { v = 0x10000 + ((v - 0xd800) << 10) + (w - 0xdc00) } else { r.i = back }
+                }
+                if v < 128 { raw.push(v.to_u8()) } else {
+                    if raw.len() != 0 {
+                        take_units(mut out, raw)
+                        raw.truncate(0)
+                    }
+                    push_units(mut out, v)
+                }
+            }
+            _ => {
+                r.i -= 1
+                fail vm.json_expected(mut p, r, "Bad escaped character", true)
+            }
+        }
+    }
+    r.i += 1
+    if out.len() == 0 && std.bytes.is_ascii(raw) { return vm.h.ascii(std.bytes.to_str_ascii(raw) ?? "") }
+    if raw.len() != 0 { take_units(mut out, raw) }
+    vm.h.wide(move out)
+}
+
+fn Vm.json_hex(mut vm: Vm, mut p: Prog, mut r: Reader) -> u32 needs { Host } fails { Thrown } {
+    let v: u32 = 0
+    for _ in 0..4u32 {
+        let d = hex_value(r.at())
+        if d > 15 { fail vm.json_expected(mut p, r, "Bad Unicode escape", true) }
+        v = v * 16 + d
+        r.i += 1
+    }
+    v
+}
+
+/// `lead` is the key to write before the next value, once it is known to be one; `more` whether a comma goes first.
+struct Writer {
+    out: std.bytes.Bytes
+    gap: str
+    only: Option<Vec<u32>>
+    f: Value
+    stack: Vec<u32>
+    lead: u32
+    more: bool
+    /// Where the text of `lead` stands ready: a plan and a place in it.
+    ready: (u32, u32)
+    plans: Vec<Plan>
+    /// The plan for a layout, by the last bits of its number, and how often had been collected when these were right.
+    by: Vec<u32>
+    since: u64
+}
+
+/// How objects of one layout are written: what is to come, in order, as `slot | flags << 24`, its name, and the text for it.
+struct Plan { shape: u32, epoch: u32, asks: bool, named: bool, slots: Vec<u32>, keys: Vec<u32>, texts: Vec<Vec<u8>> }
+
+const PLANS: u64 = 64
+/// Marks a key that is an index instead of an atom.
+const PLACE: u32 = 0x8000_0000
+
+pub fn quote(mut out: str, w: [u16]) {
+    out.push("\"")
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w[i].to_u32()
+        i += 1
+        if c == '"' { out.push("\\\"") } else if c == '\\' { out.push("\\\\") } else if c >= 32 && c < 0xd800 || c >= 0xe000 { push_code(mut out, c) } else if c == 10 { out.push("\\n") } else if c == 13 { out.push("\\r") } else if c == 9 { out.push("\\t") } else if c == 8 { out.push("\\b") } else if c == 12 { out.push("\\f") } else if c >= 0xd800 && c < 0xdc00 && i < w.len() && w[i] >= 0xdc00 && w[i] < 0xe000 {
+            push_code(mut out, 0x10000 + ((c - 0xd800) << 10) + (w[i].to_u32() - 0xdc00))
+            i += 1
+        } else {
+            out.push("\\u")
+            for k in [12u32, 8, 4, 0] {
+                let d = (c >> k & 15).to_u64()
+                out.push(DIGITS[d..d + 1])
+            }
+        }
+    }
+    out.push("\"")
+}
+
+/// Whether ASCII text goes between quotes as it is.
+@overflow(wrap)
+fn goes_plain(b: [u8]) -> bool {
+    let (i, n) = (0u64, b.len())
+    let (ones, tops) = (0x0101_0101_0101_0101u64, 0x8080_8080_8080_8080u64)
+    while i + 8 <= n {
+        let x = std.bytes.load_u64_le(b, i)
+        let (q, e) = (x ^ ones * 34, x ^ ones * 92)
+        if ((x - ones * 32) | (q - ones) | (e - ones)) & tops != 0 { return false }
+        i += 8
+    }
+    while i < n {
+        if b[i] < 32 || b[i] == '"' || b[i] == '\\' { return false }
+        i += 1
+    }
+    true
+}
+
+/// The same for a text, which would be copied to be seen as bytes.
+fn text_goes_plain(s: str) -> bool {
+    if s.len() > 40 { return goes_plain(std.bytes.of_str(s)) }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == '"' || c == '\\' { return false }
+    }
+    true
+}
+
+@inline
+fn reads(b: [u8], from: u64, s: str) -> bool {
+    for i in 0..s.len() { if b[from + i] != s.byte(i) { return false } }
+    true
+}
+
+fn Vm.quote_text(mut vm: Vm, mut out: std.bytes.Bytes, s: u32) {
+    vm.h.flat(s)
+    let i = s.to_u64()
+    if !vm.h.texts[i].is_wide && text_goes_plain(vm.h.texts[i].ascii) {
+        out.push_byte('"')
+        out.push_str(vm.h.texts[i].ascii)
+        out.push_byte('"')
+        return
+    }
+    let w = vm.h.units(s)
+    let t = ""
+    quote(mut t, w)
+    out.push_str(t)
+}
+
+/// Whether nothing up the chain of a layout has a `toJSON`, nor could answer for one by itself.
+fn Vm.json_free(mut vm: Vm, shape: u32) -> bool {
+    let at = vm.h.shapes[shape.to_u64()].proto
+    for _ in 0..12 {
+        if at == NONE { return true }
+        if !(vm.h.objs[at.to_u64()].kind is .Plain | .Array) || vm.h.find(at, A_TO_JSON) != NONE { return false }
+        at = vm.h.proto(at)
+    }
+    false
+}
+
+/// The plan for objects of the layout that `o` has, or NONE.
+fn Vm.json_plan(mut vm: Vm, mut w: Writer, o: u32) -> u32 {
+    let (shape, named) = (vm.h.objs[o.to_u64()].shape, vm.h.objs[o.to_u64()].kind is .Plain)
+    if w.since != vm.h.collections {
+        // Layouts may be gone, and their numbers others.
+        w.by = Vec.filled(PLANS, NONE)
+        w.since = vm.h.collections
+    }
+    let k = shape.to_u64() % PLANS
+    let at = w.by[k]
+    if at != NONE && w.plans[at.to_u64()].shape == shape && w.plans[at.to_u64()].epoch == vm.h.epoch && w.plans[at.to_u64()].named == named { return at }
+    if w.plans.len() >= 1000 || vm.h.shapes[shape.to_u64()].dict { return NONE }
+    let x = Plan { shape, epoch: vm.h.epoch, asks: !vm.json_free(shape), named, slots: [], keys: [], texts: [] }
+    for (a, _) in vm.h.shape_keys(shape) { if a == A_TO_JSON { x.asks = true } }
+    // Of an array only its ways to `toJSON` matter.
+    let l = if named { vm.listed(o).to_u64() } else { NONE.to_u64() }
+    if named { for i in 0..vm.lists[l].keys.len() {
+        let (s, a) = vm.lists[l].keys[i]
+        x.slots.push(s)
+        x.keys.push(a)
+        let t = std.bytes.Bytes.new()
+        let name = vm.h.atom_str(a)
+        vm.quote_text(mut t, name)
+        t.push_str(if w.gap == "" { ":" } else { ": " })
+        x.texts.push(t.into_vec())
+    } }
+    w.by[k] = w.plans.len().to_u32()
+    w.plans.push(move x)
+    w.by[k]
+}
+
+fn Vm.json_key(mut vm: Vm, key: u32) -> u32 { if key & PLACE != 0 && key != NONE { vm.int_atom(key & ~PLACE) } else { key } }
+
+/// Writes what comes before a value, once it is known to be one.
+fn Vm.json_lead(mut vm: Vm, mut w: Writer, nl: str) {
+    if w.more { w.out.push_byte(',') }
+    if nl.len() != 0 { w.out.push_str(nl) }
+    if w.ready.0 != NONE { w.out.push_bytes(w.plans[w.ready.0.to_u64()].texts[w.ready.1.to_u64()]) } else {
+        let name = vm.h.atom_str(w.lead)
+        vm.quote_text(mut w.out, name)
+        w.out.push_str(if w.gap == "" { ":" } else { ": " })
+    }
+    w.lead = NONE
+}
+
+fn n_JSON_stringify(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let w = Writer { out: std.bytes.Bytes.new(), gap: "", only: .None, f: .Undef, stack: [], lead: NONE, more: false, ready: (NONE, 0), plans: [], by: Vec.filled(PLANS, NONE), since: vm.h.collections }
+    let r = vm.arg(a, 1)
+    if vm.callable(r) { w.f = r } else if r is .Obj(o) && is_array(vm, r) {
+        let keys: Vec<u32> = []
+        for v in vm.list_of(mut p, o)? {
+            if v is .Str(_) | .Num(_) || (v is .Obj(b) && vm.h.objs[b.to_u64()].kind is .Boxed) {
+                let k = vm.to_key(mut p, v)?
+                if !keys.contains(k) { keys.push(k) }
+            }
+        }
+        w.only = .Some(keys)
+    }
+    let g = vm.arg(a, 2)
+    if g is .Obj(b) && vm.h.objs[b.to_u64()].kind is .Boxed { g = vm.h.rest[b.to_u64()].elems[0] }
+    if g is .Num(x) { w.gap = std.text.repeat(" ", std.f64.min(10.0, std.f64.max(0.0, std.f64.trunc(x))).to_u64()) } else if g is .Str(s) {
+        let cut = vm.h.sub(s, 0, std.num.min(10u32, vm.h.str_len(s)))
+        w.gap = vm.h.text(cut)
+    }
+    let mark = vm.pins.len()
+    let holder: Value = .Undef
+    if !(w.f is .Undef) {
+        let h = vm.plain()
+        vm.h.add_prop(h, A_EMPTY, vm.arg(a, 0), P_ALL)
+        holder = .Obj(h)
+        vm.pins.push(holder)
+    }
+    let ok = try vm.json_write(mut p, mut w, holder, A_EMPTY, vm.arg(a, 0), if w.gap == "" { "" } else { "\n" })
+    vm.pins.truncate(mark)
+    if !ok? { return .Undef }
+    let out = std.bytes.Bytes.new()
+    std.mem.swap(mut out, mut w.out)
+    let narrow = std.bytes.is_ascii(out.view_of())
+    let text = out.into_str_lossy()
+    .Str(if narrow { vm.h.ascii(move text) } else { vm.h.wide(true_units(text)) })
+}
+
+/// Writes one value; false when it has no JSON form and should be left out. `key` is an atom, or a place in an array.
+fn Vm.json_write(mut vm: Vm, mut p: Prog, mut w: Writer, holder: Value, key: u32, v0: Value, nl: str) -> bool needs { Host } fails { Thrown } {
+    let v = v0
+    let plan = NONE
+    if v is .Obj(b) && vm.h.objs[b.to_u64()].kind is .Plain | .Array { plan = vm.json_plan(mut w, b) }
+    if (v is .Obj(_) | .Big(_)) && (plan == NONE || w.plans[plan.to_u64()].asks) {
+        let f = vm.get(mut p, v, A_TO_JSON)?
+        if vm.callable(f) {
+            let k = vm.atom_value(vm.json_key(key))
+            v = vm.call(mut p, f, v, [k])?
+        }
+        // It may be something else by now.
+        plan = NONE
+    }
+    if !(w.f is .Undef) {
+        let k = vm.atom_value(vm.json_key(key))
+        v = vm.call(mut p, w.f, holder, [k, v])?
+        plan = NONE
+    }
+    if v is .Obj(b) && vm.h.objs[b.to_u64()].kind is .Boxed {
+        let x = vm.h.rest[b.to_u64()].elems[0]
+        v = if x is .Num(_) { .Num(vm.to_num(mut p, v)?) } else if x is .Str(_) { .Str(vm.to_str(mut p, v)?) } else { x }
+    }
+    if v is .Undef | .Sym(_) | .Hole | .Cell(_) || vm.callable(v) { return false }
+    if w.lead != NONE { vm.json_lead(mut w, nl) }
+    match v {
+        .Obj(o) => {
+            if w.stack.contains(o) { fail vm.type_error(mut p, vm.circle(mut p, w.stack, o, vm.json_key(key))) }
+            if w.stack.len() > 1500 { fail vm.range_error(mut p, "Maximum call stack size exceeded") }
+            w.stack.push(o)
+            vm.pins.push(v)
+            let inner = if w.gap == "" { "" } else { "$nl${w.gap}" }
+            if is_array(vm, v) { vm.json_list(mut p, mut w, v, nl, inner)? } else {
+                if plan == NONE && vm.h.objs[o.to_u64()].kind is .Plain { plan = vm.json_plan(mut w, o) }
+                vm.json_fields(mut p, mut w, o, plan, nl, inner)?
+            }
+            let _ = w.stack.pop() ?? 0
+        }
+        .Big(_) => fail vm.type_error(mut p, "Do not know how to serialize a BigInt")
+        _ => vm.json_small(mut w, v)
+    }
+    true
+}
+
+/// Writes what is no object.
+@inline
+fn Vm.json_small(mut vm: Vm, mut w: Writer, v: Value) {
+    match v {
+        .Str(s) => vm.quote_text(mut w.out, s)
+        .Num(x) => if x >= 0.0 && x < 9007199254740992.0 && std.f64.trunc(x) == x { w.out.push_u64(x.to_u64()) } else { w.out.push_str(if std.f64.is_finite(x) { number_text(x) } else { "null" }) }
+        .Bool(b) => w.out.push_str(if b { "true" } else { "false" })
+        _ => w.out.push_str("null")
+    }
+}
+
+fn Vm.json_list(mut vm: Vm, mut p: Prog, mut w: Writer, v: Value, nl: str, inner: str) needs { Host } fails { Thrown } {
+    w.out.push_byte('[')
+    let n = vm.length_of(mut p, v)?.to_u32()
+    for i in 0..n {
+        if i != 0 { w.out.push_byte(',') }
+        if inner.len() != 0 { w.out.push_str(inner) }
+        let x = vm.get_at(mut p, v, i)?
+        if w.f is .Undef && x is .Str(_) | .Num(_) | .Bool(_) | .Null { vm.json_small(mut w, x) } else if !vm.json_write(mut p, mut w, v, if i < PLACE { i | PLACE } else { vm.int_atom(i) }, x, inner)? { w.out.push_str("null") }
+    }
+    if n != 0 && w.gap != "" { w.out.push_str(nl) }
+    w.out.push_byte(']')
+}
+
+fn Vm.json_fields(mut vm: Vm, mut p: Prog, mut w: Writer, o: u32, plan: u32, nl: str, inner: str) needs { Host } fails { Thrown } {
+    w.out.push_byte('{')
+    let first = true
+    let keys: Vec<u32> = []
+    let (i, from) = (o.to_u64(), 0u64)
+    if w.only is .Some(only) { keys = only.clone() } else if plan != NONE {
+        let q = plan.to_u64()
+        let (shape, since, n) = (w.plans[q].shape, vm.h.collections, w.plans[q].slots.len())
+        while from < n && vm.h.objs[i].shape == shape && vm.h.collections == since {
+            let at = w.plans[q].slots[from]
+            let k = w.plans[q].keys[from]
+            let x = if at >> 24 & P_ACCESSOR.to_u32() != 0 { vm.get(mut p, .Obj(o), k)? } else { vm.h.slot(i, (at & 0xffffff).to_u64()) }
+            w.lead = k
+            w.more = !first
+            w.ready = (plan, from.to_u32())
+            if w.f is .Undef && x is .Str(_) | .Num(_) | .Bool(_) | .Null {
+                vm.json_lead(mut w, inner)
+                vm.json_small(mut w, x)
+                first = false
+            } else if vm.json_write(mut p, mut w, .Obj(o), k, x, inner)? { first = false }
+            w.lead = NONE
+            from += 1
+        }
+        // Someone changed it meanwhile.
+        if from < n { keys = w.plans[q].keys.clone() }
+    } else { for (k, f) in vm.own_keys(mut p, o)? { if f & P_ENUM != 0 && vm.h.atoms.kinds[k.to_u64()] is .Text { keys.push(k) } } }
+    for at in from..keys.len() {
+        let k = keys[at]
+        let x = vm.get(mut p, .Obj(o), k)?
+        w.lead = k
+        w.more = !first
+        w.ready = (NONE, 0)
+        if vm.json_write(mut p, mut w, .Obj(o), k, x, inner)? { first = false }
+        w.lead = NONE
+    }
+    if !first && w.gap != "" { w.out.push_str(nl) }
+    w.out.push_byte('}')
+}
+
+/// V8's drawing of a circular structure.
+fn Vm.circle(mut vm: Vm, mut p: Prog, stack: Vec<u32>, o: u32, key: u32) -> str {
+    let from: u64 = 0
+    while stack[from] != o { from += 1 }
+    let s = "Converting circular structure to JSON\n    --> starting at object with constructor '${vm.maker(mut p, o)}'"
+    let count = stack.len() - from
+    // Two of them, then the last.
+    for i in from + 1..stack.len() {
+        if count > 4 && i > from + 2 && i + 1 < stack.len() {
+            if i == from + 3 { s.push("\n    |     ...") }
+            continue
+        }
+        s.push("\n    |     ${vm.link(mut p, stack[i - 1], stack[i])} -> object with constructor '${vm.maker(mut p, stack[i])}'")
+    }
+    let last = stack[stack.len() - 1]
+    let name = if vm.h.objs[last.to_u64()].kind is .Array | .Slow { "index ${vm.name_of(key)}" } else { "property '${vm.name_of(key)}'" }
+    s.push("\n    --- $name closes the circle")
+    s
+}
+
+fn Vm.maker(mut vm: Vm, mut p: Prog, o: u32) -> str {
+    let c = vm.quiet_get(.Obj(o), A_CONSTRUCTOR)
+    if c is .Obj(k) { vm.ripen(mut p, k) }
+    let n = vm.quiet_text(c, A_NAME)
+    if n == "" { "Object" } else { n }
+}
+
+fn Vm.link(mut vm: Vm, mut _p: Prog, from: u32, to: u32) -> str {
+    if vm.h.objs[from.to_u64()].kind is .Array {
+        for i in 0..vm.h.rest[from.to_u64()].elems.len() { if vm.h.rest[from.to_u64()].elems[i] == Value.Obj(to) { return "index $i" } }
+    }
+    let keys = vm.h.keys(from)
+    for i in 0..keys.len() { if i < vm.h.slot_len(from.to_u64()) && vm.h.slot(from.to_u64(), i) == Value.Obj(to) { return "property '${vm.name_of(keys[i].0)}'" } }
+    "property"
+}
+
+/// UTF-16 as UTF-8, in which half a pair is written as if it were a character, for `take_units`.
+fn put_units(mut out: Vec<u8>, w: [u16]) {
+    let i = 0u64
+    while i < w.len() {
+        let (c, n) = point_at(w, i)
+        push_utf8(mut out, c)
+        i += n
+    }
+}
+
+/// What `put_units` wrote, or whole characters of it, back again.
+fn take_units(mut out: Vec<u16>, b: [u8]) {
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i].to_u32()
+        let more: u64 = if c < 0x80 { 0 } else if c < 0xe0 { 1 } else if c < 0xf0 { 2 } else { 3 }
+        let x = if more == 0 { c } else { c & 0x3f >> more.to_u32() }
+        if i + more >= b.len() { return }
+        for k in 1..more + 1 { x = x << 6 | b[i + k].to_u32() & 63 }
+        push_units(mut out, x)
+        i += more + 1
+    }
+}

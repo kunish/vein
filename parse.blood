@@ -1,0 +1,1625 @@
+/// TypeScript to a tree. Types are recognised and dropped; what is left is what runs.
+namespace vein
+
+pub struct Parser {
+    toks: Vec<Tok>
+    close: Vec<u32>
+    regexes: Vec<(u32, u32)>
+    pub atoms: Atoms
+    pub tree: Tree
+    i: u64
+    fun: u32
+    no_in: bool
+    /// Inside the middle of `a ? b : c`, where `(x): T =>` is ambiguous.
+    in_cond: bool
+    heritage: bool
+    /// Inside `declare`: functions need no body and nothing runs.
+    ambient: bool
+    /// The namespace whose body this is, or 0.
+    space: u32
+    temps: u32
+    /// Attributes of the specifier just read.
+    attrs: Vec<(u32, u32)>
+    spec_at: u32
+    /// Inside the `extends` part of a conditional type.
+    no_cond: bool
+    /// Among a function's parameters, where `await` and `yield` can not be used.
+    in_params: bool
+    regex_at: Vec<(u32, u32, u32)>
+    goal: Goal
+    strict: bool
+    /// What the function is that surrounds everything here.
+    outer: FunKind
+    /// JavaScript alone.
+    plain: bool
+    natives: bool
+}
+
+pub fn parse(src: [u8], how: How, move atoms: Atoms, mut atoms_out: Atoms) -> Tree fails { SyntaxFault } {
+    let (found, wrong) = tokenize(src, mut atoms)
+    let Tokens { toks, close, nums, tpls, regexes } = move found
+    let tree = Tree { nodes: [], lists: [], nums, tpls, funs: [], classes: [], refs: [], names: Map.new(), spans: [], wrote: [], writes: [], imports: [], exports: [], stars: [], requests: [], attrs: [], types: [], has_await: false, evals: [] }
+    let (strict, outer) = if how.site is .Some(s) { (how.strict || s.strict, s.host) } else { (how.strict || how.goal is .Module, FunKind.Module) }
+    let p = Parser { toks, close, regexes, atoms, tree, i: 0, fun: 0, no_in: false, in_cond: false, heritage: false, ambient: false, space: 0, temps: 0, no_cond: false, in_params: false, regex_at: [], goal: how.goal, strict, outer, attrs: [], spec_at: 0, plain: how.plain, natives: how.natives }
+    let _ = p.add(.None, 0, 0, 0, 0, 0)
+    let _ = p.list([])
+    let _ = p.new_fun(.Module, 0)
+    let done = try {
+        if how.goal is .Body { p.function_body(src.len().to_u32(), how.params)? } else { p.module(src.len().to_u32())? }
+        if !how.trusted {
+            for (outer, name, own) in p.check_scopes()? {
+                p.tree.funs[own.to_u64()].wide = true
+                if !p.tree.funs[outer.to_u64()].vars.contains(name) { p.tree.funs[outer.to_u64()].vars.push(name) }
+            }
+            p.check_regexes()?
+        }
+    }
+    p.tree.settle()
+    let Parser { atoms: used, tree: out, .. } = move p
+    atoms_out = move used
+    match move done {
+        .Ok(_) => {
+            if wrong is .Some((msg, pos)) { fail SyntaxFault { msg: msg.clone(), pos } }
+            out
+        }
+        .Err(SyntaxFault { msg, pos }) => {
+            // The first thing that is wrong counts.
+            if wrong is .Some((why, at)) && at <= pos && !msg.starts_with("Missing }") { fail SyntaxFault { msg: why.clone(), pos: at } }
+            fail SyntaxFault { msg, pos }
+        }
+    }
+}
+
+pub fn Parser.module(mut p: Parser, end: u32) fails { SyntaxFault } {
+    p.directives([])?
+    let items: Vec<u32> = []
+    while !(p.k() is .Eof) { items.push(if p.goal is .Module { p.module_item()? } else { p.statement()? }) }
+    let l = p.list(items)
+    p.tree.funs[0].sloppy = !p.strict
+    p.tree.funs[0].body = p.add(.Block, 0, l, 0, 0, 0)
+    p.tree.funs[0].end = end + 1
+}
+
+/// A source that is the inside of a function: function 1, with nothing around it.
+pub fn Parser.function_body(mut p: Parser, end: u32, params: Vec<u32>) fails { SyntaxFault } {
+    let f = p.new_fun(.Normal, 0)
+    p.fun = f
+    for a in params {
+        let n = p.add(.Ident, 0, a, 0, 0, 0)
+        p.tree.funs[f.to_u64()].params.push(n)
+    }
+    p.directives(p.tree.funs[f.to_u64()].params.clone())?
+    let items: Vec<u32> = []
+    while !(p.k() is .Eof) { items.push(p.statement()?) }
+    let l = p.list(items)
+    p.tree.funs[f.to_u64()].sloppy = !p.strict
+    p.tree.funs[f.to_u64()].body = p.add(.Block, 0, l, 0, 0, 0)
+    p.tree.funs[f.to_u64()].end = end + 1
+    p.fun = 0
+}
+
+/// Looks at the strings a body starts with: `"use strict"` holds from there on.
+pub fn Parser.directives(mut p: Parser, params: Vec<u32>) fails { SyntaxFault } {
+    let j = p.i
+    while p.toks[j].k is .Str {
+        let (s, n) = (p.toks[j], p.toks[j + 1])
+        if !(n.k is .Semi | .RBrace | .Eof) && !n.nl { break }
+        // Ten letters and two quotes: written without escapes.
+        if s.v == A_USE_STRICT && s.end - s.pos == 12 {
+            for q in params { if !(p.tree.node(q).k is .Ident) { return p.error("Illegal 'use strict' directive in function with non-simple parameter list", s.pos)? } }
+            p.strict = true
+        }
+        j += if n.k is .Semi { 2 } else { 1 }
+    }
+}
+
+// Small tools.
+
+@inline
+pub fn Parser.k(p: Parser) -> Tk { p.toks[p.i].k }
+
+@inline
+pub fn Parser.tok(p: Parser) -> Tok { p.toks[p.i] }
+
+pub fn Parser.ahead(p: Parser, n: u64) -> Tok { p.toks[std.num.min(p.i + n, p.toks.len() - 1)] }
+
+pub fn Parser.pos(p: Parser) -> u32 { p.toks[p.i].pos }
+
+pub fn Parser.last_end(p: Parser) -> u32 { if p.i == 0 { 0 } else { p.toks[p.i - 1].end } }
+
+pub fn Parser.add(mut p: Parser, k: Nk, pos: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let end = p.last_end()
+    p.tree.nodes.push(Node { k, pos, end, a, b, c, d })
+    (p.tree.nodes.len() - 1).to_u32()
+}
+
+pub fn Parser.list(mut p: Parser, items: Vec<u32>) -> u32 {
+    let at = p.tree.lists.len().to_u32()
+    p.tree.lists.push(items.len().to_u32())
+    for x in items { p.tree.lists.push(x) }
+    at
+}
+
+pub fn Parser.is(p: Parser, atom: u32) -> bool { p.k() is .Ident && p.tok().v == atom && !p.tok().esc }
+
+pub fn Parser.eat(mut p: Parser, k: Tk) -> bool {
+    if p.k() != k { return false }
+    p.i += 1
+    true
+}
+
+pub fn Parser.eat_word(mut p: Parser, atom: u32) -> bool {
+    if !p.is(atom) { return false }
+    p.i += 1
+    true
+}
+
+pub fn Parser.unexpected(p: Parser) -> SyntaxFault {
+    let t = p.tok()
+    let word = if t.k is .Ident | .Str { p.atoms.names[t.v.to_u64()].clone() } else { "" }
+    let msg = match t.k {
+        .Eof => "Unexpected end of input"
+        .Priv => "Unexpected identifier '${p.atoms.names[t.v.to_u64()]}'"
+        .Ident => if t.v >= KW_FIRST && t.v <= KW_LAST { "Unexpected token '$word'" } else { "Unexpected identifier '$word'" }
+        .Num | .Big => "Unexpected number"
+        .Str => "Unexpected string"
+        .Tpl | .TplTail => "Unexpected template string"
+        _ => "Unexpected token '${punct_text(t.k)}'"
+    }
+    SyntaxFault { msg, pos: t.pos }
+}
+
+priv fn punct_text(k: Tk) -> str {
+    match k {
+        .LBrace => "{"
+        .RBrace => "}"
+        .LParen => "("
+        .RParen => ")"
+        .LBrack => "["
+        .RBrack => "]"
+        .Dot => "."
+        .Ellipsis => "..."
+        .Semi => ";"
+        .Comma => ","
+        .Colon => ":"
+        .Question => "?"
+        .QDot => "?."
+        .Arrow => "=>"
+        .At => "@"
+        .Lt => "<"
+        .Gt => ">"
+        .Le => "<="
+        .EqEq => "=="
+        .NotEq => "!="
+        .EqEqEq => "==="
+        .NotEqEq => "!=="
+        .Plus => "+"
+        .Minus => "-"
+        .Star => "*"
+        .StarStar => "**"
+        .Slash => "/"
+        .Percent => "%"
+        .PlusPlus => "++"
+        .MinusMinus => "--"
+        .Shl => "<<"
+        .Amp => "&"
+        .Pipe => "|"
+        .Caret => "^"
+        .Bang => "!"
+        .Tilde => "~"
+        .AmpAmp => "&&"
+        .PipePipe => "||"
+        .QQ => "??"
+        .Assign => "="
+        _ => "="
+    }
+}
+
+pub fn Parser.want(mut p: Parser, k: Tk) fails { SyntaxFault } { if !p.eat(k) { fail p.unexpected() } }
+
+pub fn Parser.want_word(mut p: Parser, atom: u32) fails { SyntaxFault } { if !p.eat_word(atom) { fail p.unexpected() } }
+
+pub fn Parser.error<T>(p: Parser, msg: str, pos: u32) -> T fails { SyntaxFault } { fail SyntaxFault { msg: msg.clone(), pos } }
+
+pub fn Parser.semi(mut p: Parser) fails { SyntaxFault } {
+    if p.eat(.Semi) || p.k() is .RBrace | .Eof || p.tok().nl { return }
+    fail p.unexpected()
+}
+
+pub fn reserved(atom: u32) -> bool { atom >= KW_FIRST && atom <= KW_LAST }
+
+pub fn Parser.at_name(p: Parser) -> bool { p.k() is .Ident && !reserved(p.tok().v) }
+
+pub fn Parser.name(mut p: Parser) -> u32 fails { SyntaxFault } {
+    if !p.at_name() { fail p.unexpected() }
+    let t = p.tok()
+    p.check_name(t.v, t.pos)?
+    p.i += 1
+    t.v
+}
+
+/// The words that are names only outside modules and strict code.
+pub fn Parser.check_name(p: Parser, atom: u32, pos: u32) fails { SyntaxFault } {
+    if p.ambient { return }
+    if !p.strict && !(atom == A_AWAIT && p.tree.funs[p.fun.to_u64()].is_async) && !(atom == A_YIELD && p.tree.funs[p.fun.to_u64()].is_gen) { return }
+    if atom == A_AWAIT && !(p.goal is .Module) && !p.tree.funs[p.fun.to_u64()].is_async { return }
+    if atom == A_AWAIT || atom == A_YIELD || atom == A_LET || atom == A_STATIC || atom == A_IMPLEMENTS || atom == A_INTERFACE || atom == A_PACKAGE || atom == A_PRIVATE || atom == A_PROTECTED || atom == A_PUBLIC {
+        return p.error("Unexpected ${if atom == A_AWAIT { "" } else { "strict mode " }}reserved word", pos)?
+    }
+}
+
+/// A name being given a meaning.
+pub fn Parser.bound(p: Parser, atom: u32, pos: u32) fails { SyntaxFault } {
+    if !p.ambient && p.strict && (atom == A_EVAL || atom == A_ARGUMENTS) { return p.error("Unexpected eval or arguments in strict mode", pos)? }
+}
+
+/// The function whose `this` is seen at this point: arrows have none of their own.
+pub fn Parser.host(p: Parser) -> u32 {
+    let f = p.fun
+    while p.tree.funs[f.to_u64()].arrow { f = p.tree.funs[f.to_u64()].parent }
+    f
+}
+
+fn Parser.host_kind(p: Parser) -> FunKind {
+    let f = p.host()
+    if f == 0 { p.outer } else { p.tree.funs[f.to_u64()].kind }
+}
+
+pub fn Parser.check_use(p: Parser, atom: u32, pos: u32) fails { SyntaxFault } {
+    p.check_name(atom, pos)?
+    if atom == A_ARGUMENTS && p.host_kind() is .FieldInit { return p.error("'arguments' is not allowed in class field initializer or static initialization block", pos)? }
+}
+
+/// Any identifier, keywords included, as after a dot.
+pub fn Parser.word(mut p: Parser) -> u32 fails { SyntaxFault } {
+    if !(p.k() is .Ident) { fail p.unexpected() }
+    let v = p.tok().v
+    p.i += 1
+    v
+}
+
+pub fn Parser.mention(mut p: Parser, atom: u32, pos: u32) {
+    let name = p.name_number(atom)
+    p.tree.spans[name.to_u64()].0 += 1
+    p.tree.refs.push(Ref { fun: p.fun, pos, name })
+}
+
+fn Parser.name_number(mut p: Parser, atom: u32) -> u32 {
+    if p.tree.names.lookup(atom) is .Some(n) { return n }
+    let n = p.tree.spans.len().to_u32()
+    p.tree.names.insert(atom, n)
+    p.tree.spans.push((0, 0))
+    n
+}
+
+/// Notes that a variable gets a new value here.
+pub fn Parser.wrote(mut p: Parser, atom: u32, pos: u32) {
+    let n = p.name_number(atom)
+    p.tree.wrote.push(n.to_u64() << 32 | pos.to_u64())
+}
+
+pub fn Parser.new_fun(mut p: Parser, kind: FunKind, start: u32) -> u32 {
+    p.tree.funs.push(Fun { name: A_EMPTY, params: [], body: 0, kind, arrow: false, is_async: false, is_gen: false, expr_body: false, own: false, due: 0, decl: false, wide: false, sloppy: !p.strict, parent: p.fun, start, end: start, accessor: 0, vars: [], props: [] })
+    (p.tree.funs.len() - 1).to_u32()
+}
+
+// Types: skipped, never kept.
+
+pub fn Parser.skip_type(mut p: Parser) fails { SyntaxFault } {
+    // `asserts x is T`, `x is T`
+    if p.is(A_ASSERTS) && p.ahead(1).k is .Ident && !p.ahead(1).nl && p.ahead(1).v != A_IS { p.i += 1 }
+    if p.k() is .Ident && p.ahead(1).k is .Ident && p.ahead(1).v == A_IS && !p.ahead(1).nl { p.i += 2 }
+    if p.is(A_ABSTRACT) && p.ahead(1).k is .Ident && p.ahead(1).v == A_NEW { p.i += 1 }
+    if p.is(A_NEW) || p.k() is .Lt || (p.k() is .LParen && p.toks[p.close[p.i].to_u64() + 1].k is .Arrow) {
+        let _ = p.eat_word(A_NEW)
+        if p.k() is .Lt { p.skip_type_params()? }
+        if !(p.k() is .LParen) { fail p.unexpected() }
+        p.skip_group()
+        p.want(.Arrow)?
+        return p.skip_type()?
+    }
+    p.skip_union()?
+    if p.is(A_EXTENDS) && !p.tok().nl {
+        p.i += 1
+        let outer = std.mem.replace(mut p.no_cond, true)
+        let ok = try p.skip_union()
+        p.no_cond = outer
+        ok?
+        if p.eat(.Question) {
+            p.skip_type()?
+            p.want(.Colon)?
+            p.skip_type()?
+        }
+    }
+}
+
+pub fn Parser.skip_group(mut p: Parser) { p.i = p.close[p.i].to_u64() + 1 }
+
+pub fn Parser.skip_union(mut p: Parser) fails { SyntaxFault } {
+    let _ = p.eat(.Pipe) || p.eat(.Amp)
+    loop {
+        if p.is(A_NEW) || p.k() is .Lt || (p.k() is .LParen && p.toks[p.close[p.i].to_u64() + 1].k is .Arrow) { return p.skip_type()? }
+        p.skip_postfix()?
+        if !p.eat(.Pipe) && !p.eat(.Amp) { break }
+    }
+}
+
+pub fn Parser.skip_postfix(mut p: Parser) fails { SyntaxFault } {
+    while (p.is(A_KEYOF) || p.is(A_UNIQUE) || p.is(A_READONLY) || p.is(A_INFER)) && starts_type(p.ahead(1)) {
+        let infer = p.is(A_INFER)
+        p.i += 1
+        if infer {
+            let _ = p.word()?
+            // `infer U extends X` belongs here only when no `?` follows; back out if one does.
+            if p.is(A_EXTENDS) {
+                let back = p.i
+                p.i += 1
+                p.skip_union()?
+                if p.k() is .Question && !p.no_cond { p.i = back }
+            }
+            return
+        }
+    }
+    let t = p.tok()
+    match t.k {
+        .LParen | .LBrace | .LBrack => p.skip_group()
+        .Str | .Num | .Big | .TplTail => p.i += 1
+        .Minus => {
+            p.i += 1
+            if !(p.k() is .Num | .Big) { fail p.unexpected() }
+            p.i += 1
+        }
+        .Tpl => {
+            loop {
+                p.i += 1
+                p.skip_type()?
+                if p.k() is .TplTail { break }
+                if !(p.k() is .Tpl) { fail p.unexpected() }
+            }
+            p.i += 1
+        }
+        .Ident => {
+            p.i += 1
+            if t.v == A_TYPEOF || t.v == A_IMPORT {
+                if t.v == A_IMPORT {
+                    if !(p.k() is .LParen) { fail p.unexpected() }
+                    p.skip_group()
+                } else if p.eat_word(A_IMPORT) {
+                    p.skip_group()
+                } else {
+                    let _ = p.word()?
+                }
+            }
+            while p.eat(.Dot) { if !p.eat(.Priv) { let _ = p.word()? } }
+            if p.k() is .Lt && !p.tok().nl { p.skip_type_args()? }
+        }
+        _ => fail p.unexpected()
+    }
+    while p.k() is .LBrack && !p.tok().nl { p.skip_group() }
+}
+
+priv fn starts_type(t: Tok) -> bool { !t.nl && t.k is .Ident | .LParen | .LBrace | .LBrack | .Str | .Num | .Tpl | .TplTail && !(t.k is .Ident && t.v == A_EXTENDS) }
+
+pub fn Parser.skip_type_args(mut p: Parser) fails { SyntaxFault } {
+    p.want(.Lt)?
+    while !(p.k() is .Gt) {
+        p.skip_type()?
+        if !p.eat(.Comma) { break }
+    }
+    p.want(.Gt)?
+}
+
+pub fn Parser.skip_type_params(mut p: Parser) fails { SyntaxFault } {
+    p.want(.Lt)?
+    while !(p.k() is .Gt) {
+        while (p.is(A_CONST) || p.is(A_IN) || p.is(A_OUT)) && p.ahead(1).k is .Ident { p.i += 1 }
+        let _ = p.word()?
+        if p.eat_word(A_EXTENDS) { p.skip_type()? }
+        if p.eat(.Assign) { p.skip_type()? }
+        if !p.eat(.Comma) { break }
+    }
+    p.want(.Gt)?
+}
+
+/// Runs a type skipper; on failure goes back to where it started.
+pub fn Parser.try_type_args(mut p: Parser) -> bool {
+    if p.plain { return false }
+    let back = p.i
+    let ok = try { p.skip_type_args()?
+        true } catch { SyntaxFault { .. } => false }
+    if ok {
+        let t = p.tok()
+        let fits = match t.k {
+            .LParen => true
+            .LBrace => p.heritage || t.nl
+            .Ident => p.heritage || t.nl || t.v == A_AS || t.v == A_SATISFIES
+            .Num | .Str | .LBrack | .Bang | .Tilde | .Plus | .Minus | .Regex | .Lt | .Gt | .Priv | .Big => false
+            _ => true
+        }
+        if fits { return true }
+    }
+    p.i = back
+    false
+}
+
+/// Whether a `<` here opens types.
+pub fn Parser.lt(p: Parser) -> bool { !p.plain && p.k() is .Lt }
+
+pub fn Parser.annotation(mut p: Parser) fails { SyntaxFault } { if !p.plain && p.eat(.Colon) { p.skip_type()? } }
+
+// Functions.
+
+/// Parses from the `(` on; `f` already says what sort of function it is.
+pub fn Parser.function_rest(mut p: Parser, f: u32) fails { SyntaxFault } {
+    let outer = p.fun
+    let (cond, no_in, heritage) = (p.in_cond, p.no_in, p.heritage)
+    p.fun = f
+    p.in_cond = false
+    p.no_in = false
+    p.heritage = false
+    let in_params = std.mem.replace(mut p.in_params, true)
+    if p.lt() { p.skip_type_params()? }
+    p.params(f)?
+    p.in_params = false
+    p.annotation()?
+    if p.k() is .LBrace {
+        p.body(f)?
+    } else if p.plain {
+        fail p.unexpected()
+    } else {
+        // An overload or an abstract method: a signature with no body.
+        p.semi()?
+    }
+    p.tree.funs[f.to_u64()].end = p.last_end()
+    p.fun = outer
+    p.in_params = in_params
+    p.in_cond = cond
+    p.no_in = no_in
+    p.heritage = heritage
+}
+
+pub fn Parser.body(mut p: Parser, f: u32) fails { SyntaxFault } {
+    let pos = p.pos()
+    let space = std.mem.replace(mut p.space, 0)
+    p.want(.LBrace)?
+    let strict = p.strict
+    p.directives(p.tree.funs[f.to_u64()].params.clone())?
+    // The directive holds for the head of the function as well.
+    if p.strict && !strict && !p.ambient {
+        let name = p.tree.funs[f.to_u64()].name
+        if name != NO_INDEX && name != 0 && p.tree.funs[f.to_u64()].kind is .Normal && !p.tree.funs[f.to_u64()].arrow {
+            p.check_name(name, p.tree.funs[f.to_u64()].start)?
+            p.bound(name, p.tree.funs[f.to_u64()].start)?
+        }
+        for q in p.tree.funs[f.to_u64()].params {
+            let n = p.tree.node(q)
+            if n.k is .Ident {
+                p.check_name(n.a, n.pos)?
+                p.bound(n.a, n.pos)?
+            }
+        }
+        p.check_params(f)?
+    }
+    p.tree.funs[f.to_u64()].sloppy = !p.strict
+    let items: Vec<u32> = []
+    while !(p.k() is .RBrace) { items.push(p.statement()?) }
+    p.i += 1
+    let l = p.list(items)
+    p.space = space
+    p.strict = strict
+    p.tree.funs[f.to_u64()].body = p.add(.Block, pos, l, 0, 0, 0)
+}
+
+pub fn Parser.params(mut p: Parser, f: u32) fails { SyntaxFault } {
+    p.want(.LParen)?
+    while !(p.k() is .RParen) {
+        while p.k() is .At { p.decorator()? }
+        let field = false
+        while !p.plain && p.k() is .Ident && is_modifier(p.tok().v) && p.ahead(1).k is .Ident | .LBrace | .LBrack {
+            field = true
+            p.i += 1
+        }
+        if !p.plain && p.is(A_THIS) {
+            p.i += 1
+            p.annotation()?
+            if !p.eat(.Comma) { break }
+            continue
+        }
+        if field && p.k() is .Ident { p.tree.funs[f.to_u64()].props.push(p.tok().v) }
+        let pos = p.pos()
+        let rest = p.eat(.Ellipsis)
+        let target = p.binding()?
+        if !rest && !p.plain { let _ = p.eat(.Question) }
+        p.annotation()?
+        if rest {
+            target = p.add(.Spread, pos, target, 0, 0, 0)
+        } else if p.eat(.Assign) {
+            let init = p.assign()?
+            p.name_function(init, target)
+            target = p.add(.Assign, pos, 0, target, init, 0)
+        }
+        p.tree.funs[f.to_u64()].params.push(target)
+        if !p.eat(.Comma) { break }
+        if rest { return p.error("Rest parameter must be last formal parameter", p.pos())? }
+    }
+    p.want(.RParen)?
+    p.check_params(f)?
+}
+
+/// No two parameters can share a name.
+pub fn Parser.check_params(p: Parser, f: u32) fails { SyntaxFault } {
+    if p.ambient { return }
+    let names: Vec<(u32, u32)> = []
+    let simple = !p.tree.funs[f.to_u64()].arrow && p.tree.funs[f.to_u64()].kind is .Normal
+    for q in p.tree.funs[f.to_u64()].params {
+        if !(p.tree.node(q).k is .Ident) { simple = false }
+        p.tree.names_in(q, mut names)
+    }
+    if simple && !p.strict { return }
+    for i in 0..names.len() {
+        for j in 0..i { if names[i].0 == names[j].0 { return p.error("Duplicate parameter name not allowed in this context", names[i].1)? } }
+    }
+}
+
+priv fn is_modifier(a: u32) -> bool { a == A_PUBLIC || a == A_PRIVATE || a == A_PROTECTED || a == A_READONLY || a == A_OVERRIDE }
+
+/// A name, or an array or object pattern, as declarations and parameters have them.
+pub fn Parser.binding(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let pos = p.pos()
+    if p.eat(.LBrack) {
+        let items: Vec<u32> = []
+        while !(p.k() is .RBrack) {
+            if p.k() is .Comma {
+                p.i += 1
+                items.push(0)
+                continue
+            }
+            let at = p.pos()
+            if p.eat(.Ellipsis) {
+                let t = p.binding()?
+                items.push(p.add(.Spread, at, t, 0, 0, 0))
+                if p.k() is .Comma { return p.error("Rest element must be last element", p.pos())? }
+            } else {
+                items.push(p.binding_default()?)
+            }
+            if !p.eat(.Comma) { break }
+        }
+        p.want(.RBrack)?
+        let l = p.list(items)
+        return p.add(.Array, pos, l, 0, 0, 0)
+    }
+    if p.eat(.LBrace) {
+        let items: Vec<u32> = []
+        while !(p.k() is .RBrace) {
+            let at = p.pos()
+            if p.eat(.Ellipsis) {
+                let t = p.binding()?
+                if !(p.tree.node(t).k is .Ident) { return p.error("`...` must be followed by an identifier in declaration contexts", at)? }
+                items.push(p.add(.Spread, at, t, 0, 0, 0))
+                if p.k() is .Comma { return p.error("Rest element must be last element", p.pos())? }
+            } else if p.at_name() && !(p.ahead(1).k is .Colon) {
+                let atom = p.name()?
+                p.bound(atom, at)?
+                p.mention(atom, at)
+                let t = p.add(.Ident, at, atom, 0, 0, 0)
+                if p.eat(.Assign) {
+                    let init = p.assign()?
+                    p.name_function(init, t)
+                    t = p.add(.Assign, at, 0, t, init, 0)
+                }
+                items.push(p.add(.Prop, at, atom, t, 0, 0))
+            } else {
+                let (key, flags) = p.key()?
+                p.want(.Colon)?
+                let t = p.binding_default()?
+                items.push(p.add(.Prop, at, key, t, flags, 0))
+            }
+            if !p.eat(.Comma) { break }
+        }
+        p.want(.RBrace)?
+        let l = p.list(items)
+        return p.add(.Object, pos, l, 0, 0, 0)
+    }
+    let atom = p.name()?
+    p.bound(atom, pos)?
+    p.mention(atom, pos)
+    p.add(.Ident, pos, atom, 0, 0, 0)
+}
+
+pub fn Parser.binding_default(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let pos = p.pos()
+    let t = p.binding()?
+    if !p.eat(.Assign) { return t }
+    let init = p.assign()?
+    p.name_function(init, t)
+    p.add(.Assign, pos, 0, t, init, 0)
+}
+
+/// An anonymous function takes the name of what it is first stored in.
+pub fn Parser.name_function(mut p: Parser, value: u32, target: u32) {
+    let t = p.tree.node(target)
+    if t.k is .Ident { p.name_value(value, t.a) }
+}
+
+pub fn Parser.name_value(mut p: Parser, value: u32, atom: u32) {
+    let v = p.tree.node(value)
+    if v.k is .Func && p.tree.funs[v.a.to_u64()].name == A_EMPTY && v.b == 0 { p.tree.funs[v.a.to_u64()].name = atom }
+    if v.k is .Class && p.tree.classes[v.a.to_u64()].name == A_EMPTY && v.b == 0 {
+        // The name shows in `.name` but is not a binding inside the class.
+        p.tree.nodes[value.to_u64()].b = atom
+    }
+}
+
+/// A property key: its atom, or its node with PF_COMPUTED.
+pub fn Parser.key(mut p: Parser) -> (u32, u32) fails { SyntaxFault } {
+    let t = p.tok()
+    p.i += 1
+    match t.k {
+        .Ident | .Str => (t.v, 0)
+        .Num => {
+            let s = number_text(p.tree.nums[t.v.to_u64()])
+            (p.atoms.intern(s), 0)
+        }
+        .Big => (t.v, 0)
+        .Priv => {
+            p.mention(t.v, t.pos)
+            (t.v, PF_PRIVATE)
+        }
+        .LBrack => {
+            let no_in = std.mem.replace(mut p.no_in, false)
+            let e = p.assign()?
+            p.no_in = no_in
+            p.want(.RBrack)?
+            (e, PF_COMPUTED)
+        }
+        _ => {
+            p.i -= 1
+            fail p.unexpected()
+        }
+    }
+}
+
+pub fn Parser.arrow(mut p: Parser, is_async: bool, pos: u32) -> u32 fails { SyntaxFault } {
+    let f = p.new_fun(.Normal, pos)
+    let outer = p.fun
+    let cond = p.in_cond
+    p.fun = f
+    p.tree.funs[f.to_u64()].arrow = true
+    p.tree.funs[f.to_u64()].is_async = is_async
+    if p.lt() { p.skip_type_params()? }
+    let in_params = std.mem.replace(mut p.in_params, true)
+    if p.k() is .LParen {
+        p.in_cond = false
+        p.params(f)?
+        p.annotation()?
+    } else {
+        let t = p.binding()?
+        p.tree.funs[f.to_u64()].params.push(t)
+    }
+    p.in_params = false
+    if p.tok().nl { fail p.unexpected() }
+    p.want(.Arrow)?
+    if p.k() is .LBrace {
+        let no_in = std.mem.replace(mut p.no_in, false)
+        p.in_cond = false
+        p.body(f)?
+        p.no_in = no_in
+    } else {
+        p.in_cond = cond
+        let e = p.assign()?
+        p.tree.funs[f.to_u64()].body = e
+        p.tree.funs[f.to_u64()].expr_body = true
+    }
+    p.tree.funs[f.to_u64()].end = p.last_end()
+    p.fun = outer
+    p.in_params = in_params
+    p.in_cond = cond
+    p.add(.Func, pos, f, 0, 0, 0)
+}
+
+/// Whether the `(` at token `i` opens an arrow function's parameters.
+pub fn Parser.arrow_at(mut p: Parser, i: u64) -> bool {
+    if !(p.toks[i].k is .LParen) { return false }
+    let after = p.close[i].to_u64() + 1
+    if p.toks[after].k is .Arrow { return true }
+    if p.plain || !(p.toks[after].k is .Colon) { return false }
+    if p.in_cond {
+        // `a ? (b) : c => d`: only typed or empty parentheses can be parameters here.
+        let typed = after == i + 2
+        for j in i + 1..after { if p.toks[j].k is .Colon { typed = true } }
+        if !typed { return false }
+    }
+    let back = p.i
+    p.i = after + 1
+    let ok = try { p.skip_type()?
+        p.k() is .Arrow } catch { SyntaxFault { .. } => false }
+    p.i = back
+    ok
+}
+
+/// `function` has been read.
+pub fn Parser.function(mut p: Parser, is_async: bool, pos: u32, decl: bool) -> u32 fails { SyntaxFault } {
+    let f = p.new_fun(.Normal, pos)
+    p.tree.funs[f.to_u64()].is_async = is_async
+    p.tree.funs[f.to_u64()].is_gen = p.eat(.Star)
+    p.tree.funs[f.to_u64()].decl = decl
+    let named: u32 = 0
+    if p.at_name() {
+        let at = p.pos()
+        let atom = p.name()?
+        p.bound(atom, at)?
+        p.tree.funs[f.to_u64()].name = atom
+        if decl {
+            p.mention(atom, at)
+            p.wrote(atom, at)
+        } else { p.tree.funs[f.to_u64()].own = true }
+        named = 1
+    }
+    p.function_rest(f)?
+    p.add(if decl { .FuncDecl } else { .Func }, pos, f, named, 0, 0)
+}
+
+pub fn Parser.method(mut p: Parser, name: u32, kind: FunKind, is_async: bool, is_gen: bool, pos: u32) -> u32 fails { SyntaxFault } {
+    let f = p.new_fun(kind, pos)
+    p.tree.funs[f.to_u64()].name = name
+    p.tree.funs[f.to_u64()].is_async = is_async
+    p.tree.funs[f.to_u64()].is_gen = is_gen
+    p.function_rest(f)?
+    p.add(.Func, pos, f, 0, 0, 0)
+}
+
+// Classes.
+
+pub fn Parser.decorator(mut p: Parser) fails { SyntaxFault } { return p.error(if p.plain { "Invalid or unexpected token" } else { "Decorators are not supported" }, p.pos())? }
+
+/// `class` has been read.
+pub fn Parser.class(mut p: Parser, pos: u32, decl: bool) -> u32 fails { SyntaxFault } {
+    let strict = std.mem.replace(mut p.strict, true)
+    let n = try p.class_inside(pos, decl)
+    p.strict = strict
+    n?
+}
+
+fn Parser.class_inside(mut p: Parser, pos: u32, decl: bool) -> u32 fails { SyntaxFault } {
+    let name = A_EMPTY
+    if p.at_name() && (p.plain || !p.is(A_IMPLEMENTS)) {
+        let at = p.pos()
+        name = p.name()?
+        p.bound(name, at)?
+        p.mention(name, at)
+    }
+    if p.lt() { p.skip_type_params()? }
+    let parent: u32 = 0
+    if p.eat_word(A_EXTENDS) {
+        let h = std.mem.replace(mut p.heritage, true)
+        parent = p.lhs()?
+        p.heritage = h
+    }
+    if !p.plain && p.eat_word(A_IMPLEMENTS) {
+        loop {
+            p.skip_type()?
+            if !p.eat(.Comma) { break }
+        }
+    }
+    let c = p.tree.classes.len().to_u32()
+    p.tree.classes.push(Class { name, parent, ctor: NO_INDEX, members: [], fields: NO_INDEX, statics: NO_INDEX, privates: [], seen: [], start: pos, end: pos })
+    p.want(.LBrace)?
+    let heritage = std.mem.replace(mut p.heritage, false)
+    let (inst, stat): (Vec<u32>, Vec<u32>) = ([], [])
+    while !p.eat(.RBrace) {
+        if p.eat(.Semi) { continue }
+        p.member(c, mut inst, mut stat)?
+    }
+    p.heritage = heritage
+    let ci = c.to_u64()
+    // Before anything else a new object is marked as one that has the private methods.
+    let own = false
+    for m in p.tree.classes[ci].members { if p.tree.node(m).c & (PF_PRIVATE | PF_METHOD | PF_STATIC) == PF_PRIVATE | PF_METHOD { own = true } }
+    if own {
+        let _ = p.field_fun(c, false, pos)
+        let first: Vec<u32> = [p.add(.FieldInit, pos, A_HOME, 0, PF_PRIVATE | PF_METHOD, 0)]
+        for n in inst { first.push(n) }
+        inst = first
+    }
+    if inst.len() != 0 {
+        let l = p.list(inst)
+        let f = p.tree.classes[ci].fields.to_u64()
+        p.tree.funs[f].body = p.add(.Block, pos, l, 0, 0, 0)
+        p.tree.funs[f].end = p.last_end()
+    }
+    if stat.len() != 0 {
+        let l = p.list(stat)
+        let f = p.tree.classes[ci].statics.to_u64()
+        p.tree.funs[f].body = p.add(.Block, pos, l, 0, 0, 0)
+        p.tree.funs[f].end = p.last_end()
+    }
+    p.tree.classes[ci].end = p.last_end()
+    p.add(if decl { .ClassDecl } else { .Class }, pos, c, 0, 0, 0)
+}
+
+/// A modifier word counts as one only when a member name can still follow it.
+pub fn Parser.modifier(mut p: Parser, atom: u32) -> bool {
+    if !p.is(atom) { return false }
+    let n = p.ahead(1)
+    if !(n.k is .Ident | .Str | .Num | .LBrack | .Priv | .Star | .LBrace) || (n.nl && atom != A_STATIC) || (n.k is .LBrace && atom != A_STATIC) { return false }
+    p.i += 1
+    true
+}
+
+pub fn Parser.member(mut p: Parser, c: u32, mut inst: Vec<u32>, mut stat: Vec<u32>) fails { SyntaxFault } {
+    while p.k() is .At { p.decorator()? }
+    let pos = p.pos()
+    let ci = c.to_u64()
+    let (is_static, skip, abstract_) = (false, false, false)
+    loop {
+        if p.plain {
+            if !is_static && p.modifier(A_STATIC) { is_static = true }
+            break
+        }
+        if p.modifier(A_STATIC) { is_static = true } else if p.modifier(A_DECLARE) { skip = true } else if p.modifier(A_ABSTRACT) {
+            abstract_ = true
+        } else if !(p.modifier(A_PUBLIC) || p.modifier(A_PRIVATE) || p.modifier(A_PROTECTED) || p.modifier(A_READONLY) || p.modifier(A_OVERRIDE)) {
+            break
+        }
+    }
+    let _ = abstract_
+    if is_static && p.k() is .LBrace {
+        let in_params = std.mem.replace(mut p.in_params, false)
+        let f = p.field_fun(c, true, pos)
+        let outer = std.mem.replace(mut p.fun, f)
+        let b = p.block()?
+        p.fun = outer
+        p.in_params = in_params
+        stat.push(p.add(.StaticBlock, pos, b, 0, 0, 0))
+        return
+    }
+    // An index signature: `[key: string]: T`.
+    if !p.plain && p.k() is .LBrack && p.ahead(1).k is .Ident && p.ahead(2).k is .Colon {
+        p.skip_group()
+        p.annotation()?
+        return p.semi()?
+    }
+    let from = p.pos()
+    let accessor: u32 = 0
+    if p.modifier(A_GET) { accessor = PF_GET } else if p.modifier(A_SET) { accessor = PF_SET }
+    let is_async = p.is(A_ASYNC) && !p.ahead(1).nl && p.modifier(A_ASYNC)
+    let is_gen = p.eat(.Star)
+    let (key, flags) = p.key()?
+    let mark = accessor | if is_static { PF_STATIC } else { 0 }
+    let private_ = flags == PF_PRIVATE
+    if is_static { flags |= PF_STATIC }
+    flags |= accessor
+    let plain = if flags & PF_COMPUTED == 0 { key } else { A_EMPTY }
+    let optional = !p.plain && (p.eat(.Question) || p.eat(.Bang))
+    let _ = optional
+    if private_ && p.atoms.names[key.to_u64()] == "#constructor" { return p.error("Classes may not have a private field named '#constructor'", pos)? }
+    if p.k() is .LParen || p.lt() {
+        if key == A_CONSTRUCTOR && flags & (PF_COMPUTED | PF_STATIC | PF_PRIVATE) == 0 && (is_async || is_gen || accessor != 0) { return p.error("Class constructor may not be ${if accessor != 0 { "an accessor" } else if is_async { "an async method" } else { "a generator" }}", pos)? }
+        if key == A_PROTOTYPE && flags & (PF_COMPUTED | PF_STATIC) == PF_STATIC { return p.error("Classes may not have a static property named 'prototype'", pos)? }
+        let is_ctor = key == A_CONSTRUCTOR && flags == 0
+        let kind: FunKind = if !is_ctor { .Method } else if p.tree.classes[ci].parent != 0 { .DerivedCtor } else { .Ctor }
+        let m = p.method(plain, kind, is_async, is_gen, from)?
+        let f = p.tree.node(m).a
+        if p.tree.funs[f.to_u64()].body == 0 { return }
+        p.check_accessor(f, accessor, pos)?
+        if private_ { p.declare_private(ci, key, mark, pos)? }
+        if is_ctor && p.tree.classes[ci].ctor != NO_INDEX { return p.error("A class may only have one constructor", pos)? }
+        if is_ctor { p.tree.classes[ci].ctor = f } else { p.tree.classes[ci].members.push(p.add(.Prop, pos, key, m, flags | PF_METHOD, 0)) }
+        return
+    }
+    if is_async || is_gen || accessor != 0 { fail p.unexpected() }
+    if flags & PF_COMPUTED == 0 && (key == A_CONSTRUCTOR || (is_static && key == A_PROTOTYPE)) { return p.error("Classes may not have a ${if is_static { "static property" } else { "field" }} named '${p.atoms.names[key.to_u64()]}'", pos)? }
+    if private_ { p.declare_private(ci, key, mark, pos)? }
+    p.annotation()?
+    // Fields run later, inside a function of their own whose `this` is the new object (or the class).
+    let f = p.field_fun(c, is_static, pos)
+    if flags & PF_COMPUTED != 0 {
+        // The key is worked out once, with the class, and kept in a variable.
+        p.temps += 1
+        let name = "%key${p.temps}"
+        let atom = p.atoms.intern(name)
+        p.tree.classes[ci].members.push(p.add(.Prop, pos, key, atom, flags | PF_FIELD, 0))
+        key = atom
+        let outer = std.mem.replace(mut p.fun, f)
+        p.mention(atom, pos)
+        p.fun = outer
+    }
+    let value: u32 = 0
+    if p.eat(.Assign) {
+        let outer = std.mem.replace(mut p.fun, f)
+        let in_params = std.mem.replace(mut p.in_params, false)
+        value = p.assign()?
+        p.in_params = in_params
+        p.fun = outer
+        if flags & PF_COMPUTED == 0 { p.name_value(value, key) }
+    }
+    p.semi()?
+    if skip { return }
+    let n = p.add(.FieldInit, pos, key, value, flags, 0)
+    if is_static { stat.push(n) } else { inst.push(n) }
+}
+
+/// A getter takes nothing and a setter one thing.
+pub fn Parser.check_accessor(mut p: Parser, f: u32, accessor: u32, pos: u32) fails { SyntaxFault } {
+    let q = p.tree.funs[f.to_u64()].params.clone()
+    p.tree.funs[f.to_u64()].accessor = accessor
+    if accessor == PF_GET && q.len() != 0 { return p.error("Getter must not have any formal parameters.", pos)? }
+    if accessor == PF_SET && (q.len() != 1 || p.tree.node(q[0]).k is .Spread) { return p.error("Setter must have exactly one formal parameter.", pos)? }
+}
+
+/// Private names are declared once, or once as a getter and once as a setter of the same sort.
+pub fn Parser.declare_private(mut p: Parser, ci: u64, key: u32, mark: u32, pos: u32) fails { SyntaxFault } {
+    for i in 0..p.tree.classes[ci].privates.len() {
+        if p.tree.classes[ci].privates[i] != key { continue }
+        let had = p.tree.classes[ci].seen[i]
+        let both = PF_GET | PF_SET
+        if had & PF_STATIC != mark & PF_STATIC || (had | mark) & both != both || had & both == both || had & mark & both != 0 {
+            return p.error("Identifier '${p.atoms.names[key.to_u64()]}' has already been declared", pos)?
+        }
+        p.tree.classes[ci].seen[i] = had | mark
+        return
+    }
+    p.tree.classes[ci].privates.push(key)
+    p.tree.classes[ci].seen.push(mark)
+}
+
+pub fn Parser.field_fun(mut p: Parser, c: u32, is_static: bool, pos: u32) -> u32 {
+    let ci = c.to_u64()
+    let have = if is_static { p.tree.classes[ci].statics } else { p.tree.classes[ci].fields }
+    if have != NO_INDEX { return have }
+    let f = p.new_fun(.FieldInit, pos)
+    if is_static { p.tree.classes[ci].statics = f } else { p.tree.classes[ci].fields = f }
+    f
+}
+
+// Expressions.
+
+pub fn Parser.expression(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let pos = p.pos()
+    let e = p.assign()?
+    if !(p.k() is .Comma) { return e }
+    let items: Vec<u32> = [e]
+    while p.eat(.Comma) { items.push(p.assign()?) }
+    let l = p.list(items)
+    p.add(.Seq, pos, l, 0, 0, 0)
+}
+
+pub fn Parser.assign(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let t = p.tok()
+    if t.k is .Ident && t.esc && p.ahead(1).k is .Arrow && !reserved(t.v) { return p.arrow(false, t.pos)? }
+    if t.k is .Ident && !t.esc {
+        let n = p.ahead(1)
+        if n.k is .Arrow && !n.nl && !reserved(t.v) { return p.arrow(false, t.pos)? }
+        if t.v == A_ASYNC && !n.nl {
+            if n.k is .Ident && p.ahead(2).k is .Arrow && !reserved(n.v) {
+                p.i += 1
+                return p.arrow(true, t.pos)?
+            }
+            if p.arrow_at(p.i + 1) || (n.k is .Lt && p.generic_arrow(p.i + 1)) {
+                p.i += 1
+                return p.arrow(true, t.pos)?
+            }
+        }
+        if t.v == A_YIELD && p.tree.funs[p.fun.to_u64()].is_gen {
+            if p.in_params { return p.error("Yield expression not allowed in formal parameter", t.pos)? }
+            p.i += 1
+            if !p.tok().nl && p.eat(.Star) {
+                let e = p.assign()?
+                return p.add(.YieldStar, t.pos, e, 0, 0, 0)
+            }
+            let bare = p.tok().nl || p.k() is .RParen | .RBrack | .RBrace | .Comma | .Semi | .Colon | .Eof || (p.k() is .Tpl | .TplTail && p.close[p.i] != 0) || p.is(A_IN) || p.is(A_OF)
+            let e = if bare { 0 } else { p.assign()? }
+            return p.add(.Yield, t.pos, e, 0, 0, 0)
+        }
+    }
+    if t.k is .LParen && p.arrow_at(p.i) { return p.arrow(false, t.pos)? }
+    if p.lt() {
+        if p.generic_arrow(p.i) { return p.arrow(false, t.pos)? }
+        // `<T>value`, the old spelling of `as`.
+        p.skip_type_args()?
+        return p.assign()?
+    }
+    let left = p.conditional()?
+    let op = p.k()
+    let (kind, code): (Nk, u32) = match op {
+        .Assign => (.Assign, 0)
+        .PlusEq => (.Assign, 1)
+        .MinusEq => (.Assign, 2)
+        .StarEq => (.Assign, 3)
+        .SlashEq => (.Assign, 4)
+        .PercentEq => (.Assign, 5)
+        .StarStarEq => (.Assign, 6)
+        .ShlEq => (.Assign, 7)
+        .AmpEq => (.Assign, 10)
+        .PipeEq => (.Assign, 11)
+        .CaretEq => (.Assign, 12)
+        .AmpAmpEq => (.AndAssign, 0)
+        .PipePipeEq => (.OrAssign, 0)
+        .QQEq => (.QQAssign, 0)
+        // `>>=` and `>>>=` arrive as separate `>`s, since `>` also closes type arguments.
+        .Gt => match p.shift_assign() {
+            0 => return left
+            n => (.Assign, n)
+        }
+        _ => return left
+    }
+    let target = p.tree.node(left)
+    let pattern = target.k is .Array | .Object && op is .Assign
+    if !pattern && !(target.k is .Ident | .Member | .Index | .Private) { return p.error("Invalid left-hand side in assignment", target.pos)? }
+    if pattern { p.check_pattern(left)? }
+    if target.k is .Ident {
+        p.bound(target.a, target.pos)?
+        p.wrote(target.a, target.pos)
+    }
+    p.tree.writes.push(p.pos())
+    p.i += 1
+    let right = p.assign()?
+    p.name_function(right, left)
+    p.add(kind, t.pos, code, left, right, 0)
+}
+
+/// At `>`: if this spells `>>=` or `>>>=`, moves onto its last token and returns the operator.
+pub fn Parser.shift_assign(mut p: Parser) -> u32 {
+    let n: u64 = 1
+    while p.ahead(n).k is .Gt && p.ahead(n).pos == p.ahead(n - 1).end { n += 1 }
+    if n < 2 || n > 3 || !(p.ahead(n).k is .Assign) || p.ahead(n).pos != p.ahead(n - 1).end { return 0 }
+    p.i += n
+    if n == 2 { 8 } else { 9 }
+}
+
+pub fn Parser.check_pattern(mut p: Parser, n: u32) fails { SyntaxFault } {
+    let t = p.tree.node(n)
+    if t.k is .Assign | .Array | .Object && t.d & N_PAREN != 0 { return p.error("Invalid destructuring assignment target", t.pos)? }
+    if t.k is .Array | .Object && t.d & N_REST_COMMA != 0 { return p.error("Rest element must be last element", t.pos)? }
+    match t.k {
+        .Ident => {
+            p.bound(t.a, t.pos)?
+            p.wrote(t.a, t.pos)
+        }
+        .Member | .Index | .Private => {}
+        .Assign if t.a == 0 => p.check_pattern(t.b)?
+        .Array => for i in 0..p.tree.len(t.a) {
+            let x = p.tree.item(t.a, i)
+            if x == 0 { continue }
+            let s = p.tree.node(x)
+            if s.k is .Spread {
+                if i + 1 < p.tree.len(t.a) { return p.error("Rest element must be last element", s.pos)? }
+                if p.tree.node(s.a).k is .Assign { return p.error("Invalid destructuring assignment target", s.pos)? }
+            }
+            p.check_pattern(if s.k is .Spread { s.a } else { x })?
+        }
+        .Object => for i in 0..p.tree.len(t.a) {
+            let x = p.tree.node(p.tree.item(t.a, i))
+            if x.k is .Spread {
+                if i + 1 < p.tree.len(t.a) { return p.error("Rest element must be last element", x.pos)? }
+                if !(p.tree.node(x.a).k is .Ident | .Member | .Index | .Private) { return p.error("`...` must be followed by an assignable reference in assignment contexts", x.pos)? }
+            }
+            if x.c & (PF_METHOD | PF_GET | PF_SET) != 0 { return p.error("Invalid destructuring assignment target", x.pos)? }
+            p.check_pattern(if x.k is .Spread { x.a } else { x.b })?
+        }
+        _ => return p.error("Invalid destructuring assignment target", t.pos)?
+    }
+}
+
+pub fn Parser.generic_arrow(mut p: Parser, at: u64) -> bool {
+    let back = p.i
+    p.i = at
+    let ok = try { p.skip_type_params()?
+        true } catch { SyntaxFault { .. } => false }
+    let here = p.i
+    let yes = ok && p.arrow_at(here)
+    p.i = back
+    yes
+}
+
+pub fn Parser.conditional(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let pos = p.pos()
+    let check = p.binary(0)?
+    if !p.eat(.Question) { return check }
+    let cond = std.mem.replace(mut p.in_cond, true)
+    let no_in = std.mem.replace(mut p.no_in, false)
+    let a = p.assign()?
+    p.in_cond = cond
+    p.no_in = no_in
+    p.want(.Colon)?
+    let b = p.assign()?
+    p.add(.Cond, pos, check, a, b, 0)
+}
+
+/// The operator here: precedence, code and how many tokens it takes. Codes 100 to 102 are `&&`, `||`, `??`.
+pub fn Parser.operator(p: Parser) -> (u32, u32, u64) {
+    let t = p.tok()
+    match t.k {
+        .QQ => (1, 102, 1)
+        .PipePipe => (2, 101, 1)
+        .AmpAmp => (3, 100, 1)
+        .Pipe => (4, 10, 1)
+        .Caret => (5, 11, 1)
+        .Amp => (6, 9, 1)
+        .EqEq => (7, 16, 1)
+        .NotEq => (7, 17, 1)
+        .EqEqEq => (7, 18, 1)
+        .NotEqEq => (7, 19, 1)
+        .Lt => (8, 12, 1)
+        .Le => (8, 14, 1)
+        .Gt => {
+            let (b, c, d) = (p.ahead(1), p.ahead(2), p.ahead(3))
+            let two = b.k is .Gt && b.pos == t.end
+            let three = two && c.k is .Gt && c.pos == b.end
+            if three { return if d.k is .Assign && d.pos == c.end { (0, 0, 0) } else { (9, 8, 3) } }
+            if two { return if c.k is .Assign && c.pos == b.end { (0, 0, 0) } else { (9, 7, 2) } }
+            if b.k is .Assign && b.pos == t.end { (8, 15, 2) } else { (8, 13, 1) }
+        }
+        .Shl => (9, 6, 1)
+        .Plus => (10, 0, 1)
+        .Minus => (10, 1, 1)
+        .Star => (11, 2, 1)
+        .Slash => (11, 3, 1)
+        .Percent => (11, 4, 1)
+        .StarStar => (12, 5, 1)
+        .Ident => {
+            if t.v == A_INSTANCEOF { (8, 21, 1) } else if t.v == A_IN && !p.no_in { (8, 20, 1) } else { (0, 0, 0) }
+        }
+        _ => (0, 0, 0)
+    }
+}
+
+pub fn Parser.binary(mut p: Parser, floor: u32) -> u32 fails { SyntaxFault } {
+    let pos = p.pos()
+    if p.k() is .Priv && p.ahead(1).k is .Ident && p.ahead(1).v == A_IN {
+        let atom = p.tok().v
+        p.mention(atom, pos)
+        p.i += 2
+        let right = p.binary(8)?
+        return p.add(.PrivateIn, pos, atom, right, 0, 0)
+    }
+    let left = p.unary()?
+    let mixed: u32 = 0
+    loop {
+        if !p.plain && (p.is(A_AS) || p.is(A_SATISFIES)) && !p.tok().nl && floor < 8 {
+            p.i += 1
+            if !p.eat_word(A_CONST) { p.skip_type()? }
+            continue
+        }
+        let (prec, code, n) = p.operator()
+        if prec == 0 || prec <= floor { break }
+        if prec == 12 && p.tree.node(left).k is .Not | .Neg | .Plus | .BitNot | .Typeof | .Void | .Delete | .Await && p.tree.node(left).pos == pos && p.tree.node(left).d == 0 {
+            return p.error("Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence", pos)?
+        }
+        if code >= 100 {
+            let sort: u32 = if code == 102 { 2 } else { 1 }
+            if mixed != 0 && mixed != sort { fail p.unexpected() }
+            mixed = sort
+        }
+        let sign = p.pos()
+        p.i += n
+        // `**` groups to the right.
+        let right = p.binary(if prec == 12 { 11 } else { prec })?
+        if code == 102 && p.k() is .PipePipe | .AmpAmp { fail p.unexpected() }
+        left = match code {
+            100 => p.add(.And, pos, left, right, 0, 0)
+            101 => p.add(.Or, pos, left, right, 0, 0)
+            102 => p.add(.Coalesce, pos, left, right, 0, 0)
+            _ => p.add(.Bin, pos, code | sign << 5, left, right, 0)
+        }
+    }
+    left
+}
+
+pub fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let t = p.tok()
+    let kind: Nk = match t.k {
+        .Bang => .Not
+        .Minus => .Neg
+        .Plus => .Plus
+        .Tilde => .BitNot
+        .PlusPlus | .MinusMinus => {
+            p.tree.writes.push(t.pos)
+            p.i += 1
+            let e = p.unary()?
+            if !(p.tree.node(e).k is .Ident | .Member | .Index | .Private) { return p.error("Invalid left-hand side expression in prefix operation", t.pos)? }
+            if p.tree.node(e).k is .Ident {
+                p.bound(p.tree.node(e).a, t.pos)?
+                p.wrote(p.tree.node(e).a, t.pos)
+            }
+            return p.add(.Update, t.pos, if t.k is .PlusPlus { 1 } else { 0 }, e, 1, 0)
+        }
+        .Lt if !p.plain => {
+            p.skip_type_args()?
+            return p.unary()?
+        }
+        .Ident if !t.esc => {
+            if t.v == A_TYPEOF { .Typeof } else if t.v == A_VOID { .Void } else if t.v == A_DELETE { .Delete } else if t.v == A_AWAIT && p.awaits() {
+                if p.in_params { return p.error("Illegal await-expression in formal parameters of async function", t.pos)? }
+                if p.fun == 0 { p.tree.has_await = true }
+                .Await
+            } else { .None }
+        }
+        _ => .None
+    }
+    if !(kind is .None) {
+        p.i += 1
+        let e = p.unary()?
+        if kind is .Neg && p.tree.node(e).k is .Num {
+            let n = p.tree.node(e).a.to_u64()
+            if t.end == p.tree.node(e).pos {
+                p.tree.nums.push(-p.tree.nums[n])
+                return p.add(.Num, t.pos, (p.tree.nums.len() - 1).to_u32(), 0, 0, 0)
+            }
+        }
+        if kind is .Delete && p.strict && p.tree.node(e).k is .Ident { return p.error("Delete of an unqualified identifier in strict mode.", t.pos)? }
+        return p.add(kind, t.pos, e, 0, 0, 0)
+    }
+    let e = p.lhs()?
+    if p.k() is .PlusPlus | .MinusMinus && !p.tok().nl {
+        if !(p.tree.node(e).k is .Ident | .Member | .Index | .Private) { return p.error("Invalid left-hand side expression in postfix operation", t.pos)? }
+        if p.tree.node(e).k is .Ident {
+            p.bound(p.tree.node(e).a, t.pos)?
+            p.wrote(p.tree.node(e).a, t.pos)
+        }
+        p.tree.writes.push(p.pos())
+        let up = p.k() is .PlusPlus
+        p.i += 1
+        return p.add(.Update, t.pos, if up { 1 } else { 0 }, e, 0, 0)
+    }
+    e
+}
+
+/// Whether `await` is an operator here: in an async function, or at the top of a module.
+pub fn Parser.awaits(p: Parser) -> bool { p.tree.funs[p.fun.to_u64()].is_async || (p.fun == 0 && p.goal is .Module) }
+
+pub fn Parser.args(mut p: Parser) -> u32 fails { SyntaxFault } {
+    p.want(.LParen)?
+    let (cond, no_in, heritage) = (p.in_cond, p.no_in, p.heritage)
+    p.in_cond = false
+    p.no_in = false
+    p.heritage = false
+    let items: Vec<u32> = []
+    while !(p.k() is .RParen) {
+        items.push(p.element()?)
+        if !p.eat(.Comma) { break }
+    }
+    p.in_cond = cond
+    p.no_in = no_in
+    p.heritage = heritage
+    if !(p.k() is .RParen | .Eof) { return p.error("missing ) after argument list", if p.i == 0 { 0 } else { p.toks[p.i - 1].pos })? }
+    p.want(.RParen)?
+    p.list(items)
+}
+
+pub fn Parser.element(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let pos = p.pos()
+    if p.eat(.Ellipsis) {
+        let e = p.assign()?
+        return p.add(.Spread, pos, e, 0, 0, 0)
+    }
+    p.assign()?
+}
+
+/// A member expression with calls: everything that binds tighter than a unary operator.
+pub fn Parser.lhs(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let pos = p.pos()
+    let e = if p.is(A_NEW) { p.new_()? } else { p.primary()? }
+    p.subscripts(e, pos, true)?
+}
+
+pub fn Parser.subscripts(mut p: Parser, start: u32, pos: u32, calls: bool) -> u32 fails { SyntaxFault } {
+    let e = start
+    let chain = false
+    loop {
+        let t = p.tok()
+        match t.k {
+            .Dot => {
+                p.i += 1
+                let at = p.tok()
+                p.i += 1
+                if at.k is .Priv {
+                    if p.tree.node(e).k is .Super { return p.error("Unexpected private field", at.pos)? }
+                    p.mention(at.v, at.pos)
+                    e = p.add(.Private, pos, e, at.v, 0, at.pos)
+                } else if at.k is .Ident {
+                    e = p.add(.Member, pos, e, at.v, 0, at.pos)
+                } else {
+                    p.i -= 1
+                    fail p.unexpected()
+                }
+            }
+            .QDot if calls => {
+                p.i += 1
+                chain = true
+                let at = p.tok()
+                if at.k is .LParen || (at.k is .Lt && p.try_type_args()) {
+                    let a = p.args()?
+                    e = p.add(.Call, pos, e, a, 1, at.pos)
+                } else if p.eat(.LBrack) {
+                    let i = p.bracketed()?
+                    e = p.add(.Index, pos, e, i, 1, at.pos)
+                } else if p.eat(.Priv) {
+                    p.mention(at.v, at.pos)
+                    e = p.add(.Private, pos, e, at.v, 1, at.pos)
+                } else {
+                    let w = p.word()?
+                    e = p.add(.Member, pos, e, w, 1, at.pos)
+                }
+            }
+            .LBrack => {
+                p.i += 1
+                let i = p.bracketed()?
+                e = p.add(.Index, pos, e, i, 0, t.pos)
+            }
+            .LParen if calls => {
+                let who = p.tree.node(e)
+                if who.k is .Ident && who.a == A_EVAL && !chain { p.tree.evals.push((who.pos, p.fun)) }
+                let a = p.args()?
+                e = p.add(.Call, pos, e, a, 0, t.pos)
+            }
+            .Tpl | .TplTail if p.close[p.i] == 0 => {
+                if chain { return p.error("Invalid tagged template on optional chain", t.pos)? }
+                e = p.tagged(e, pos)?
+            }
+            .Bang if !t.nl && !p.plain => p.i += 1
+            .Lt | .Shl => { if t.k is .Shl || !p.try_type_args() { break } }
+            _ => break
+        }
+    }
+    if chain { p.add(.Chain, pos, e, 0, 0, 0) } else { e }
+}
+
+pub fn Parser.bracketed(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let (cond, no_in) = (std.mem.replace(mut p.in_cond, false), std.mem.replace(mut p.no_in, false))
+    let i = p.expression()?
+    p.in_cond = cond
+    p.no_in = no_in
+    p.want(.RBrack)?
+    i
+}
+
+pub fn Parser.new_(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let pos = p.pos()
+    p.i += 1
+    if p.eat(.Dot) {
+        p.want_word(A_TARGET)?
+        if p.host_kind() is .Module | .Namespace { return p.error("new.target expression is not allowed here", pos)? }
+        p.mention(A_NEWT, pos)
+        return p.add(.NewTarget, pos, 0, 0, 0, 0)
+    }
+    let at = p.pos()
+    if p.is(A_IMPORT) && p.ahead(1).k is .LParen { return p.error("Cannot use new with import", at)? }
+    let first = if p.is(A_NEW) { p.new_()? } else { p.primary()? }
+    let callee = p.subscripts(first, at, false)?
+    let a = if p.k() is .LParen { p.args()? } else { p.list([]) }
+    p.add(.New, pos, callee, a, 0, 0)
+}
+
+/// The rest of a template whose first piece is the current token: pieces and expressions.
+pub fn Parser.pieces(mut p: Parser, mut quasis: Vec<u32>, mut exprs: Vec<u32>) fails { SyntaxFault } {
+    let (cond, no_in) = (std.mem.replace(mut p.in_cond, false), std.mem.replace(mut p.no_in, false))
+    loop {
+        let t = p.tok()
+        p.i += 1
+        quasis.push(t.v)
+        if t.k is .TplTail { break }
+        let from = p.pos()
+        exprs.push(p.expression()?)
+        if !(p.k() is .Tpl | .TplTail) { fail SyntaxFault { msg: "Missing } in template expression", pos: from } }
+    }
+    p.in_cond = cond
+    p.no_in = no_in
+}
+
+pub fn Parser.tagged(mut p: Parser, tag: u32, pos: u32) -> u32 fails { SyntaxFault } {
+    let (q, e): (Vec<u32>, Vec<u32>) = ([], [])
+    p.pieces(mut q, mut e)?
+    let (a, b) = (p.list(q), p.list(e))
+    p.add(.Tagged, pos, tag, a, b, 0)
+}
+
+pub fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let t = p.tok()
+    match t.k {
+        .Num => {
+            if t.esc && p.strict { return p.error("Octal literals are not allowed in strict mode.", t.pos)? }
+            p.i += 1
+            p.add(.Num, t.pos, t.v, 0, 0, 0)
+        }
+        .Str => {
+            if t.esc && p.strict { return p.error("Octal escape sequences are not allowed in strict mode.", t.pos)? }
+            p.i += 1
+            p.add(.Str, t.pos, t.v, 0, 0, 0)
+        }
+        .Big => {
+            p.i += 1
+            p.add(.Big, t.pos, t.v, 0, 0, 0)
+        }
+        .Percent if p.natives && p.ahead(1).k is .Ident && p.ahead(2).k is .LParen => {
+            let name = p.add(.Str, t.pos, p.ahead(1).v, 0, 0, 0)
+            p.i += 2
+            let given = p.args()?
+            let all: Vec<u32> = [name]
+            for i in 0..p.tree.len(given) { all.push(p.tree.item(given, i)) }
+            let who = p.add(.Ident, t.pos, p.atoms.intern("%v8"), 0, 0, 0)
+            let l = p.list(all)
+            p.add(.Call, t.pos, who, l, 0, t.pos)
+        }
+        .Regex => {
+            p.i += 1
+            let (a, b) = p.regexes[t.v.to_u64()]
+            p.regex_at.push((a, b, t.pos))
+            p.add(.Regex, t.pos, a, b, 0, 0)
+        }
+        .Tpl | .TplTail => {
+            let (q, e): (Vec<u32>, Vec<u32>) = ([], [])
+            p.pieces(mut q, mut e)?
+            let items: Vec<u32> = []
+            for i in 0..q.len() {
+                let (cooked, _) = p.tree.tpls[q[i].to_u64()]
+                if cooked == NO_INDEX { return p.error("Invalid escape sequence in template", t.pos)? }
+                items.push(cooked)
+                if i < e.len() { items.push(e[i]) }
+            }
+            let l = p.list(items)
+            p.add(.Tpl, t.pos, l, 0, 0, 0)
+        }
+        .LParen => {
+            p.i += 1
+            let (cond, no_in) = (std.mem.replace(mut p.in_cond, false), std.mem.replace(mut p.no_in, false))
+            let e = p.expression()?
+            p.in_cond = cond
+            p.no_in = no_in
+            p.want(.RParen)?
+            // Parentheses matter in two places: before `**`, and to end an optional chain.
+            if p.tree.node(e).k is .Not | .Neg | .Plus | .BitNot | .Typeof | .Void | .Delete | .Await { p.tree.nodes[e.to_u64()].d = 1 }
+            if p.tree.node(e).k is .Object | .Array | .Assign {
+                p.tree.nodes[e.to_u64()].d |= N_PAREN
+                if p.k() is .Assign { fail p.unexpected() }
+            }
+            e
+        }
+        .LBrack => {
+            p.i += 1
+            let (cond, no_in) = (std.mem.replace(mut p.in_cond, false), std.mem.replace(mut p.no_in, false))
+            let items: Vec<u32> = []
+            let bits: u32 = 0
+            while !(p.k() is .RBrack) {
+                if p.eat(.Comma) {
+                    items.push(0)
+                    continue
+                }
+                let x = p.element()?
+                items.push(x)
+                if !p.eat(.Comma) { break }
+                if p.k() is .RBrack && p.tree.node(x).k is .Spread { bits = N_REST_COMMA }
+            }
+            p.in_cond = cond
+            p.no_in = no_in
+            p.want(.RBrack)?
+            let l = p.list(items)
+            p.add(.Array, t.pos, l, 0, 0, bits)
+        }
+        .LBrace => p.object()?
+        .Ident => p.primary_word(t)?
+        .At => {
+            p.decorator()?
+            0
+        }
+        _ => fail p.unexpected()
+    }
+}
+
+pub fn Parser.primary_word(mut p: Parser, t: Tok) -> u32 fails { SyntaxFault } {
+    if t.esc && reserved(t.v) { return p.error("Keyword must not contain escaped characters", t.pos)? }
+    p.i += 1
+    if !reserved(t.v) {
+        if t.v == A_ASYNC && !t.esc && p.is(A_FUNCTION) && !p.tok().nl {
+            p.i += 1
+            return p.function(true, t.pos, false)?
+        }
+        p.check_use(t.v, t.pos)?
+        p.mention(t.v, t.pos)
+        return p.add(.Ident, t.pos, t.v, 0, 0, 0)
+    }
+    let kind: Nk = if t.v == A_NULL { .Null } else if t.v == A_TRUE { .True } else if t.v == A_FALSE { .False } else if t.v == A_THIS {
+        p.mention(A_THIS, t.pos)
+        .This
+    } else if t.v == A_SUPER {
+        if !(p.k() is .LParen | .Dot | .LBrack) { return p.error("'super' keyword unexpected here", t.pos)? }
+        let host = p.host_kind()
+        if !(host is .DerivedCtor) && (p.k() is .LParen || !(host is .Method | .Ctor | .FieldInit)) { return p.error("'super' keyword unexpected here", t.pos)? }
+        p.mention(A_THIS, t.pos)
+        if p.k() is .LParen {
+            p.mention(A_SELF, t.pos)
+            p.mention(A_NEWT, t.pos)
+        } else {
+            p.mention(A_HOME, t.pos)
+        }
+        .Super
+    } else if t.v == A_FUNCTION {
+        return p.function(false, t.pos, false)?
+    } else if t.v == A_CLASS {
+        return p.class(t.pos, false)?
+    } else if t.v == A_IMPORT {
+        if p.eat(.Dot) {
+            if !(p.goal is .Module) { return p.error("Cannot use 'import.meta' outside a module", t.pos)? }
+            p.want_word(A_META)?
+            .ImportMeta
+        } else {
+            p.want(.LParen)?
+            let e = p.assign()?
+            let more: u32 = 0
+            if p.eat(.Comma) && !(p.k() is .RParen) {
+                more = p.assign()?
+                let _ = p.eat(.Comma)
+            }
+            p.want(.RParen)?
+            return p.add(.ImportCall, t.pos, e, more, 0, 0)
+        }
+    } else {
+        p.i -= 1
+        fail p.unexpected()
+    }
+    p.add(kind, t.pos, 0, 0, 0, 0)
+}
+
+pub fn Parser.object(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let start = p.pos()
+    p.i += 1
+    let (cond, no_in) = (std.mem.replace(mut p.in_cond, false), std.mem.replace(mut p.no_in, false))
+    let items: Vec<u32> = []
+    let (bits, protos) = (0u32, 0u32)
+    while !(p.k() is .RBrace) {
+        let pos = p.pos()
+        if p.eat(.Ellipsis) {
+            let e = p.assign()?
+            items.push(p.add(.Spread, pos, e, 0, 0, 0))
+            if !p.eat(.Comma) { break }
+            if p.k() is .RBrace { bits |= N_REST_COMMA }
+            continue
+        }
+        let accessor: u32 = 0
+        if p.modifier(A_GET) { accessor = PF_GET } else if p.modifier(A_SET) { accessor = PF_SET }
+        let is_async = p.is(A_ASYNC) && !p.ahead(1).nl && p.modifier(A_ASYNC)
+        let is_gen = p.eat(.Star)
+        let first = p.tok()
+        let (key, flags) = p.key()?
+        if flags == PF_PRIVATE { return p.error("Unexpected identifier '${p.atoms.names[key.to_u64()]}'", pos)? }
+        let plain = if flags == 0 { key } else { A_EMPTY }
+        if p.k() is .LParen || p.lt() {
+            let m = p.method(plain, .Method, is_async, is_gen, pos)?
+            let f = p.tree.node(m).a
+            if p.tree.funs[f.to_u64()].body == 0 { fail p.unexpected() }
+            p.check_accessor(f, accessor, pos)?
+            items.push(p.add(.Prop, pos, key, m, flags | accessor | PF_METHOD, 0))
+        } else if is_async || is_gen || accessor != 0 {
+            fail p.unexpected()
+        } else if p.eat(.Colon) {
+            let e = p.assign()?
+            if flags == 0 && key == A_DUNDER_PROTO {
+                protos += 1
+                if protos > 1 { bits |= N_TWO_PROTOS }
+            }
+            if flags == 0 && key != A_DUNDER_PROTO { p.name_value(e, key) }
+            items.push(p.add(.Prop, pos, key, e, flags, 0))
+        } else {
+            if !(first.k is .Ident) || reserved(first.v) { fail p.unexpected() }
+            p.check_use(key, pos)?
+            p.mention(key, pos)
+            let v = p.add(.Ident, pos, key, 0, 0, 0)
+            let more = PF_SHORT
+            if p.k() is .Assign {
+                p.tree.writes.push(p.pos())
+                p.i += 1
+                let init = p.assign()?
+                p.name_function(init, v)
+                v = p.add(.Assign, pos, 0, v, init, 0)
+                more |= PF_COVER
+            }
+            items.push(p.add(.Prop, pos, key, v, more, 0))
+        }
+        if !p.eat(.Comma) { break }
+    }
+    p.in_cond = cond
+    p.no_in = no_in
+    p.want(.RBrace)?
+    let l = p.list(items)
+    p.add(.Object, start, l, 0, 0, bits)
+}

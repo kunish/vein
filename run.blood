@@ -1,0 +1,592 @@
+/// Loads modules, links them, runs them and turns the event loop.
+namespace vein
+
+pub struct Runtime { pub vm: Vm, pub p: Prog, pub files: Map<str, u32>, pub given: Option<str>, pub fault: str }
+
+pub struct Broken { pub msg: str }
+
+/// One without a standard library, for looking at syntax alone.
+pub fn Runtime.checker() -> Runtime { Runtime { vm: Vm.new(Atoms.new()), p: Prog.new(), files: Map.new(), given: .None, fault: "" } }
+
+pub fn Runtime.new(args: Vec<str>) -> Runtime needs { Host } fails { Broken } {
+    let vm = Vm.new(Atoms.new())
+    vm.start = Host.clock()
+    vm.seed = new_seed(vm.start)
+    vm.args = args.clone()
+    vm.setup()
+    let r = Runtime { vm, p: Prog.new(), files: Map.new(), given: .None, fault: "" }
+    let f = r.add("vein:prelude", PRELUDE)?
+    r.vm.join_modules(mut r.p)?
+    if !r.start(f) { fail Broken { msg: r.report() } }
+    r.vm.flush()
+    r
+}
+
+/// Every bit of the time has to matter: two runs right after each other differ in a few low ones.
+@overflow(wrap)
+fn new_seed(clock: u64) -> u64 needs { Host } {
+    let x = (Host.wall() * 1000.0).to_u64() ^ clock << 20
+    x = (x + 0x9e3779b97f4a7c15) * 0xbf58476d1ce4e5b9
+    x = (x ^ x >> 27) * 0x94d049bb133111eb
+    x ^ x >> 31 | 1
+}
+
+/// Tells the library about this run: its arguments, its environment.
+fn Runtime.wake(mut r: Runtime) needs { Host } fails { Broken } {
+    let f = r.vm.helper(mut r.p, "wake")
+    let _ = try { r.vm.call(mut r.p, f, .Undef, [])? } catch { Thrown { .. } => fail Broken { msg: r.report() } }
+}
+
+/// The same, from the image in the program if there is one.
+pub fn Runtime.ready(args: Vec<str>) -> Runtime needs { Host } fails { Broken } {
+    let start = Host.clock()
+    match from_image() {
+        .Some(b) => {
+            let r = b.take()
+            r.vm.need_hub()
+            r.vm.start = start
+            r.vm.seed = new_seed(start)
+            r.vm.args = args.clone()
+            r.wake()?
+            r
+        }
+        .None => {
+            let r = Runtime.new(args)?
+            r.wake()?
+            r
+        }
+    }
+}
+
+/// Compiles a source into the program.
+fn Runtime.add(mut r: Runtime, path: str, src: str) -> u32 fails { Broken } {
+    let atoms = std.mem.replace(mut r.vm.h.atoms, Atoms.empty())
+    // Lines like #!/usr/bin/env are for the shell.
+    let text = src.clone()
+    let done = try {
+        let t = parse(std.bytes.of_str(text), How.module(path == "vein:prelude" || path.starts_with("node:")), move atoms, mut r.vm.h.atoms)?
+        compile(mut r.p, mut r.vm.h.atoms, move t, path, src.clone(), How.module(false))?
+    }
+    let f = match move done {
+        .Ok(f) => f
+        .Err(SyntaxFault { msg, pos }) => {
+            let (line, col) = locate(src, pos)
+            let from = pos.to_u64()
+            while from > 0 && src.byte(from - 1) != '\n' { from -= 1 }
+            let to = pos.to_u64()
+            while to < src.len() && src.byte(to) != '\n' { to += 1 }
+            let show = if to - from < 200 { "${src[from..to]}\n${std.text.repeat(" ", (col - 1).to_u64())}^\n" } else { "" }
+            r.fault = msg.clone()
+            fail Broken { msg: "$path:$line\n${show}\nSyntaxError: $msg\n    at $path:$line:$col" }
+        }
+    }
+    while r.vm.ic.len() < r.p.code.len() + 1 { r.vm.ic.push(Cache { shape: NONE, slot: 0, holder: NONE, epoch: 0 }) }
+    r.files.insert(path.clone(), f)
+    while r.vm.modules.len() <= f.to_u64() { r.vm.modules.push(Module.new()) }
+    f
+}
+
+fn directory(path: str) -> str {
+    let i = path.len()
+    while i != 0 && path.byte(i - 1) != '/' { i -= 1 }
+    if i <= 1 { "/" } else { path[0..i - 1].clone() }
+}
+
+/// Joins and tidies `.` and `..`.
+pub fn join_path(dir: str, rel: str) -> str {
+    let whole = if rel.starts_with("/") { rel.clone() } else { "$dir/$rel" }
+    let parts: Vec<str> = []
+    for s in std.text.split(whole, "/") {
+        if s == "" || s == "." { continue }
+        if s == ".." { let _ = parts.pop() ?? "" } else { parts.push(s.clone()) }
+    }
+    let out = ""
+    for s in parts {
+        out.push("/")
+        out.push(s)
+    }
+    if out == "" { "/" } else { out }
+}
+
+fn builtin(name: str) -> bool {
+    match name {
+        "fs" | "fs/promises" | "path" | "process" | "os" | "util" | "events" | "assert" | "assert/strict" | "url" | "buffer" | "test" | "perf_hooks" | "timers" | "timers/promises" => true
+        _ => false
+    }
+}
+
+/// Where a specifier leads: an absolute path, or `node:x`.
+fn Runtime.find(r: Runtime, spec: str, from: str) -> str needs { Host } fails { Broken } {
+    let _ = r
+    let bare = if spec.starts_with("node:") { spec[5..].clone() } else { spec.clone() }
+    if builtin(bare) { return "node:$bare" }
+    let base = if spec.starts_with("file://") { spec[7..].clone() } else if spec.starts_with("/") || spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." { join_path(directory(from), spec) } else {
+        return find_package(spec, directory(from)) ?? fail Broken { msg: "Cannot find package '$spec' imported from $from" }
+    }
+    find_file(base) ?? fail Broken { msg: "Cannot find module '$base' imported from $from" }
+}
+
+fn is_file(path: str) -> bool needs { Host } { try { !Host.stat(path)?.dir } catch { _ => false } }
+
+/// A path as written, with an extension added, `.js` read as `.ts`, or an index file.
+fn find_file(base: str) -> Option<str> needs { Host } {
+    if is_file(base) { return .Some(base.clone()) }
+    for (js, ts) in [(".js", ".ts"), (".mjs", ".mts"), (".cjs", ".cts"), (".jsx", ".tsx")] {
+        if base.ends_with(js) {
+            let q = "${base[0..base.len() - js.len()]}$ts"
+            if is_file(q) { return .Some(q) }
+        }
+    }
+    for x in [".ts", ".mts", ".tsx", ".js", ".mjs", ".json", "/index.ts", "/index.js", "/index.mjs"] { if is_file("$base$x") { return .Some("$base$x") } }
+    .None
+}
+
+/// Walks up through node_modules. Reads `exports`, `module` and `main` of package.json.
+fn find_package(spec: str, from: str) -> Option<str> needs { Host } {
+    let parts = std.text.split(spec, "/")
+    let n: u64 = if spec.starts_with("@") { 2 } else { 1 }
+    if parts.len() < n { return .None }
+    let (name, rest) = ("", "")
+    for i in 0..parts.len() { if i < n { name = if i == 0 { parts[i].clone() } else { "$name/${parts[i]}" } } else { rest = "$rest/${parts[i]}" } }
+    let dir = from.clone()
+    loop {
+        let home = if dir == "/" { "/node_modules/$name" } else { "$dir/node_modules/$name" }
+        let text = try { std.text.from_utf8_lossy(Host.read("$home/package.json")?) } catch { _ => "" }
+        if text != "" {
+            if rest != "" { if find_export(text, ".$rest") is .Some(e) { return find_file(join_path(home, e)) } else { return find_file("$home$rest") } }
+            if find_export(text, ".") is .Some(e) { return find_file(join_path(home, e)) }
+            for k in ["module", "main"] { if json_field(text, k) is .Some(e) { return find_file(join_path(home, e)) } }
+            return find_file("$home/index")
+        }
+        if dir == "/" { return .None }
+        dir = directory(dir)
+    }
+}
+
+/// Loads a file and everything it imports, returning its number.
+pub fn Runtime.load(mut r: Runtime, path: str) -> u32 needs { Host } fails { Broken } {
+    if r.files.lookup(path) is .Some(f) { return f }
+    let src = if r.given is .Some(code) && path.ends_with("/[eval].ts") { code.clone() } else if path.starts_with("node:") { node_module(path) ?? fail Broken { msg: "No such built-in module: $path" } } else { try { std.text.from_utf8_lossy(Host.read(path)?) } catch { HostError { code, msg } => fail Broken { msg: "$code: $msg, open '$path'" } } }
+    if path.ends_with(".json") { src = "export default $src" }
+    let f = r.add(path, src)?
+    for s in r.p.files[f.to_u64()].requests.clone() {
+        let to = r.find(asked_for(r.vm.h.atoms.names[s.to_u64()]), path)?
+        let t = r.load(to)?
+        r.vm.modules[f.to_u64()].targets.push((s, t))
+    }
+    f
+}
+
+/// Makes what the modules that were linked just now declare.
+fn Runtime.prepare(mut r: Runtime) needs { Host } fails { Broken } {
+    for f in 0..r.vm.modules.len() {
+        if r.vm.modules[f].state != 1 { continue }
+        let _ = try { r.vm.prepare_module(mut r.p, f.to_u32())? } catch { Thrown { .. } => fail Broken { msg: r.report() } }
+    }
+}
+
+/// Runs one module's own code. False when it threw; `exc` holds what.
+fn Runtime.start(mut r: Runtime, file: u32) -> bool needs { Host } {
+    let f = file.to_u64()
+    r.vm.modules[f].state = 2
+    let v = try { r.vm.run_module(mut r.p, file)? } catch {
+        Thrown { .. } => {
+            r.vm.modules[f].state = 4
+            r.vm.modules[f].error = r.vm.exc
+            return false
+        }
+    }
+    r.vm.modules[f].state = 3
+    if r.p.files[f].has_await && v is .Obj(q) { r.vm.modules[f].promise = q }
+    true
+}
+
+/// Runs a module after those it imports, each once. False when one failed, `exc` holding the error.
+fn Runtime.evaluate(mut r: Runtime, file: u32) -> bool needs { Host } fails { Broken } {
+    let f = file.to_u64()
+    if r.vm.modules[f].state == 4 {
+        r.vm.exc = r.vm.modules[f].error
+        return false
+    }
+    if r.vm.modules[f].state >= 2 { return true }
+    r.vm.modules[f].state = 2
+    for s in r.p.files[f].requests.clone() {
+        let t = r.vm.request(file, s)
+        if t != NONE && !r.evaluate(t)? {
+            r.vm.modules[f].state = 4
+            r.vm.modules[f].error = r.vm.exc
+            return false
+        }
+    }
+    if !r.start(file) { return false }
+    let q = r.vm.modules[f].promise
+    if q == NONE { return true }
+    // A module that awaits holds up whoever imported it.
+    if r.vm.h.objs[q.to_u64()].b == 0 { r.vm.h.objs[q.to_u64()].b = 1 }
+    while r.vm.h.objs[q.to_u64()].a == 0 && r.vm.exit is .None { if !r.turn(true)? && r.vm.exit is .None && r.vm.h.objs[q.to_u64()].a == 0 { return r.stuck() } }
+    if r.vm.exit is .Some(_) { return true }
+    if r.vm.h.objs[q.to_u64()].a == 2 {
+        r.vm.exc = r.vm.outcome(q)
+        r.vm.modules[f].state = 4
+        r.vm.modules[f].error = r.vm.exc
+        return false
+    }
+    true
+}
+
+/// Nothing left to do while a top-level await still waits: Node leaves with status 13.
+fn Runtime.stuck(mut r: Runtime) -> bool needs { Host } {
+    r.vm.flush()
+    Host.write(true, std.bytes.of_str("Warning: Detected unsettled top-level await\n"))
+    r.vm.exit = .Some(13)
+    true
+}
+
+/// One round of the event loop: jobs, imports, then the timers that are due. False when there is nothing to wait for.
+fn Runtime.turn(mut r: Runtime, _waiting: bool) -> bool needs { Host } fails { Broken } {
+    r.jobs(false)?
+    if r.vm.exit is .Some(_) { return false }
+    if r.vm.wanted.len() != 0 {
+        let list = std.mem.take(mut r.vm.wanted)
+        for (from, spec, q) in list { r.import_now(from, spec, q)? }
+        return true
+    }
+    if r.vm.swept != r.vm.h.collections {
+        r.vm.swept = r.vm.h.collections
+        let finish = r.vm.helper(mut r.p, "finish")
+        let done = try r.vm.call(mut r.p, finish, .Undef, [])
+        if done is .Err(_) && r.vm.exit is .None { r.raise("exception")? }
+        r.jobs(true)?
+        if r.vm.exit is .Some(_) { return false }
+    }
+    // Drop the dead before looking for the next.
+    let live: Vec<Timer> = []
+    let held = false
+    for t in r.vm.timers {
+        if t.live {
+            live.push(t)
+            if t.held { held = true }
+        }
+    }
+    r.vm.timers = move live
+    if !held { return false }
+    // The first time round, what was set for "at once" while the program loaded counts as due.
+    let (due, next) = (r.now() + if r.vm.turned { 0.0 } else { 1.0 }, std.f64.INFINITY)
+    r.vm.turned = true
+    for t in r.vm.timers { if t.due < next { next = t.due } }
+    if next > due {
+        r.vm.flush()
+        Host.sleep(next - due)
+        due = r.now()
+    }
+    // What is due by the clock comes first, then what was asked for "immediately", also by those.
+    if !r.fire(due, false)? { return false }
+    r.fire(due, true)?
+}
+
+fn Runtime.fire(mut r: Runtime, due: f64, soon: bool) -> bool needs { Host } fails { Broken } {
+    let batch: Vec<Timer> = []
+    for t in r.vm.timers { if t.live && t.due <= due && (t.due < 0.0) == soon { batch.push(t) } }
+    batch.sort_by(|a, b| if a.due != b.due { if a.due < b.due { .Less } else { .Greater } } else { a.seq.cmp(b.seq) })
+    for t in batch {
+        let at = NONE.to_u64()
+        for i in 0..r.vm.timers.len() { if r.vm.timers[i].id == t.id { at = i } }
+        if at == NONE.to_u64() || !r.vm.timers[at].live { continue }
+        if t.every == 0.0 { r.vm.timers[at].live = false } else {
+            r.vm.timers[at].due = r.now() + t.every
+            r.vm.timer_seq += 1
+            r.vm.timers[at].seq = r.vm.timer_seq
+        }
+        let mark = r.vm.pins.len()
+        r.vm.pins.push(t.f)
+        let done = try r.vm.call(mut r.p, t.f, .Undef, [])
+        r.vm.pins.truncate(mark)
+        if done is .Err(_) && r.vm.exit is .None { r.raise("exception")? }
+        if r.vm.exit is .None { r.jobs(true)? }
+        if r.vm.exit is .Some(_) { return false }
+    }
+    true
+}
+
+fn Runtime.now(r: Runtime) -> f64 needs { Host } { (Host.clock() - r.vm.start).to_f64() / 1000000.0 }
+
+/// Empties the job queue, then complains about rejections nobody took up. After a timer the ticks go first.
+fn Runtime.jobs(mut r: Runtime, timer: bool) needs { Host } fails { Broken } {
+    let first = timer
+    loop {
+        if !first {
+            let ok = try { r.vm.drain(mut r.p)? }
+            if ok is .Err(_) && r.vm.exit is .None { r.raise("exception")? }
+            if r.vm.exit is .Some(_) { return }
+            if ok is .Err(_) { continue }
+        }
+        first = false
+        if r.vm.ticks.len() == 0 {
+            if timer && r.vm.jobs.len() != 0 { continue }
+            break
+        }
+        let at: u64 = 0
+        while at < r.vm.ticks.len() {
+            let (f, l) = (r.vm.ticks[at], r.vm.ticks[at + 1])
+            at += 2
+            let args = if l is .Obj(o) { r.vm.h.rest[o.to_u64()].elems.clone() } else { [] }
+            let done = try r.vm.call(mut r.p, f, .Undef, args)
+            if r.vm.exit is .Some(_) { return }
+            if done is .Err(_) { r.raise("exception")? }
+        }
+        r.vm.ticks.clear()
+    }
+    let list = std.mem.take(mut r.vm.orphans)
+    for q in list {
+        if r.vm.h.objs[q.to_u64()].b != 0 { continue }
+        r.vm.exc = r.vm.outcome(q)
+        r.raise("rejection")?
+        if r.vm.exit is .Some(_) { return }
+    }
+}
+
+/// Hands an uncaught error to `process.on(...)`, and gives up when nobody listens.
+fn Runtime.raise(mut r: Runtime, kind: str) needs { Host } fails { Broken } {
+    let e = r.vm.exc
+    let f = r.vm.helper(mut r.p, "raise")
+    let k = r.vm.s(kind)
+    let done = try r.vm.call(mut r.p, f, .Undef, [e, k])
+    if r.vm.exit is .Some(_) { return }
+    if done is .Ok(v) && v is .Bool(yes) && yes { return }
+    if done is .Ok(_) { r.vm.exc = e }
+    fail Broken { msg: if kind == "rejection" { r.report_rejection() } else { r.report() } }
+}
+
+fn Runtime.import_now(mut r: Runtime, from: u32, spec: u32, q: u32) needs { Host } fails { Broken } {
+    r.vm.pins.push(.Obj(q))
+    let name = r.vm.h.atoms.names[spec.to_u64()].clone()
+    let ready = try {
+        let path = r.find(name, r.p.files[from.to_u64()].path)?
+        let f = r.load(path)?
+        r.vm.join_modules(mut r.p)?
+        r.prepare()?
+        f
+    }
+    match move ready {
+        .Ok(f) => if r.evaluate(f)? {
+            if r.vm.exit is .None {
+                let o = r.vm.namespace_of(mut r.p, f)
+                r.vm.resolve(mut r.p, q, .Obj(o))
+            }
+        } else {
+            let e = r.vm.exc
+            r.vm.reject(mut r.p, q, e)
+        }
+        .Err(Broken { msg }) => if r.fault != "" || r.vm.fault != "" {
+            let why = if r.fault != "" { std.mem.take(mut r.fault) } else { std.mem.take(mut r.vm.fault) }
+            let e = r.vm.new_error(mut r.p, r.vm.protos[P_SYNTAX_ERROR], why)
+            r.vm.reject(mut r.p, q, .Obj(e))
+        } else {
+            let e = r.vm.new_error(mut r.p, r.vm.protos[P_ERROR], msg)
+            let key = r.vm.h.atoms.intern("code")
+            let code = r.vm.s("ERR_MODULE_NOT_FOUND")
+            r.vm.h.put(e, key, code, P_ALL)
+            r.vm.reject(mut r.p, q, .Obj(e))
+        }
+    }
+    let _ = r.vm.pins.pop() ?? .Undef
+}
+
+/// Runs a program from its first file until nothing is left to do. Gives the exit status.
+pub fn Runtime.main(mut r: Runtime, path: str) -> i32 needs { Host } {
+    let done = try {
+        let f = r.load(path)?
+        r.vm.join_modules(mut r.p)?
+        r.prepare()?
+        r.vm.main = f.to_u64()
+        if !r.evaluate(f)? { if r.vm.exit is .None { fail Broken { msg: r.report() } } }
+        while r.vm.exit is .None && r.turn(false)? {}
+        true
+    }
+    let code: i32 = 0
+    if done is .Err(Broken { msg }) {
+        r.vm.flush()
+        Host.write(true, std.bytes.of_str("$msg\n\nvein ${VERSION}\n"))
+        code = 1
+        r.vm.exit = .None
+    }
+    // process.on('exit') and process.exitCode live in the prelude.
+    let status = r.vm.helper(mut r.p, "atExit")
+    let want: Value = if r.vm.exit is .Some(c) { .Num(c.to_f64()) } else if code != 0 { .Num(code.to_f64()) } else { .Undef }
+    let was = r.vm.exit
+    r.vm.exit = .None
+    let v = try { r.vm.call(mut r.p, status, .Undef, [want])? } catch { _ => want }
+    if r.vm.exit is .Some(c) { v = .Num(c.to_f64()) }
+    let _ = was
+    r.vm.flush()
+    if v is .Num(x) { to_int32(x) } else { code }
+}
+
+/// Runs as Node: hands over to `boot/main.js`, which has the event loop and leaves by `%exit`.
+pub fn run_node(args: Vec<str>, home: str, worker: u64) -> i32 needs { Host } { run_node_with(args, home, worker, 0, 0) }
+
+/// A machine that is to become Node.
+fn node_machine(args: Vec<str>, worker: u64) -> Runtime needs { Host } {
+    let vm = Vm.new(Atoms.new())
+    vm.start = Host.clock()
+    vm.seed = new_seed(vm.start)
+    vm.args = args.clone()
+    vm.setup()
+    vm.worker = worker
+    vm.plain = true
+    if worker != 0 {
+        vm.hub = Host.peek(worker + W_HUB, 8)
+        vm.h.limit = 0
+        vm.due = Due { on: true, at: 0, signal: false, depth: 0, hit: 0, limit: 64000000, spins: 0 }
+    }
+    Runtime { vm, p: Prog.new(), files: Map.new(), given: .None, fault: "" }
+}
+
+/// Starts Node's library, whose program then runs to its end; with `picture`, only as far as every program is alike.
+fn Runtime.begin(mut r: Runtime, home: str, picture: bool) needs { Host } fails { Broken } {
+    let f = r.add("vein:prelude", PRELUDE[0..CORE_LEN])?
+    r.vm.join_modules(mut r.p)?
+    if !r.start(f) { fail Broken { msg: r.report() } }
+    r.vm.main = 1
+    let path = "$home/boot/main.js"
+    let src = try { std.text.from_utf8_lossy(r.vm.first_file(path)?) } catch { HostError { msg, .. } => fail Broken { msg: "$path: $msg" } }
+    let how = How { goal: .Body, trusted: true, params: [r.vm.h.atoms.intern("home"), r.vm.h.atoms.intern("picture")], site: .None, look: false, plain: false, natives: false, strict: false, open: false }
+    let main = try { r.vm.add_source(mut r.p, src, "node:boot/main", how, 0, 0)? } catch { Thrown { .. } => fail Broken { msg: r.report() } }
+    let f2 = r.vm.file_function(r.p, main)
+    let arg = r.vm.s(home)
+    let _ = try { r.vm.call(mut r.p, f2, .Undef, [arg, .Bool(picture)])? } catch { Thrown { .. } => if r.vm.exit is .None || picture { fail Broken { msg: r.report() } } else { Value.Undef } }
+}
+
+/// The same in another program, see `node` in `main.blood`.
+pub fn run_node_with(args: Vec<str>, home: str, worker: u64, lies: u64, job: u64) -> i32 needs { Host } {
+    let start = Host.clock()
+    let pictured = false
+    let r = if worker == 0 && lies == 0 && job == 0 && from_image() is .Some(b) {
+        pictured = true
+        let r = b.take()
+        r.vm.start = start
+        r.vm.seed = new_seed(start)
+        // C functions out of the library's own directory lie where that is now.
+        let was = directory(directory(r.vm.args[0]))
+        if was != home {
+            for i in 0..r.vm.syms.len() { if r.vm.syms[i].0.starts_with(was) { r.vm.syms[i].0 = "$home${r.vm.syms[i].0[was.len()..]}" } }
+        }
+        r.vm.args = args.clone()
+        // What lies in the picture was no work this time.
+        r.vm.h.limit = std.num.min(r.vm.h.limit, r.vm.h.debt + 12000000)
+        r
+    } else { node_machine(args, worker) }
+    if worker == 0 { r.vm.need_hub() }
+    if lies != 0 || job != 0 {
+        Host.poke(r.vm.hub + HUB_JOB, 8, job)
+        Host.poke(r.vm.hub + HUB_HOME, 8, lies)
+    }
+    let done = try {
+        if pictured {
+            let revive = r.vm.helper(mut r.p, "revive")
+            let arg = r.vm.s(home)
+            let v = try { r.vm.call(mut r.p, revive, .Undef, [arg])? } catch { Thrown { .. } => if r.vm.exit is .None { fail Broken { msg: r.report() } } else { Value.Undef } }
+            // What it was asked for has to be known from the beginning.
+            if v is .Bool(false) {
+                r = node_machine(args, 0)
+                r.vm.need_hub()
+                r.begin(home, false)?
+            }
+        } else { r.begin(home, false)? }
+        if r.vm.becoming != "" {
+            let file = r.vm.becoming.clone()
+            r.vm.flush()
+            let next = Vm.new(Atoms.empty())
+            next.start = r.vm.start
+            next.seed = r.vm.seed
+            next.args = args.clone()
+            let all = try { Host.read(file)? } catch { HostError { msg, .. } => fail Broken { msg: "$file: $msg" } }
+            let (from, n) = r.vm.part
+            if n != 0 {
+                all.drop_front(from)
+                all.truncate(n)
+            }
+            let q = restore(move all, mut next) ?? fail Broken { msg: "$file is not a snapshot" }
+            next.seed = r.vm.seed
+            next.need_hub()
+            Host.poke(next.hub + HUB_JOB, 8, job)
+            Host.poke(next.hub + HUB_HOME, 8, lies)
+            r.vm.jit_free()
+            r = Runtime { vm: next, p: move q, files: Map.new(), given: .None, fault: "" }
+            let revive = r.vm.helper(mut r.p, "revive")
+            let _ = try { r.vm.call(mut r.p, revive, .Undef, [])? } catch { Thrown { .. } => if r.vm.exit is .None { fail Broken { msg: r.report() } } else { Value.Undef } }
+        }
+        if r.vm.saving != "" && (r.vm.exit ?? 0) == 0 {
+            r.vm.flush()
+            let (file, about, source) = (r.vm.saving.clone(), r.vm.about.clone(), r.vm.source)
+            r.vm.saving = ""
+            r.vm.about = ""
+            let b = save(mut r.vm, mut r.p, about)
+            if source { b = as_source(b) }
+            try { Host.save(file, b, r.vm.append)? } catch {
+                HostError { .. } => {
+                    Host.write(true, std.bytes.of_str("Cannot open $file for writing a snapshot.\n"))
+                    r.vm.exit = .Some(14)
+                }
+            }
+        }
+        true
+    }
+    if worker != 0 {
+        // Whatever way it ended, what it had open is closed and the workers it started are stopped.
+        let code = if r.vm.exit is .Some(c) { c } else { 1 }
+        // What went wrong before its program began is the business of the one who started it.
+        if done is .Err(_) && r.vm.exit is .None && Host.peek(worker, 4) == 0 { Host.poke(worker + W_WHY, 4, 2) }
+        Host.poke(worker + W_CODE, 4, code.to_u32().to_u64())
+        r.vm.exit = .None
+        r.vm.jobs = []
+        r.vm.job_at = 0
+        r.vm.cap = 0
+        r.vm.worker = 0
+        r.vm.held = false
+        let over = r.vm.helper(mut r.p, "over")
+        if over is .Obj(_) { let _ = try { r.vm.call(mut r.p, over, .Undef, [])? } catch { Thrown { .. } => Value.Undef } }
+        r.vm.exit = .Some(code)
+    }
+    r.vm.flush()
+    let code = r.vm.exit ?? 0
+    if r.vm.exit is .None && done is .Err(Broken { msg }) {
+        Host.write(true, std.bytes.of_str("$msg\n"))
+        code = 7
+    }
+    // The process gives its memory back as a whole. Blood does it after the last use, so there is one more.
+    if worker == 0 && lies == 0 && job == 0 { let _ = Host.ccall(Host.symbol("", "exit"), [(code & 255).to_u64()]) }
+    r.vm.jit_free()
+    code
+}
+
+pub const VERSION: str = "0.1.0"
+
+/// The uncaught error in `exc`, laid out as Node does.
+fn Runtime.report(mut r: Runtime) -> str needs { Host } {
+    let v = r.vm.exc
+    let shown = r.show(v)
+    let is_error = v is .Obj(o) && r.vm.h.objs[o.to_u64()].kind is .Error
+    if is_error { return shown }
+    "Uncaught:\n$shown\n(Use `node --trace-uncaught ...` to show where the exception was thrown)"
+}
+
+fn Runtime.report_rejection(mut r: Runtime) -> str needs { Host } {
+    let v = r.vm.exc
+    if v is .Obj(o) && r.vm.h.objs[o.to_u64()].kind is .Error { return r.report() }
+    "[UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"${r.show(v)}\".] {\n  code: 'ERR_UNHANDLED_REJECTION'\n}"
+}
+
+/// A value as console.log would print it, falling back on plain text while the prelude is not there.
+fn Runtime.show(mut r: Runtime, v: Value) -> str needs { Host } {
+    let f = r.vm.helper(mut r.p, "inspect")
+    if r.vm.callable(f) {
+        let s = try { r.vm.call(mut r.p, f, .Undef, [v])? } catch { _ => .Undef }
+        if s is .Str(t) { return r.vm.h.text(t) }
+    }
+    if v is .Obj(_) {
+        let s = r.vm.get(mut r.p, v, A_STACK) ?? .Undef
+        if s is .Str(t) && r.vm.h.str_len(t) != 0 { return r.vm.h.text(t) }
+    }
+    r.vm.to_text(mut r.p, v) ?? "error"
+}

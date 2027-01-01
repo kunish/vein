@@ -1,0 +1,832 @@
+/// WebAssembly beside JavaScript: memories, tables, instances, and calls both ways.
+namespace vein
+
+/// `fns` are the JavaScript functions behind functions and the ones made for functions to be seen as, by address;
+/// `refs` what `externref`s stand for; `bufs` the ArrayBuffer each memory was last given out as.
+pub struct WStore {
+    pub state: u64
+    /// Where the next call from outside can have its frame.
+    pub top: u64
+    pub mods: Vec<WModule>
+    /// The code of each module's functions, 0 while not made: address and slots.
+    pub ready: Vec<Vec<(u64, u32, u32)>>
+    pub sigs: Vec<WSig>
+    pub fns: Map<u64, Value>
+    pub refs: Vec<Value>
+    pub bufs: Map<u64, u32>
+    /// Lengths and bytes of the segments of each instance; dropped ones are empty.
+    pub datas: Vec<Vec<(u64, u64)>>
+    pub elems: Vec<Vec<Vec<u64>>>
+    pub mod_of: Vec<u64>
+    pub seq: u64
+    /// Where the runs further out stand, each as instruction and record: for stack traces. `fun` is the function that enters.
+    pub saved: Vec<(u64, u64)>
+    pub fun: u32
+    pub urls: Map<u64, str>
+    pub key: Value
+}
+
+pub fn WStore.new() -> WStore { WStore { state: 0, top: 0, mods: [], ready: [], sigs: [], fns: Map.new(), refs: [], bufs: Map.new(), datas: [], elems: [], mod_of: [], seq: 0, saved: [], fun: NONE, urls: Map.new(), key: .Undef } }
+
+const STACK: u64 = 0x80_0000
+const RECORDS: u64 = 0x20_0000
+
+fn c0(name: str, a: Vec<u64>) -> u64 needs { Host } {
+    let (r, _) = Host.ccall(Host.symbol("", name), a)
+    r
+}
+
+fn cells(n: u64) -> u64 needs { Host } { c0("calloc", [n + 1, 8]) }
+
+fn Vm.wasm_begin(mut vm: Vm) needs { Host } {
+    if vm.wasm.state != 0 { return }
+    let s = cells(10)
+    let stack = c0("mmap", [0, STACK + RECORDS, 3, 0x4022, NO_LIMIT, 0])
+    Host.poke(s + 24, 8, stack + STACK)
+    Host.poke(s + 32, 8, stack + STACK + RECORDS - 64)
+    Host.poke(s + 40, 8, stack + STACK)
+    vm.wasm.state = s
+    vm.wasm.top = stack
+}
+
+/// The number all equal signatures share.
+fn Vm.wasm_sig(mut vm: Vm, g: WSig) -> u64 {
+    for i in 0..vm.wasm.sigs.len() { if vm.wasm.sigs[i] == g { return i } }
+    vm.wasm.sigs.push(g.clone())
+    vm.wasm.sigs.len() - 1
+}
+
+/// An error of kind 0 CompileError, 1 LinkError, 2 RuntimeError.
+fn Vm.wasm_error(mut vm: Vm, mut p: Prog, kind: u32, msg: str) -> Thrown needs { Host } fails { Thrown } {
+    let f = vm.helper(mut p, "wasmError")
+    let s = vm.s(msg)
+    let e = vm.call(mut p, f, .Undef, [.Num(kind.to_f64()), s])?
+    if kind == 2 && e is .Obj(o) { vm.wasm_stack(o) }
+    vm.throw(e)
+}
+
+const TRAPS: [str; 10] = ["unreachable", "memory access out of bounds", "divide by zero", "divide result unrepresentable", "remainder by zero", "float unrepresentable in integer range", "table index is out of bounds", "null function or function signature mismatch", "", "operation does not support unaligned accesses"]
+
+fn Vm.to_wasm(mut vm: Vm, mut p: Prog, v: Value, t: u8) -> u64 needs { Host } fails { Thrown } {
+    match t {
+        0x7f => return to_int32(if v is .Num(x) { x } else { vm.to_num(mut p, v)? }).to_u32().to_u64()
+        0x7e => return vm.to_big(mut p, v)?.to_u64()
+        0x7d => return (if v is .Num(x) { x } else { vm.to_num(mut p, v)? }).to_f32().to_bits().to_u64()
+        0x7c => return (if v is .Num(x) { x } else { vm.to_num(mut p, v)? }).to_bits()
+        0x70 => {
+            if v is .Null { return 0 }
+            let f = vm.helper(mut p, "wasmAt")
+            let r = vm.call(mut p, f, .Undef, [v])?
+            if r is .Num(at) { return at.to_u64() }
+            fail vm.type_error(mut p, "type incompatibility when transforming from/to JS")
+        }
+        0x6f => {
+            if v is .Null { return 0 }
+            let n = vm.wasm.refs.len()
+            if n != 0 && vm.wasm.refs[n - 1] == v { return n }
+            vm.wasm.refs.push(v)
+            return n + 1
+        }
+        _ => fail vm.type_error(mut p, "type incompatibility when transforming from/to JS")
+    }
+}
+
+fn Vm.from_wasm(mut vm: Vm, mut p: Prog, x: u64, t: u8) -> Value needs { Host } fails { Thrown } {
+    match t {
+        0x7f => .Num(x.to_u32().to_i32().to_f64())
+        0x7e => vm.big(Big.from_i64(x.to_i64()))
+        0x7d => .Num(std.f32.from_bits(x.to_u32()).to_f64())
+        0x7c => .Num(std.f64.from_bits(x))
+        0x70 => if x == 0 { .Null } else { vm.wasm_seen(mut p, x)? }
+        0x6f => if x == 0 { .Null } else { vm.wasm.refs[x - 1] }
+        _ => fail vm.type_error(mut p, "type incompatibility when transforming from/to JS")
+    }
+}
+
+/// The JavaScript function that stands for the function at an address.
+fn Vm.wasm_seen(mut vm: Vm, mut p: Prog, f: u64) -> Value needs { Host } fails { Thrown } {
+    let key = f | 1
+    let had = vm.wasm.fns.get(key) ?? .Undef
+    if had is .Obj(_) { return had }
+    let make = vm.helper(mut p, "wasmFn")
+    let v = vm.call(mut p, make, .Undef, [.Num(f.to_f64()), .Num(Host.peek(f + 72, 8).to_f64()), .Num(Host.peek(f + 32, 8).to_f64())])?
+    vm.wasm.fns.insert(key, v)
+    v
+}
+
+/// Makes the code of a function that has none yet.
+fn Vm.wasm_ready(mut vm: Vm, mut p: Prog, f: u64) needs { Host } fails { Thrown } {
+    let m = vm.wasm.mod_of[Host.peek(Host.peek(f + 56, 8) + 40, 8)]
+    let k = Host.peek(f + 72, 8) - vm.wasm.mods[m].outside
+    if vm.wasm.ready[m][k].0 == 0 {
+        let code = match try wasm_compile(vm.wasm.mods[m], k) {
+            .Ok(c) => c
+            .Err(e) => fail vm.wasm_error(mut p, 0, "Compiling function #${Host.peek(f + 72, 8)} failed: ${e.msg} @+${e.at}")?
+        }
+        vm.wasm.ready[m][k] = (Host.code(code.ins), code.slots, code.locals)
+    }
+    let (at, slots, locals) = vm.wasm.ready[m][k]
+    Host.poke(f + 24, 8, slots.to_u64())
+    Host.poke(f + 40, 8, locals.to_u64())
+    Host.poke(f + 16, 8, at)
+}
+
+/// Calls a JavaScript function for the program: its arguments and results are at `at`.
+fn Vm.wasm_out(mut vm: Vm, mut p: Prog, f: u64, at: u64) needs { Host } fails { Thrown } {
+    let g = vm.wasm.sigs[Host.peek(f + 8, 8)].clone()
+    let args: Vec<Value> = []
+    for k in 0..g.params.len() { args.push(vm.from_wasm(mut p, Host.peek(at + k * 8, 8), g.params[k])?) }
+    let js = vm.wasm.fns.get(f) ?? .Undef
+    let r = vm.call(mut p, js, .Undef, args)?
+    if g.results.len() == 1 { return Host.poke(at, 8, vm.to_wasm(mut p, r, g.results[0])?) }
+    if g.results.len() > 1 {
+        let many = vm.helper(mut p, "wasmMany")
+        let l = vm.call(mut p, many, .Undef, [r, .Num(g.results.len().to_f64())])?
+        let vals: Vec<Value> = if l is .Obj(o) { vm.list_of(mut p, o)? } else { [] }
+        let raw: Vec<u64> = []
+        for k in 0..g.results.len() { raw.push(vm.to_wasm(mut p, vals[k], g.results[k])?) }
+        for k in 0..raw.len() { Host.poke(at + k * 8, 8, raw[k]) }
+    }
+}
+
+/// Runs the function at `f`; gives its results.
+fn Vm.wasm_call(mut vm: Vm, mut p: Prog, f: u64, args: Vec<u64>) -> Vec<u64> needs { Host } fails { Thrown } {
+    vm.wasm_begin()
+    let s = vm.wasm.state
+    let at = vm.wasm.top
+    let results = Host.peek(f + 48, 8)
+    if at + (args.len() + results + 64) * 8 > Host.peek(s + 40, 8) { fail vm.range_error(mut p, "Maximum call stack size exceeded") }
+    for k in 0..args.len() { Host.poke(at + k * 8, 8, args[k]) }
+    let was: Vec<u64> = [Host.peek(s, 8), Host.peek(s + 8, 8), Host.peek(s + 16, 8), Host.peek(s + 24, 8)]
+    let r = if Host.peek(f, 8) != 0 {
+        vm.wasm.top = at + (std.num.max(args.len(), results) + 1) * 8
+        try vm.wasm_out(mut p, f, at)
+    } else {
+        vm.wasm.saved.push((was[0], was[3]))
+        let r = try vm.wasm_go(mut p, f, at)
+        let _ = vm.wasm.saved.pop() ?? (0, 0)
+        r
+    }
+    vm.wasm.top = at
+    for k in 0..4 { Host.poke(s + k * 8, 8, was[k]) }
+    r?
+    let out: Vec<u64> = []
+    for k in 0..results { out.push(Host.peek(at + k * 8, 8)) }
+    out
+}
+
+fn Vm.wasm_go(mut vm: Vm, mut p: Prog, f: u64, at: u64) needs { Host } fails { Thrown } {
+    let s = vm.wasm.state
+    if Host.peek(f + 16, 8) == 0 { vm.wasm_ready(mut p, f)? }
+    if at + Host.peek(f + 24, 8) * 8 > Host.peek(s + 40, 8) { fail vm.range_error(mut p, "Maximum call stack size exceeded") }
+    let csp = Host.peek(s + 24, 8)
+    Host.poke(csp, 8, 0)
+    Host.poke(csp + 24, 8, f)
+    Host.poke(s + 24, 8, csp + 32)
+    for k in Host.peek(f + 32, 8)..Host.peek(f + 40, 8) { Host.poke(at + k * 8, 8, 0) }
+    Host.poke(s, 8, Host.peek(f + 16, 8))
+    Host.poke(s + 8, 8, at)
+    Host.poke(s + 16, 8, Host.peek(f + 56, 8))
+    while true {
+        match Host.wasm(s) {
+            0 => return
+            1 => {
+                let g = Host.peek(s + 56, 8)
+                let there = Host.peek(s + 64, 8)
+                vm.wasm.top = there + (std.num.max(Host.peek(g + 32, 8), Host.peek(g + 48, 8)) + 1) * 8
+                vm.wasm_out(mut p, g, there)?
+            }
+            2 => vm.wasm_ready(mut p, Host.peek(s + 56, 8))?
+            3 => if vm.due.on { vm.pause(mut p)? }
+            4 => {
+                let k = Host.peek(s + 56, 8)
+                if k == 8 { fail vm.range_error(mut p, "Maximum call stack size exceeded") }
+                fail vm.wasm_error(mut p, 2, TRAPS[k])?
+            }
+            _ => vm.wasm_rare(mut p, Host.peek(s + 56, 8))?
+        }
+    }
+}
+
+fn Vm.wasm_rare(mut vm: Vm, mut p: Prog, pc: u64) needs { Host } fails { Thrown } {
+    let s = vm.wasm.state
+    let op = Host.peek(pc, 4).to_u32()
+    let at = Host.peek(s + 8, 8) + Host.peek(pc + 4, 4) * 8
+    let (x, y) = (Host.peek(pc + 8, 4), Host.peek(pc + 12, 4))
+    let inst = Host.peek(s + 16, 8)
+    let mem = Host.peek(inst, 8)
+    let size = if mem == 0 { 0 } else { Host.peek(mem, 8) }
+    if op == X_MGROW {
+        let n = Host.peek(Host.peek(s + 8, 8) + x * 8, 8) & 0xffff_ffff
+        return Host.poke(at, 8, vm.wasm_grow(mem, n))
+    }
+    if op >= X_ATOMIC { return vm.wasm_atomic(mut p, op - X_ATOMIC, at, y, mem)? }
+    let (a, b, n) = (Host.peek(at, 8) & 0xffff_ffff, Host.peek(at + 8, 8) & 0xffff_ffff, Host.peek(at + 16, 8) & 0xffff_ffff)
+    let id = Host.peek(inst + 40, 8)
+    match op - X_MISC {
+        8 => {
+            let (from, len) = vm.wasm.datas[id][x]
+            if b + n > len || a + n > size { fail vm.wasm_error(mut p, 2, TRAPS[1])? }
+            let m = vm.wasm.mod_of[id]
+            Host.put(mem + FAR_HEAD + a, vm.wasm.mods[m].bytes[from + b..from + b + n])
+        }
+        9 => vm.wasm.datas[id][x] = (0, 0)
+        10 => {
+            if a + n > size || b + n > size { fail vm.wasm_error(mut p, 2, TRAPS[1])? }
+            let _ = c0("memmove", [mem + FAR_HEAD + a, mem + FAR_HEAD + b, n])
+        }
+        11 => {
+            if a + n > size { fail vm.wasm_error(mut p, 2, TRAPS[1])? }
+            let _ = c0("memset", [mem + FAR_HEAD + a, b & 255, n])
+        }
+        12 => {
+            let t = Host.peek(Host.peek(inst + 24, 8) + y * 8, 8)
+            if b + n > vm.wasm.elems[id][x].len() || a + n > Host.peek(t + 8, 8) { fail vm.wasm_error(mut p, 2, TRAPS[6])? }
+            for k in 0..n { Host.poke(Host.peek(t, 8) + (a + k) * 8, 8, vm.wasm.elems[id][x][b + k]) }
+        }
+        13 => vm.wasm.elems[id][x] = []
+        14 => {
+            let to = Host.peek(Host.peek(inst + 24, 8) + x * 8, 8)
+            let from = Host.peek(Host.peek(inst + 24, 8) + y * 8, 8)
+            if a + n > Host.peek(to + 8, 8) || b + n > Host.peek(from + 8, 8) { fail vm.wasm_error(mut p, 2, TRAPS[6])? }
+            let _ = c0("memmove", [Host.peek(to, 8) + a * 8, Host.peek(from, 8) + b * 8, n * 8])
+        }
+        15 => {
+            let t = Host.peek(Host.peek(inst + 24, 8) + x * 8, 8)
+            Host.poke(at, 8, wasm_table_grow(t, b, Host.peek(at, 8)))
+        }
+        _ => {
+            let t = Host.peek(Host.peek(inst + 24, 8) + x * 8, 8)
+            if a + n > Host.peek(t + 8, 8) { fail vm.wasm_error(mut p, 2, TRAPS[6])? }
+            for k in 0..n { Host.poke(Host.peek(t, 8) + (a + k) * 8, 8, Host.peek(at + 8, 8)) }
+        }
+    }
+}
+
+/// Changes to memory that threads must see as one, done with the lock all threads know.
+fn Vm.wasm_atomic(mut vm: Vm, mut p: Prog, k: u32, at: u64, offset: u64, mem: u64) needs { Host } fails { Thrown } {
+    let ea = (Host.peek(at, 8) & 0xffff_ffff) + offset
+    let (kind, width) = if k < 3 { (k, if k == 2 { 8u32 } else { 4 }) } else {
+        ((k - 0x10) / 7 + 3, match (k - 0x10) % 7 {
+            0 | 6 => 4u32
+            1 => 8
+            2 | 4 => 1
+            _ => 2
+        })
+    }
+    if ea % width.to_u64() != 0 { fail vm.wasm_error(mut p, 2, TRAPS[9])? }
+    if ea + width.to_u64() > Host.peek(mem, 8) { fail vm.wasm_error(mut p, 2, TRAPS[1])? }
+    let there = mem + FAR_HEAD + ea
+    if kind < 3 {
+        let f = vm.helper(mut p, "wasmWait")
+        let r = vm.call(mut p, f, .Undef, [.Num(kind.to_f64()), .Num(there.to_f64()), .Num(Host.peek(at + 8, 8).to_f64()), .Num(Host.peek(at + 16, 8).to_i64().to_f64())])?
+        return Host.poke(at, 8, vm.to_num(mut p, r)?.to_u64())
+    }
+    let (x, y) = (Host.peek(at + 8, 8), Host.peek(at + 16, 8))
+    let mask = if width == 8 { NO_LIMIT } else { (1u64 << (width * 8).to_u64()) - 1 }
+    vm.lock(true)
+    let was = Host.peek(there, width)
+    let now = match kind {
+        3 => was
+        4 => x
+        5 => std.u64.wrapping_add(was, x)
+        6 => std.u64.wrapping_sub(was, x)
+        7 => was & x
+        8 => was | x
+        9 => was ^ x
+        10 => x
+        _ => if was == x & mask { y } else { was }
+    }
+    if kind != 3 { Host.poke(there, width, now & mask) }
+    vm.lock(false)
+    if kind != 4 { Host.poke(at, 8, was) }
+}
+
+/// A memory of `min` pages that can have `max`: address space for all of it, whose first part can be used.
+fn wasm_memory(min: u64, max: u64, shared: bool) -> u64 needs { Host } {
+    let most = std.num.min(max, 65536)
+    let at = c0("mmap", [0, 4096 + most * 65536, 0, 0x4022, NO_LIMIT, 0])
+    if at == NO_LIMIT { return 0 }
+    if c0("mprotect", [at, 4096 + min * 65536, 3]) != 0 { return 0 }
+    Host.poke(at, 8, min * 65536)
+    Host.poke(at + 8, 8, 1 << 40)
+    Host.poke(at + 16, 8, most << 1 | if shared { 1 } else { 0 })
+    at
+}
+
+/// How many pages there were, or all ones.
+fn Vm.wasm_grow(mut vm: Vm, mem: u64, n: u64) -> u64 needs { Host } {
+    let shared = Host.peek(mem + 16, 8) & 1 == 1
+    if shared { vm.lock(true) }
+    let had = Host.peek(mem, 8) / 65536
+    let ok = had + n <= Host.peek(mem + 16, 8) >> 1 && (n == 0 || c0("mprotect", [mem, 4096 + (had + n) * 65536, 3]) == 0)
+    if ok { Host.poke(mem, 8, (had + n) * 65536) }
+    if shared { vm.lock(false) }
+    if !ok { return 0xffff_ffff }
+    if !shared { vm.wasm_forget(mem) }
+    had
+}
+
+/// The buffer a memory was given out as has nothing any more.
+fn Vm.wasm_forget(mut vm: Vm, mem: u64) {
+    let o = vm.wasm.bufs.get(mem) ?? NONE
+    if o != NONE {
+        let k = vm.h.objs[o.to_u64()].a.to_u64()
+        vm.h.far[k] = 0
+        vm.h.buffers[k] = []
+        vm.h.objs[o.to_u64()].b = 2
+        for i in 0..vm.h.objs.len() {
+            if vm.h.objs[i].kind is .Typed | .View && vm.h.rest[i].elems.len() != 0 && vm.h.rest[i].elems[0] == Value.Obj(o) {
+                vm.h.rest[i].num = 0.0
+                vm.h.start_at(i, 0)
+            }
+        }
+        let _ = vm.wasm.bufs.remove(mem)
+    }
+}
+
+fn wasm_table(min: u64, max: u64) -> u64 needs { Host } {
+    let t = cells(3)
+    Host.poke(t, 8, cells(min))
+    Host.poke(t + 8, 8, min)
+    Host.poke(t + 16, 8, std.num.min(max, 10000000))
+    t
+}
+
+fn wasm_table_grow(t: u64, n: u64, v: u64) -> u64 needs { Host } {
+    let had = Host.peek(t + 8, 8)
+    if had + n > Host.peek(t + 16, 8) { return 0xffff_ffff }
+    let at = c0("realloc", [Host.peek(t, 8), (had + n + 1) * 8])
+    for k in had..had + n { Host.poke(at + k * 8, 8, v) }
+    Host.poke(t, 8, at)
+    Host.poke(t + 8, 8, had + n)
+    had
+}
+
+fn Vm.big(mut vm: Vm, move b: Big) -> Value { vm.h.big(move b) }
+
+fn Vm.wasm_types(mut vm: Vm, l: Vec<u8>) -> Value {
+    let out: Vec<Value> = []
+    for t in l { out.push(.Num(t.to_f64())) }
+    vm.array(move out)
+}
+
+/// `%wasmModule(bytes)`: its number, or `[message, position]` when something is wrong with it.
+fn n_X_wasmModule(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (buf, from, len) = vm.bytes_of(mut p, vm.arg(a, 0))?
+    let bytes = vm.h.bytes(buf, from, from + len)
+    let m = match try read_wasm(move bytes) {
+        .Ok(m) => m
+        .Err(e) => {
+            let s = vm.s(e.msg)
+            return vm.array([s, .Num(e.at.to_f64())])
+        }
+    }
+    let ready: Vec<(u64, u32, u32)> = []
+    // Large ones are checked function by function as they are needed.
+    let all = m.bytes.len() < 1000000
+    for k in 0..m.codes.len() {
+        if !all {
+            ready.push((0, 0, 0))
+            continue
+        }
+        match try wasm_compile(m, k) {
+            .Ok(c) => ready.push((Host.code(c.ins), c.slots, c.locals))
+            .Err(e) => {
+                let s = vm.s("Compiling function #${m.outside + k}${m.name_of(m.outside + k)} failed: ${e.msg}")
+                return vm.array([s, .Num(e.at.to_f64())])
+            }
+        }
+    }
+    vm.wasm.mods.push(move m)
+    vm.wasm.ready.push(move ready)
+    .Num((vm.wasm.mods.len() - 1).to_f64())
+}
+
+/// What the `name` section or an export calls a function, as V8 adds it to messages.
+fn WModule.name_of(m: WModule, f: u64) -> str {
+    for (s, k, i) in m.exports { if k == 0 && i.to_u64() == f { return ":\"$s\"" } }
+    ""
+}
+
+/// `%wasmParts(module)`: `[imports, exports, custom sections]`, each a row of `[module, name, kind, ...]`,
+/// `[name, kind, ...]` or `[name, from, length]`. What is left out says the type: `[signature]`, `[type, least, most]`,
+/// `[least, most, shared]`, `[type, changes]`.
+fn n_X_wasmParts(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let m = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let ins: Vec<Value> = []
+    let outs: Vec<Value> = []
+    let rest: Vec<Value> = []
+    let mark = vm.pins.len()
+    for im in vm.wasm.mods[m].imports.clone() {
+        let (s, t) = (vm.s(im.module), vm.s(im.name))
+        let row: Vec<Value> = [s, t, .Num(im.kind.to_f64())]
+        match im.kind {
+            0 => {
+                let g = vm.wasm.mods[m].sigs[im.ty.to_u64()].clone()
+                row.push(.Num(vm.wasm_sig(g).to_f64()))
+            }
+            1 => for x in [im.ty.to_f64(), im.lim.min.to_f64(), if im.lim.max == NO_LIMIT { -1.0 } else { im.lim.max.to_f64() }] { row.push(.Num(x)) }
+            2 => for x in [im.lim.min.to_f64(), if im.lim.max == NO_LIMIT { -1.0 } else { im.lim.max.to_f64() }, if im.lim.shared { 1.0 } else { 0.0 }] { row.push(.Num(x)) }
+            _ => for x in [im.ty.to_f64(), if im.mutable { 1.0 } else { 0.0 }] { row.push(.Num(x)) }
+        }
+        let v = vm.array(move row)
+        vm.pins.push(v)
+        ins.push(v)
+    }
+    for (name, kind, i) in vm.wasm.mods[m].exports.clone() {
+        let s = vm.s(name)
+        let row: Vec<Value> = [s, .Num(kind.to_f64()), .Num(i.to_f64())]
+        if kind == 3 {
+            let (t, change) = vm.wasm.mods[m].globals[i.to_u64()]
+            row.push(.Num(t.to_f64()))
+            row.push(.Bool(change))
+        }
+        if kind == 1 { row.push(.Num(vm.wasm.mods[m].tables[i.to_u64()].0.to_f64())) }
+        let v = vm.array(move row)
+        vm.pins.push(v)
+        outs.push(v)
+    }
+    for (name, from, len) in vm.wasm.mods[m].customs.clone() {
+        let s = vm.s(name)
+        let v = vm.array([s, .Num(from.to_f64()), .Num(len.to_f64())])
+        vm.pins.push(v)
+        rest.push(v)
+    }
+    let (x, y, z) = (vm.array(move ins), vm.array(move outs), vm.array(move rest))
+    let r = vm.array([x, y, z])
+    vm.pins.truncate(mark)
+    r
+}
+
+/// `%wasmBytes(module, from?, length?)`: its bytes in a new ArrayBuffer.
+fn n_X_wasmBytes(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let m = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let from = if vm.arg(a, 1) is .Num(x) { x.to_u64() } else { 0 }
+    let len = if vm.arg(a, 2) is .Num(x) { x.to_u64() } else { vm.wasm.mods[m].bytes.len() - from }
+    let b = vm.wasm.mods[m].bytes[from..from + len].to_vec()
+    let o = vm.new_buffer(vm.protos[P_BUFFER], move b)
+    .Obj(o)
+}
+
+fn wasm_value(k: WConst, globals: u64, funcs: u64) -> (u64, u64) needs { Host } {
+    let stack: Vec<u64> = []
+    for (op, v) in k.ops {
+        match op {
+            0x23 => {
+                let g = Host.peek(globals + v * 8, 8)
+                if k.ty == W_V128 { return (Host.peek(g, 8), Host.peek(g + 8, 8)) }
+                stack.push(Host.peek(g, 8))
+            }
+            0xd2 => stack.push(Host.peek(funcs + v * 8, 8))
+            0x41 | 0x42 | 0x43 | 0x44 | 0xd0 | 0xfd | 0xfe => stack.push(v)
+            _ => {
+                let y = stack.pop() ?? 0
+                let x = stack.pop() ?? 0
+                let r = match op {
+                    0x6a | 0x7c => std.u64.wrapping_add(x, y)
+                    0x6b | 0x7d => std.u64.wrapping_sub(x, y)
+                    _ => std.u64.wrapping_mul(x, y)
+                }
+                stack.push(if op < 0x70 { r & 0xffff_ffff } else { r })
+            }
+        }
+    }
+    (stack[0], if stack.len() > 1 { stack[1] } else { 0 })
+}
+
+/// `%wasmInstance(module, addresses of the imports)`: `[addresses of the exports, start function or 0]`, or the
+/// message for what went wrong.
+fn n_X_wasmInstance(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let mi = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let given = if vm.arg(a, 1) is .Obj(l) { vm.list_of(mut p, l)? } else { [] }
+    let m = std.mem.replace(mut vm.wasm.mods[mi], WModule { bytes: [], sigs: [], imports: [], funcs: [], outside: 0, tables: [], mems: [], globals: [], inits: [], tags: [], exports: [], start: NONE, elems: [], datas: [], counted: NONE, codes: [], customs: [], named: [] })
+    let inst = cells(8)
+    let (funcs, globals, tables, sigs) = (cells(m.funcs.len()), cells(m.globals.len()), cells(m.tables.len()), cells(m.sigs.len()))
+    Host.poke(inst + 8, 8, funcs)
+    Host.poke(inst + 16, 8, globals)
+    Host.poke(inst + 24, 8, tables)
+    Host.poke(inst + 32, 8, sigs)
+    let id = vm.wasm.mod_of.len()
+    Host.poke(inst + 40, 8, id)
+    vm.wasm.mod_of.push(mi)
+    for k in 0..m.sigs.len() { Host.poke(sigs + k * 8, 8, vm.wasm_sig(m.sigs[k])) }
+    let at: [u64; 5] = [0, 0, 0, 0, 0]
+    for k in 0..m.imports.len() {
+        let kind = m.imports[k].kind.to_u64()
+        let v = if given[k] is .Num(x) { x.to_u64() } else { 0 }
+        match kind {
+            0 => Host.poke(funcs + at[0] * 8, 8, v)
+            1 => Host.poke(tables + at[1] * 8, 8, v)
+            2 => Host.poke(inst, 8, v)
+            3 => Host.poke(globals + at[3] * 8, 8, v)
+            _ => {}
+        }
+        at[kind] += 1
+    }
+    let block = cells((m.funcs.len() - m.outside) * 10)
+    for k in m.outside..m.funcs.len() {
+        let f = block + (k - m.outside) * 80
+        let g = m.funcs[k].to_u64()
+        Host.poke(f + 8, 8, Host.peek(sigs + g * 8, 8))
+        Host.poke(f + 32, 8, m.sigs[g].params.len())
+        Host.poke(f + 40, 8, m.sigs[g].params.len())
+        Host.poke(f + 48, 8, m.sigs[g].results.len())
+        Host.poke(f + 56, 8, inst)
+        Host.poke(f + 72, 8, k)
+        let (code, slots, locals) = vm.wasm.ready[mi][k - m.outside]
+        if code != 0 {
+            Host.poke(f + 16, 8, code)
+            Host.poke(f + 24, 8, slots.to_u64())
+            Host.poke(f + 40, 8, locals.to_u64())
+        }
+        Host.poke(funcs + k * 8, 8, f)
+    }
+    let bad = ""
+    for k in at[1]..m.tables.len() { Host.poke(tables + k * 8, 8, wasm_table(m.tables[k].1.min, m.tables[k].1.max)) }
+    if at[2] == 0 && m.mems.len() > 0 {
+        let mem = wasm_memory(m.mems[0].min, m.mems[0].max, m.mems[0].shared)
+        if mem == 0 { bad = "2Out of memory: Cannot allocate Wasm memory for new instance" }
+        Host.poke(inst, 8, mem)
+    }
+    for k in at[3]..m.globals.len() {
+        let g = cells(3)
+        let (lo, hi) = wasm_value(m.inits[k - at[3]], globals, funcs)
+        Host.poke(g, 8, lo)
+        Host.poke(g + 8, 8, hi)
+        Host.poke(globals + k * 8, 8, g)
+    }
+    let elems: Vec<Vec<u64>> = []
+    for k in 0..m.elems.len() {
+        let l: Vec<u64> = []
+        for x in m.elems[k].items { l.push(wasm_value(x, globals, funcs).0) }
+        if m.elems[k].mode == 0 && bad == "" {
+            let t = Host.peek(tables + m.elems[k].table.to_u64() * 8, 8)
+            let to = wasm_value(m.elems[k].offset, globals, funcs).0
+            if to + l.len() > Host.peek(t + 8, 8) { bad = "2table initializer $k: table index is out of bounds" } else { for j in 0..l.len() { Host.poke(Host.peek(t, 8) + (to + j) * 8, 8, l[j]) } }
+        }
+        if m.elems[k].mode != 1 { l = [] }
+        elems.push(move l)
+    }
+    vm.wasm.elems.push(move elems)
+    let datas: Vec<(u64, u64)> = []
+    for k in 0..m.datas.len() {
+        let d = m.datas[k].clone()
+        if d.mode == 0 && bad == "" {
+            let mem = Host.peek(inst, 8)
+            let to = wasm_value(d.offset, globals, funcs).0
+            if to + d.len > Host.peek(mem, 8) { bad = "2data segment $k is out of bounds (offset $to + size ${d.len} > memory_size ${Host.peek(mem, 8)} bytes)" } else { Host.put(mem + FAR_HEAD + to, m.bytes[d.from..d.from + d.len]) }
+        }
+        datas.push(if d.mode == 1 { (d.from, d.len) } else { (0, 0) })
+    }
+    vm.wasm.datas.push(move datas)
+    let outs: Vec<Value> = []
+    for (_, kind, i) in m.exports {
+        let x = match kind {
+            0 => Host.peek(funcs + i.to_u64() * 8, 8)
+            1 => Host.peek(tables + i.to_u64() * 8, 8)
+            2 => Host.peek(inst, 8)
+            3 => Host.peek(globals + i.to_u64() * 8, 8)
+            _ => 0
+        }
+        outs.push(.Num(x.to_f64()))
+    }
+    let start = if m.start == NONE { 0 } else { Host.peek(funcs + m.start.to_u64() * 8, 8) }
+    vm.wasm.mods[mi] = move m
+    if bad != "" { return vm.s(bad) }
+    let l = vm.array(move outs)
+    vm.array([l, .Num(start.to_f64())])
+}
+
+/// `%wasmKey()`: the hidden name that things of WebAssembly have what they are under.
+fn n_X_wasmKey(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.wasm.key is .Undef { vm.wasm.key = .Sym(vm.h.atoms.unique("wasm", .Own)) }
+    vm.wasm.key
+}
+
+/// `%wasmHost(function, signature)`: what stands for a JavaScript function there.
+fn n_X_wasmHost(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let g = vm.to_num(mut p, vm.arg(a, 1))?.to_u64()
+    let f = cells(10)
+    Host.poke(f, 8, 1)
+    Host.poke(f + 8, 8, g)
+    Host.poke(f + 32, 8, vm.wasm.sigs[g].params.len())
+    Host.poke(f + 48, 8, vm.wasm.sigs[g].results.len())
+    vm.wasm.seq += 1
+    Host.poke(f + 72, 8, vm.wasm.seq - 1)
+    vm.wasm.fns.insert(f, vm.arg(a, 0))
+    .Num(f.to_f64())
+}
+
+/// `%wasmSig(address)`: the number of a function's signature.
+fn n_X_wasmSig(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Num(Host.peek(vm.to_num(mut p, vm.arg(a, 0))?.to_u64() + 8, 8).to_f64()) }
+
+/// `%wasmSeen(address)`: the function to show for one there.
+fn n_X_wasmSeen(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let at = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    vm.wasm_seen(mut p, at)?
+}
+
+/// `%wasmCall(address, arguments)`.
+fn n_X_wasmCall(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let args = if vm.arg(a, 1) is .Obj(l) { vm.list_of(mut p, l)? } else { [] }
+    let g = vm.wasm.sigs[Host.peek(f + 8, 8)].clone()
+    let raw: Vec<u64> = []
+    for k in 0..g.params.len() { raw.push(vm.to_wasm(mut p, if k < args.len() { args[k] } else { .Undef }, g.params[k])?) }
+    let r = vm.wasm_call(mut p, f, raw)?
+    if g.results.len() == 0 { return .Undef }
+    if g.results.len() == 1 { return vm.from_wasm(mut p, r[0], g.results[0])? }
+    let out: Vec<Value> = []
+    for k in 0..r.len() { out.push(vm.from_wasm(mut p, r[k], g.results[k])?) }
+    vm.array(move out)
+}
+
+/// `%wasmMemory(least, most or -1, shared)`; `%wasmGrow(memory, pages)`: how many it had, or -1.
+fn n_X_wasmMemory(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let max = vm.to_num(mut p, vm.arg(a, 1))?
+    .Num(wasm_memory(vm.to_num(mut p, vm.arg(a, 0))?.to_u64(), if max < 0.0 { NO_LIMIT } else { max.to_u64() }, vm.truthy(vm.arg(a, 2))).to_f64())
+}
+
+fn n_X_wasmGrow(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let mem = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let n = vm.to_num(mut p, vm.arg(a, 1))?.to_u64()
+    let r = vm.wasm_grow(mem, n)
+    .Num(if r == 0xffff_ffff { -1.0 } else { r.to_f64() })
+}
+
+/// `%wasmLimits(memory)`: `[pages, most, shared]`.
+fn n_X_wasmLimits(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let mem = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let x = Host.peek(mem + 16, 8)
+    vm.array([.Num((Host.peek(mem, 8) / 65536).to_f64()), .Num((x >> 1).to_f64()), .Bool(x & 1 == 1)])
+}
+
+/// `%wasmBuffer(memory, prototype)`: the ArrayBuffer on it, the same one until it grows.
+fn n_X_wasmBuffer(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let mem = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let had = vm.wasm.bufs.get(mem) ?? NONE
+    if had != NONE { return .Obj(had) }
+    let o = vm.far_buffer(if vm.arg(a, 1) is .Obj(q) { q } else { vm.protos[P_BUFFER] }, mem)
+    if Host.peek(mem + 16, 8) & 1 == 0 { vm.h.objs[o.to_u64()].b = 0 }
+    vm.wasm.bufs.insert(mem, o)
+    .Obj(o)
+}
+
+/// Whether a buffer is what a memory shows: its bytes are not for others to take away.
+fn n_X_wasmOwned(vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Buffer && vm.h.objs[o.to_u64()].b != 2 {
+        let at = vm.h.far[vm.h.objs[o.to_u64()].a.to_u64()]
+        return .Bool(at != 0 && (vm.wasm.bufs.get(at) ?? NONE) == o)
+    }
+    .Bool(false)
+}
+
+/// `%wasmTable(least, most or -1, type, value)`.
+fn n_X_wasmTable(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let min = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let max = vm.to_num(mut p, vm.arg(a, 1))?
+    let t = vm.to_num(mut p, vm.arg(a, 2))?.to_u8()
+    let v = vm.to_wasm(mut p, vm.arg(a, 3), t)?
+    let at = wasm_table(min, if max < 0.0 { NO_LIMIT } else { max.to_u64() })
+    for k in 0..min { Host.poke(Host.peek(at, 8) + k * 8, 8, v) }
+    .Num(at.to_f64())
+}
+
+/// `%wasmTableOf(table, type, what, index or count, value)`: what 0 length, 1 get, 2 set, 3 grow, 4 most.
+fn n_X_wasmTableOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let t = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let ty = vm.to_num(mut p, vm.arg(a, 1))?.to_u8()
+    let what = vm.to_num(mut p, vm.arg(a, 2))?
+    if what == 0.0 { return .Num(Host.peek(t + 8, 8).to_f64()) }
+    if what == 4.0 { return .Num(Host.peek(t + 16, 8).to_f64()) }
+    let i = vm.to_num(mut p, vm.arg(a, 3))?.to_u64()
+    if what == 1.0 { return vm.from_wasm(mut p, Host.peek(Host.peek(t, 8) + i * 8, 8), ty)? }
+    let v = vm.to_wasm(mut p, vm.arg(a, 4), ty)?
+    if what == 2.0 {
+        Host.poke(Host.peek(t, 8) + i * 8, 8, v)
+        return .Undef
+    }
+    let r = wasm_table_grow(t, i, v)
+    .Num(if r == 0xffff_ffff { -1.0 } else { r.to_f64() })
+}
+
+/// `%wasmGlobal(type, value)`; `%wasmGlobalOf(global, type, set?, value)`.
+fn n_X_wasmGlobal(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let t = vm.to_num(mut p, vm.arg(a, 0))?.to_u8()
+    let v = vm.to_wasm(mut p, vm.arg(a, 1), t)?
+    let g = cells(3)
+    Host.poke(g, 8, v)
+    .Num(g.to_f64())
+}
+
+fn n_X_wasmGlobalOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let g = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let t = vm.to_num(mut p, vm.arg(a, 1))?.to_u8()
+    if vm.truthy(vm.arg(a, 2)) {
+        let v = vm.to_wasm(mut p, vm.arg(a, 3), t)?
+        Host.poke(g, 8, v)
+        return .Undef
+    }
+    vm.from_wasm(mut p, Host.peek(g, 8), t)?
+}
+
+/// `%wasmEntry(function)`: one of the functions that stand for WebAssembly's.
+fn n_X_wasmEntry(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(f) { vm.wasm.fun = vm.h.objs[f.to_u64()].a }
+    .Undef
+}
+
+/// `%wasmUrl(module, url)`: where it was loaded from.
+fn n_X_wasmUrl(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let url = vm.to_text(mut p, vm.arg(a, 1))?
+    if vm.arg(a, 0) is .Num(m) { vm.wasm.urls.insert(m.to_u64(), url) }
+    .Undef
+}
+
+/// The calls inside WebAssembly of the run at `pc` with its newest record at `csp`, innermost first: name, url, function and offset.
+pub fn Vm.wasm_calls(mut vm: Vm, pc: u64, csp: u64) -> Vec<(str, str, u64, u64)> needs { Host } {
+    let out: Vec<(str, str, u64, u64)> = []
+    let (ip, rec) = (pc, csp - 32)
+    while out.len() < 200 {
+        let f = Host.peek(rec + 24, 8)
+        let m = vm.wasm.mod_of[Host.peek(Host.peek(f + 56, 8) + 40, 8)]
+        let index = Host.peek(f + 72, 8)
+        let k = index - vm.wasm.mods[m].outside
+        let at = 0u64
+        match try wasm_compile(vm.wasm.mods[m], k) {
+            .Ok(c) => if ip > Host.peek(f + 16, 8) {
+                let n = ((ip - Host.peek(f + 16, 8)) / 16).to_u32()
+                for (i, b) in c.places { if i < n { at = b.to_u64() } }
+            }
+            .Err(_) => {}
+        }
+        let name = vm.wasm.mods[m].given_name(index)
+        let url = vm.wasm.urls.get(m) ?? ""
+        if url == "" {
+            let h: u32 = 0x811c9dc5
+            for b in vm.wasm.mods[m].bytes { h = std.u32.wrapping_mul(h ^ b.to_u32(), 16777619) }
+            url = "wasm://wasm/${hex(h.to_u64(), 8)}"
+            vm.wasm.urls.insert(m, url.clone())
+        }
+        out.push((name, url, index, at))
+        ip = Host.peek(rec, 8)
+        if ip == 0 { break }
+        rec -= 32
+    }
+    out
+}
+
+/// What the `name` section calls a function.
+fn WModule.given_name(m: WModule, index: u64) -> str {
+    let i: u64 = 0
+    let end: u64 = 0
+    for (name, from, len) in m.customs {
+        if name == "name" {
+            i = from
+            end = i + len
+        }
+    }
+    while i < end {
+        let id = m.bytes[i]
+        let (size, a) = leb(m.bytes, i + 1, end)
+        if id != 1 {
+            i = a + size
+            continue
+        }
+        let (count, b) = leb(m.bytes, a, end)
+        for _ in 0..count {
+            let (k, c) = leb(m.bytes, b, end)
+            let (n, d) = leb(m.bytes, c, end)
+            if d + n > end { return "" }
+            if k == index { return std.text.from_utf8_lossy(m.bytes[d..d + n]) }
+            b = d + n
+        }
+        return ""
+    }
+    ""
+}
+
+/// An unsigned number and where it ends.
+fn leb(b: [u8], from: u64, end: u64) -> (u64, u64) {
+    let (x, shift, i) = (0u64, 0u32, from)
+    while i < end && shift < 35 {
+        let c = b[i].to_u64()
+        i += 1
+        x |= (c & 127) << shift
+        shift += 7
+        if c < 128 { break }
+    }
+    (x, i)
+}
+
+fn hex(x: u64, least: u64) -> str {
+    let s = ""
+    let v = x
+    while v != 0 || s.len() < least {
+        let d = v & 15
+        s = "${"0123456789abcdef"[d..d + 1]}$s"
+        v >>= 4
+    }
+    s
+}

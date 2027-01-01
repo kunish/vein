@@ -1,0 +1,219 @@
+/// Writes x86-64 instructions. Registers go by their numbers: rax 0, rcx 1, rdx 2, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7, r8 to r15.
+namespace vein
+
+/// `hit` has a bit for each machine register that was written since somebody cleared it.
+pub struct Asm { pub out: Vec<u8>, pub hit: u32 }
+
+/// Whether an instruction only reads the register it names, or names none of these but an xmm register or a part of itself.
+fn harmless(op: u32) -> bool { op is 0x80 | 0x81 | 0x83 | 0xc6 | 0xc7 | 0xc1 | 0xd3 | 0xf6 | 0xff | 0x88 | 0x89 | 0x38 | 0x39 | 0x3a | 0x3b | 0x85 | 0x0f10 | 0x0f11 | 0x0f16 | 0x0f28 | 0x0f2a | 0x0f2e | 0x0f51 | 0x0f54 | 0x0f57 | 0x0f58 | 0x0f59 | 0x0f5a | 0x0f5c | 0x0f5e | 0x0f6e }
+
+/// Whether one on two registers leaves the second as it was.
+fn spares(op: u32, reg: u32) -> bool { op is 0x8b | 0x03 | 0x0b | 0x23 | 0x2b | 0x33 | 0x3b | 0x3a | 0x85 | 0x69 | 0x0fb6 | 0x0fb7 | 0x0fbe | 0x0fbf | 0x63 | 0x0faf || op >= 0x0f10 && op <= 0x0f6e || op is 0x80 | 0x81 | 0x83 && reg == 7 }
+
+pub const RAX: u32 = 0
+pub const RCX: u32 = 1
+pub const RDX: u32 = 2
+pub const RBX: u32 = 3
+pub const RSP: u32 = 4
+pub const RBP: u32 = 5
+pub const RSI: u32 = 6
+pub const RDI: u32 = 7
+pub const R8: u32 = 8
+pub const R9: u32 = 9
+pub const R10: u32 = 10
+pub const R11: u32 = 11
+pub const R12: u32 = 12
+pub const R13: u32 = 13
+pub const R14: u32 = 14
+pub const R15: u32 = 15
+/// What machine code of functions keeps at hand: where the registers of the running function are, and what instructions have learned.
+/// The first is used all the time, and r14 is written shorter than r12.
+pub const REGS: u32 = R14
+pub const ICS: u32 = R12
+
+// Conditions, as `jcc` and `setcc` number them.
+pub const CC_B: u32 = 2
+pub const CC_AE: u32 = 3
+pub const CC_E: u32 = 4
+pub const CC_NE: u32 = 5
+pub const CC_BE: u32 = 6
+pub const CC_A: u32 = 7
+pub const CC_P: u32 = 10
+pub const CC_NP: u32 = 11
+
+pub fn Asm.at(s: Asm) -> u32 { s.out.len().to_u32() }
+
+pub fn Asm.b(mut s: Asm, x: u32) { s.out.push((x & 255).to_u8()) }
+
+pub fn Asm.d(mut s: Asm, x: u32) { s.out.push_u32_le(x) }
+
+pub fn Asm.q(mut s: Asm, x: u64) { s.out.push_u64_le(x) }
+
+/// The parts before the operand: a prefix (0 for none), REX, and the opcode, with 0x0f before it when it is 0x0f..
+pub fn Asm.head(mut s: Asm, pre: u32, w: bool, op: u32, reg: u32, index: u32, base: u32) {
+    let rex: u32 = (if w { 8u32 } else { 0 }) | (reg >> 3 & 1) << 2 | (index >> 3 & 1) << 1 | base >> 3 & 1
+    // Four bytes at most, from the last to the first; as many are written, and those too many taken back.
+    let x: u32 = if op > 0xff { (op & 255) << 8 | op >> 8 & 255 } else { op }
+    let n: u64 = if op > 0xff { 2 } else { 1 }
+    if rex != 0 {
+        x = x << 8 | 0x40 | rex
+        n += 1
+    }
+    if pre != 0 {
+        x = x << 8 | pre
+        n += 1
+    }
+    let at = s.out.len()
+    s.out.push_u32_le(x)
+    s.out.truncate(at + n)
+    if !harmless(op) { s.hit |= 1 << reg }
+}
+
+/// An instruction on two registers.
+pub fn Asm.rr(mut s: Asm, pre: u32, w: bool, op: u32, reg: u32, rm: u32) {
+    s.head(pre, w, op, reg, 0, rm)
+    if !spares(op, reg) { s.hit |= 1 << rm }
+    // Division gives two results.
+    if op == 0xf7 { s.hit |= 5 }
+    s.b(0xc0 | (reg & 7) << 3 | rm & 7)
+}
+
+/// On a register and the memory at `base + disp`.
+pub fn Asm.rm(mut s: Asm, pre: u32, w: bool, op: u32, reg: u32, base: u32, disp: u32) {
+    s.head(pre, w, op, reg, 0, base)
+    let short = disp < 128 || disp >= 0xffff_ff80
+    s.b((if short { 0x40u32 } else { 0x80 }) | (reg & 7) << 3 | base & 7)
+    if base & 7 == 4 { s.b(0x24) }
+    if short { s.b(disp) } else { s.d(disp) }
+}
+
+/// The same at `base + index * 2^scale + disp`. The index is never rsp.
+pub fn Asm.rx(mut s: Asm, pre: u32, w: bool, op: u32, reg: u32, base: u32, index: u32, scale: u32, disp: u32) {
+    s.head(pre, w, op, reg, index, base)
+    let short = disp < 128 || disp >= 0xffff_ff80
+    s.b((if short { 0x44u32 } else { 0x84 }) | (reg & 7) << 3)
+    s.b(scale << 6 | (index & 7) << 3 | base & 7)
+    if short { s.b(disp) } else { s.d(disp) }
+}
+
+/// The address of the object with a number, see `Obj`.
+pub fn Asm.object_of(mut s: Asm, to: u32, from: u32) {
+    if to != from { s.rr(0, false, 0x8b, to, from) }
+    s.shift(true, 4, to, 6)
+    s.rr(0, true, 0x03, to, R13)
+}
+
+pub fn Asm.load(mut s: Asm, r: u32, base: u32, disp: u32) { s.rm(0, true, 0x8b, r, base, disp) }
+
+pub fn Asm.load32(mut s: Asm, r: u32, base: u32, disp: u32) { s.rm(0, false, 0x8b, r, base, disp) }
+
+pub fn Asm.load8(mut s: Asm, r: u32, base: u32, disp: u32) { s.rm(0, false, 0x0fb6, r, base, disp) }
+
+pub fn Asm.save(mut s: Asm, base: u32, disp: u32, r: u32) { s.rm(0, true, 0x89, r, base, disp) }
+
+pub fn Asm.save32(mut s: Asm, base: u32, disp: u32, r: u32) { s.rm(0, false, 0x89, r, base, disp) }
+
+pub fn Asm.lea(mut s: Asm, r: u32, base: u32, disp: u32) { s.rm(0, true, 0x8d, r, base, disp) }
+
+pub fn Asm.mov(mut s: Asm, to: u32, from: u32) { s.rr(0, true, 0x8b, to, from) }
+
+/// Eight bytes in memory become a small number, or four, or one.
+pub fn Asm.put(mut s: Asm, base: u32, disp: u32, x: u32) {
+    s.rm(0, true, 0xc7, 0, base, disp)
+    s.d(x)
+}
+
+pub fn Asm.put32(mut s: Asm, base: u32, disp: u32, x: u32) {
+    s.rm(0, false, 0xc7, 0, base, disp)
+    s.d(x)
+}
+
+pub fn Asm.put8(mut s: Asm, base: u32, disp: u32, x: u32) {
+    s.rm(0, false, 0xc6, 0, base, disp)
+    s.b(x)
+}
+
+/// Compares a byte in memory, or four, with a number.
+pub fn Asm.is8(mut s: Asm, base: u32, disp: u32, x: u32) {
+    s.rm(0, false, 0x80, 7, base, disp)
+    s.b(x)
+}
+
+pub fn Asm.is32(mut s: Asm, base: u32, disp: u32, x: u32) {
+    if x < 128 || x >= 0xffff_ff80 {
+        s.rm(0, false, 0x83, 7, base, disp)
+        s.b(x)
+    } else {
+        s.rm(0, false, 0x81, 7, base, disp)
+        s.d(x)
+    }
+}
+
+/// `r op x`, where `op` is 0 for add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp.
+pub fn Asm.imm(mut s: Asm, w: bool, op: u32, r: u32, x: u32) {
+    if x < 128 || x >= 0xffff_ff80 {
+        s.rr(0, w, 0x83, op, r)
+        s.b(x)
+    } else {
+        s.rr(0, w, 0x81, op, r)
+        s.d(x)
+    }
+}
+
+/// Shifts by a number: `op` is 4 for left, 5 for right, 7 for right with the sign.
+pub fn Asm.shift(mut s: Asm, w: bool, op: u32, r: u32, n: u32) {
+    s.rr(0, w, 0xc1, op, r)
+    s.b(n)
+}
+
+/// A register becomes a number of four bytes, the rest zero.
+pub fn Asm.set(mut s: Asm, r: u32, x: u32) {
+    if r >= 8 { s.b(0x41) }
+    s.hit |= 1 << r
+    s.b(0xb8 | r & 7)
+    s.d(x)
+}
+
+pub fn Asm.set64(mut s: Asm, r: u32, x: u64) {
+    if x < 0x1_0000_0000 { s.set(r, x.to_u32()) } else {
+        s.hit |= 1 << r
+        s.b(if r >= 8 { 0x49 } else { 0x48 })
+        s.b(0xb8 | r & 7)
+        s.q(x)
+    }
+}
+
+/// Calls a place whose distance is given later, like a jump's.
+pub fn Asm.call(mut s: Asm) -> u32 {
+    s.hit = 0xffff_ffff
+    s.b(0xe8)
+    s.d(0)
+    s.at() - 4
+}
+
+/// Jumps whose target is not known yet: gives where to write it.
+pub fn Asm.jcc(mut s: Asm, cc: u32) -> u32 {
+    s.b(0x0f)
+    s.b(0x80 | cc)
+    s.d(0)
+    s.at() - 4
+}
+
+pub fn Asm.jmp(mut s: Asm) -> u32 {
+    s.b(0xe9)
+    s.d(0)
+    s.at() - 4
+}
+
+/// Lets the jump noted at `pos` go to `to`, both counted from the beginning.
+@overflow(wrap)
+pub fn Asm.aim(mut s: Asm, pos: u32, to: u32) {
+    let x = to - (pos + 4)
+    s.out.put_u32_le(pos.to_u64(), x)
+}
+
+/// Lets it go to where the code now ends.
+pub fn Asm.land(mut s: Asm, pos: u32) {
+    let to = s.at()
+    s.aim(pos, to)
+}

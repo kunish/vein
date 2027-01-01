@@ -1,0 +1,1275 @@
+/// The second compiler. Loops that machine code runs are made once more, and better: what `jit_code` does writes every register back
+/// and asks everything anew, here a loop is taken as a whole. Values live in machine registers, numbers that stay small as whole ones;
+/// what never changes in a loop is worked out before it, and nothing twice. The ordinary code stays beside it: whenever something is
+/// not as it was taken to be, the registers are written back and that goes on at the same instruction.
+///
+/// First the instructions of a loop become blocks with one value for every place that writes a register (`Val`). What kind of value
+/// each is follows from what makes it and what it is used for. From these come simpler steps (`Nod`), which are sorted out and
+/// given machine registers. `best_code` writes them down.
+namespace vein
+
+/// What a value can be: a set of these.
+const T_INT: u32 = 1
+const T_DBL: u32 = 2
+const T_OBJ: u32 = 4
+const T_STR: u32 = 8
+const T_BOOL: u32 = 16
+const T_UNDEF: u32 = 32
+const T_NULL: u32 = 64
+const T_CELL: u32 = 128
+const T_REST: u32 = 256
+const T_ANY: u32 = 0x1ff
+const T_NUM: u32 = 3
+/// An address, for the steps only.
+const T_PTR: u32 = 512
+
+/// How a value is held: not at all, as four bytes with a sign, as a double, as the number of an object or text, as 0 or 1,
+/// as an address, or as it lies in memory with its kind, 16 bytes.
+const H_NONE: u32 = 0
+const H_INT: u32 = 1
+const H_DBL: u32 = 2
+const H_REF: u32 = 3
+const H_BOOL: u32 = 4
+const H_PTR: u32 = 5
+const H_ANY: u32 = 6
+
+fn held(t: u32) -> u32 {
+    match t {
+        0 => H_NONE
+        T_INT => H_INT
+        T_DBL | T_NUM => H_DBL
+        T_OBJ | T_STR | T_CELL => H_REF
+        T_BOOL => H_BOOL
+        T_PTR => H_PTR
+        _ => H_ANY
+    }
+}
+
+/// The kind byte of what is held as `H_REF`.
+fn tag_of_type(t: u32) -> u32 { if t == T_OBJ { V_OBJ } else if t == T_STR { V_STR } else if t == T_CELL { V_CELL } else if t == T_BOOL { V_BOOL } else { V_NUM } }
+
+@derive(Copy, Eq, Hash)
+enum N {
+    KNum
+    KInt
+    KBool
+    KStr
+    KObj
+    KUndef
+    KNull
+    KHole
+    Phi
+    // What register a holds in memory, which has to be of the wanted kind.
+    Home
+    // Whole numbers: with a look whether it still fits, or cut to 32 bits.
+    AddI
+    SubI
+    MulI
+    AddW
+    SubW
+    MulW
+    AndW
+    OrW
+    XorW
+    ShlW
+    ShrW
+    UshrW
+    ModI
+    /// Halves, quarters and so on of a whole number: if they are whole, and cut off. `imm` says how often it is halved.
+    HalfI
+    HalfW
+    // Doubles.
+    AddF
+    SubF
+    MulF
+    DivF
+    NegF
+    SqrtF
+    AbsF
+    ModF
+    MinF
+    MaxF
+    MinW
+    MaxW
+    // From one to the other: exactly, exactly but for the sign of zero, cut to 32 bits; and rounded to a whole one by `imm`.
+    IToF
+    UToF
+    FToI
+    FToX
+    Trunc
+    Round
+    Unbox
+    Box
+    // These only leave when something is not so.
+    KindIs
+    ShapeIs
+    FamilyIs
+    Loose
+    Word
+    Same
+    Bound
+    /// Was one, but it is so anyway.
+    Sure
+    Young
+    Flat
+    Narrow
+    FunIs
+    // Memory.
+    ObjP
+    /// Where some of its properties are, see `Mid`.
+    MidP
+    Elems
+    Len
+    Far
+    /// Which layout or family an object has: where in it that stands says `imm`.
+    Head
+    NumLen
+    LoadEl
+    LoadSl
+    StoreEl
+    /// Makes sure that a list has room for one more; how many there are from now on, `imm` says whether that is more.
+    Room
+    /// A list `a` with `b` items is about to get item `c`: if that is the next one it is one longer from now on.
+    Reach
+    SetLen
+    StoreSl
+    View
+    ViewLen
+    LoadT
+    StoreT
+    TextP
+    TextLen
+    Letters
+    CharAt
+    CharStr
+    LoadCell
+    StoreCell
+    Test
+    Poll
+    /// A new object, see `Head`; and one more property for it.
+    New
+    Grow
+    NewCell
+}
+
+/// One step: up to three values it uses, which may be steps that only made sure of something; where it leaves to if it can not go on;
+/// and for what looks into memory, which part of that (NONE if none).
+@derive(Copy)
+struct Nod { op: N, a: u32, b: u32, c: u32, imm: u64, t: u32, blk: u32, x: u32, part: u32 }
+
+/// What makes two steps the same: `time` is the number of the part of memory it looks at, see `Blk.parts`.
+@derive(Copy, Eq, Hash)
+struct Key { op: N, a: u32, b: u32, c: u32, imm: u64, t: u32, time: u32 }
+
+/// A question with two answers, for a jump or a value. `kind` is one of the Q_ below.
+@derive(Copy)
+struct Quest { kind: u32, a: u32, b: u32, cc: u32 }
+
+const Q_NONE: u32 = 0
+/// Whole numbers, or numbers of objects, compared.
+const Q_INT: u32 = 1
+/// Doubles: above, or above and equal, when `cc` is CC_A or CC_AE; or not so for the opposites.
+const Q_DBL: u32 = 2
+/// Doubles that are the same (CC_E) or not (CC_NE).
+const Q_SAME: u32 = 3
+/// Whether something held as INT or BOOL is not zero (CC_NE).
+const Q_SOME: u32 = 4
+/// The same of a double.
+const Q_TRUE: u32 = 5
+/// The kind of an `H_ANY` compared with the number `b`.
+const Q_TAG: u32 = 6
+/// Whether an `H_ANY` counts as true.
+const Q_ANY: u32 = 7
+/// Whether an `H_ANY` is the double `b`: CC_E or CC_NE.
+const Q_NUM: u32 = 8
+/// Always (CC_E) or never (CC_NE).
+const Q_SURE: u32 = 9
+
+/// What is written back when the code leaves: registers and their values, and the instruction to go on with. `odd` if that should
+/// not have happened, see ODD_ below.
+/// `by` is the instruction that is to blame for it, which may stand further on: see `retreat`.
+struct Snap { k: u32, by: u32, list: Vec<(u32, u32)>, odd: u32, used: bool, at: u32, jumps: Vec<u32> }
+
+/// It was instruction `k` that guessed wrong; or something was moved before the loop that begins with `k`; or the loop came to an
+/// instruction it has not taken in, and `HOISTED` is how that is remembered.
+const ODD_HERE: u32 = 1
+const HOISTED: u32 = 0x8000_0000
+const ODD_GONE: u32 = 0xc000_0000
+/// The same, but only because that instruction had never been run when the loop was compiled. After some times there is more to know.
+const ODD_NEW: u32 = 0x4000_0000
+
+/// A value a register is given: at the beginning (0), where ways meet (1), or by instruction `k` (2). `want` says what it is used
+/// for: W_ below.
+struct Val { kind: u32, k: u32, reg: u32, blk: u32, t: u32, want: u32, args: Vec<u32> }
+
+const W_PLACE: u32 = 1
+const W_NUM: u32 = 2
+const W_OBJ: u32 = 4
+const W_STR: u32 = 8
+const W_CELL: u32 = 16
+
+/// Some instructions without a jump in or out. `yes` and `no` are where it goes on: a block, or outside with OUT and the instruction.
+struct Blk {
+    from: u32
+    to: u32
+    jump: u32
+    yes: u32
+    no: u32
+    preds: Vec<u32>
+    /// Which loop it is in, NONE for none; the block all ways to it lead through; its place in the order.
+    turn: u32
+    dom: u32
+    order: u32
+    /// By register, which value that has at the beginning and at the end.
+    ins: Vec<u32>
+    outs: Vec<u32>
+    nodes: Vec<u32>
+    quest: Quest
+    key: u32
+    /// How the parts of memory are numbered at its end: one number more whenever something is written there.
+    parts: Vec<u32>
+    /// Where the way out of it leads, as numbers of `snaps`.
+    yes_out: u32
+    no_out: u32
+}
+
+const OUT: u32 = 0x8000_0000
+
+fn Blk.new(from: u32, key: u32) -> Blk { Blk { from, to: from, jump: NONE, yes: NONE, no: NONE, preds: [], turn: NONE, dom: NONE, order: NONE, ins: [], outs: [], nodes: [], quest: Quest { kind: Q_NONE, a: NONE, b: NONE, cc: 0 }, key, parts: [], yes_out: NONE, no_out: NONE } }
+
+/// A loop: the block it begins with, the one before it, the one it lies in; the parts of memory it writes to.
+struct Turn { head: u32, pre: u32, up: u32, deep: u32, has: Vec<bool>, writes: u64, snap: u32 }
+
+/// The parts of memory that are told apart: how long lists are and where, what is in them, variables, typed arrays; and then the
+/// places for properties.
+const M_LISTS: u32 = 0
+const M_ITEMS: u32 = 1
+const M_CELLS: u32 = 2
+const M_TYPED: u32 = 3
+const M_SLOTS: u32 = 4
+const M_ALL: u32 = 64
+
+fn slot_part(slot: u32) -> u32 { M_SLOTS + std.num.min(slot, M_ALL - M_SLOTS - 1) }
+
+/// How an object begins that is made in the loop: its kind and layout, what stands beside that, how many properties there are, or items
+/// of a list or a function; and how many of them there will be at most. A variable's cell has kind CELL.
+@derive(Copy, Eq)
+struct Head { kind: u32, shape: u32, family: u32, count: u32, room: u32 }
+
+const CELL: u32 = 255
+
+/// What is known of such an object where the steps have come to: it is step `n`, and whoever wants to know its kind gets `g`; `head` is
+/// how it begins or what it has become, `at` which of `heads` it was. As long as nobody else can know of it, it is `open`: then it may
+/// get more properties, and what is in it is known, see `Has`.
+@derive(Copy)
+struct Fresh { n: u32, g: u32, head: Head, at: u32, open: bool }
+
+/// Value number `slot` of the object that step `n` made is `y`.
+@derive(Copy, Eq)
+struct Has { n: u32, slot: u32, y: u32 }
+
+/// One loop on its way to machine code.
+struct Best {
+    /// No loop, but what runs once from here on: up to the first instruction it can not do, or a loop.
+    flat: bool
+    /// The first and last instruction of it, and the one it begins with, counted from the function's first.
+    lo: u32
+    hi: u32
+    head: u32
+    /// Which number it has, for counting how often it was left without need.
+    /// Instructions that turned out to be too much.
+    bad: Vec<bool>
+    failed: bool
+    /// Which registers are of interest, and by register which of these.
+    regs: Vec<u32>
+    rid: Vec<u32>
+    blks: Vec<Blk>
+    order: Vec<u32>
+    turns: Vec<Turn>
+    vals: Vec<Val>
+    /// By instruction: the values of its operands and the one it makes.
+    ua: Vec<u32>
+    ub: Vec<u32>
+    uc: Vec<u32>
+    ud: Vec<u32>
+    def: Vec<u32>
+    /// By value, its step.
+    low: Vec<u32>
+    nods: Vec<Nod>
+    quests: Vec<Quest>
+    snaps: Vec<Snap>
+    seen: Map<Key, u32>
+    // While steps are made: which block, which instruction, what the registers have, the snapshot of that instruction.
+    blk: u32
+    k: u32
+    cur: Vec<u32>
+    snap: u32
+    parts: Vec<u32>
+    count: u32
+    /// How many places for typed arrays of each kind are taken.
+    views: Vec<u32>
+    /// By step: whether it is needed, whether only a way out works it out, its machine register or place in memory.
+    needed: Vec<bool>
+    lazy: Vec<bool>
+    loc: Vec<u32>
+    /// The blocks in the order they are written, and where each begins.
+    line: Vec<u32>
+    at: Vec<u32>
+    slots: u32
+    /// By instruction and register of interest, whether somebody still reads it.
+    alive: Vec<bool>
+    wide: u32
+    /// By register of interest, whether what it has at the beginning is used.
+    touched: Vec<bool>
+    /// Where ways meet: the step, the number of the way, and what is brought along on it instead.
+    fixes: Vec<(u32, u32, u32)>
+    /// By step, the one at a meeting place that it goes into.
+    into: Vec<u32>
+    /// Whether guesses have been wrong before.
+    /// How much less it guesses about what registers have at the beginning, after it was wrong; the same for each instruction as the
+    /// beginning of a loop; and its counter.
+    careful: u32
+    heed: Vec<u8>
+    tally: u32
+    heads: Vec<Head>
+    fresh: Vec<Fresh>
+    has: Vec<Has>
+    /// The same by block, at its end; and by step, which object it only writes into that nobody else can know of by then.
+    news: Vec<Vec<Fresh>>
+    held: Vec<Vec<Has>>
+    inits: Map<u32, u32>
+    /// By object, those steps.
+    into_new: Vec<(u32, u32)>
+    /// By instruction: which way a jump always goes, see `SURE_`; and the values a new function takes with it.
+    sure: Vec<u8>
+    folds: bool
+    folded: bool
+    takes: Map<u32, Vec<u32>>
+}
+
+/// Which way a jump goes: always there, always on, or it only looked like that.
+const SURE_YES: u8 = 1
+const SURE_NO: u8 = 2
+const SURE_NOT: u8 = 3
+
+/// What an instruction reads: its operands, or a call's; or anything (R_ALL). And whether it writes to `a`.
+const R_A: u32 = 1
+const R_B: u32 = 2
+const R_C: u32 = 4
+const R_ALL: u32 = 8
+const R_CALL: u32 = 16
+const R_ITER: u32 = 32
+const W_A: u32 = 64
+const R_NEW: u32 = 128
+/// Also the register behind the first: written, or read.
+const W_PAIR: u32 = 256
+const R_PAIR: u32 = 512
+
+fn parts_of(op: Op) -> u32 {
+    match op {
+        .Jmp | .Nop | .RetUndef | .Ask => 0
+        .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JNotKind | .JNotLike | .JNotObj | .CheckHole | .Ret | .Throw | .Keep | .Drop | .Gift => R_A
+        .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .SetCell | .InitCell | .Push | .Lend | .Leave => R_A | R_B
+        .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Fixed | .GetUp | .GetGlobal | .Object | .Array | .Make => W_A
+        .NewCell | .FreshCell => R_A | W_A
+        .Mov | .GetCell | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .BitNot | .ToNumeric | .Plus | .Inc | .Dec | .Get | .GetLen | .Typeof | .ToStr | .ToKey | .Take => R_B | W_A
+        .SetUp | .InitUp => R_B
+        .Add | .Sub | .Mul | .Div | .Mod | .Exp | .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor | .Lt | .Gt | .Le | .Ge | .Eq | .Ne | .SEq | .SNe | .In | .InstanceOf | .GetIdx => R_B | R_C | W_A
+        .Set | .Def => R_A | R_C
+        .SetIdx | .DefIdx => R_A | R_B | R_C
+        .Call | .CallArr => R_CALL | W_A
+        .PushAll => R_B | W_A
+        .Rest => W_A
+        .New => R_NEW | W_A
+        .IterNext => R_ITER | W_A
+        .PairNext => R_ITER | W_A | W_PAIR
+        .NoParts => R_A
+        .StillIn | .CopyProps => R_A | R_B
+        .Keys => R_B | W_A
+        .IterInit => R_B | W_A | W_PAIR
+        .IterClose => R_A | W_A | R_PAIR
+        _ => R_ALL
+    }
+}
+
+/// Which registers somebody may still read, by instruction: a set of bits before each.
+struct Lives { words: u64, bits: Vec<u64> }
+
+fn Lives.has(l: Lives, k: u32, r: u32) -> bool { l.bits[k.to_u64() * l.words + r.to_u64() / 64] >> (r & 63) & 1 != 0 }
+
+fn put_bit(mut v: Vec<u64>, r: u32) { v[r.to_u64() / 64] |= 1u64 << (r & 63) }
+
+fn Comper.lives(j: Comper, p: Prog, fun: u32) -> Lives {
+    let n = j.code.len()
+    let words = (j.regs.to_u64() + 64) / 64
+    let bits: Vec<u64> = Vec.filled((n + 1) * words, 0u64)
+    let f = fun.to_u64()
+    // What a function put in needs for its frame to be made.
+    let extra: Vec<Vec<u32>> = []
+    for w in 0..j.within.len() {
+        let e: Vec<u32> = []
+        let x = w
+        while x != 0 {
+            if j.within[x].me == NONE { e.push(j.within[x].off - 1) }
+            // Its `this` as well, if only for what a trace of the stack says.
+            e.push(j.within[x].off)
+            x = j.within[x].up.to_u64()
+        }
+        extra.push(e)
+    }
+    for _ in 0..50 {
+        let changed = false
+        let caught: Vec<u64> = Vec.filled(words, 0u64)
+        for h in p.funs[f].handlers {
+            let t = j.place[(h.target - p.funs[f].start).to_u64()].to_u64()
+            for w in 0..words { caught[w] |= bits[t * words + w] }
+        }
+        let now: Vec<u64> = Vec.filled(words, 0u64)
+        let k = n
+        while k != 0 {
+            k -= 1
+            let i = j.code[k]
+            let m = parts_of(i.op)
+            if i.op is .Jmp | .Ret | .RetUndef | .Throw { for w in 0..words { now[w] = 0 } }
+            if jumps(i.op) && i.c >= j.start && i.c - j.start < n.to_u32() {
+                let t = (i.c - j.start).to_u64()
+                for w in 0..words { now[w] |= bits[t * words + w] }
+            }
+            // Of what comes to its end it leaves everything as it was.
+            if m & W_A != 0 && !(i.op is .IterNext && bits[(i.c - j.start).to_u64() * words + i.a.to_u64() / 64] >> (i.a & 63) & 1 != 0) { now[i.a.to_u64() / 64] &= ~(1u64 << (i.a & 63)) }
+            if m & W_PAIR != 0 { now[(i.a + 1).to_u64() / 64] &= ~(1u64 << (i.a + 1 & 63)) }
+            if m & R_PAIR != 0 { put_bit(mut now, i.a + 1) }
+            if m & R_A != 0 { put_bit(mut now, i.a) }
+            if m & R_B != 0 { put_bit(mut now, i.b) }
+            if m & R_C != 0 { put_bit(mut now, i.c) }
+            if m & (R_CALL | R_NEW) != 0 { for x in 0..(if i.op is .CallArr { 3 } else { i.c + 2 }) { if m & R_NEW == 0 || x != 1 { put_bit(mut now, i.b + x) } } }
+            if m & R_ITER != 0 {
+                put_bit(mut now, i.b)
+                put_bit(mut now, i.b + 1)
+            }
+            if i.op is .Closure || i.op is .Rest && j.ctx[k] != 0 {
+                now[i.a.to_u64() / 64] &= ~(1u64 << (i.a & 63))
+                for r in j.taken_by(p, k.to_u32()) { put_bit(mut now, r) }
+            } else if m & R_ALL != 0 || i.op is .PushAll && i.c != 3 || i.op is .Rest { for w in 0..words { now[w] = 0xffff_ffff_ffff_ffff } }
+            for r in extra[j.ctx[k].to_u64()] { put_bit(mut now, r) }
+            // Nothing else ever stands where `this` came; a trace of the stack looks at it, and `new` gives it back.
+            put_bit(mut now, 0)
+            // In the middle of what one instruction of the program was made into: whoever leaves here does all of that one again.
+            if k != 0 && j.reals[k] == j.reals[k - 1] && j.ctx[k] == j.ctx[k - 1] { for w in 0..words { now[w] |= bits[(k - 1) * words + w] } }
+            for w in 0..words {
+                now[w] |= caught[w]
+                if bits[k * words + w] != now[w] {
+                    bits[k * words + w] = now[w]
+                    changed = true
+                }
+            }
+        }
+        if !changed { return Lives { words, bits } }
+    }
+    for x in 0..bits.len() { bits[x] = 0xffff_ffff_ffff_ffff }
+    Lives { words, bits }
+}
+
+/// The registers a new function takes values from.
+fn Comper.taken_by(j: Comper, p: Prog, k: u32) -> Vec<u32> {
+    let w = j.within[j.ctx[k.to_u64()].to_u64()]
+    let out: Vec<u32> = []
+    if j.code[k.to_u64()].op is .Rest {
+        for n in j.code[k.to_u64()].b..w.args { out.push(w.off + 1 + n) }
+        return out
+    }
+    for u in p.funs[j.code[k.to_u64()].b.to_u64()].ups { if u & UP_LOCAL != 0 { out.push((u & UP_PLACE) + w.off) } else if j.ctx[k.to_u64()] != 0 && w.me == NONE { out.push(w.off - 1) } }
+    out
+}
+
+/// Which function of our own is called at place `k`, and by how much its arguments are further on: by one if what is called is `call` of it.
+fn Comper.nat_at(j: Comper, k: u32) -> Nat { nat_of(if j.nats[k.to_u64()].0 == NONE { NONE } else { j.nats[k.to_u64()].0 & ~FURTHER }) }
+fn Comper.further(j: Comper, k: u32) -> u32 { if j.code[k.to_u64()].op is .Call && j.begins[k.to_u64()] == NONE && j.nats[k.to_u64()].0 != NONE && j.nats[k.to_u64()].0 & FURTHER != 0 { 1 } else { 0 } }
+
+/// Which of the machine's own functions are done right here.
+fn known_nat(id: Nat, c: u32) -> bool {
+    match id {
+        .Math_sqrt | .Math_abs | .Math_floor | .Math_ceil | .Math_trunc | .String_prototype_charCodeAt => c >= 1
+        .Math_imul | .Math_max | .Math_min => c == 2
+        .Array_prototype_push => c == 1
+        .Array_prototype_pop => c == 0
+        _ => false
+    }
+}
+
+/// Whether an instruction can do with less than it was thought to make at first.
+fn relaxes(o: Op) -> bool { o is .Add | .Sub | .Mul | .Div | .Mod | .Inc | .Dec | .AddN | .SubN | .ToNumeric | .Plus | .Neg | .GetIdx | .Get | .GetCell | .GetUp | .GetGlobal | .Call | .IterNext }
+
+/// Whether there is a way to do an instruction here, as far as that can be told without knowing its values.
+fn Best.able(b: Best, j: Comper, p: Prog, k: u32) -> bool {
+    let x = k.to_u64()
+    if b.bad[(k - b.lo).to_u64()] { return false }
+    let i = j.code[x]
+    let flaw = j.flaws[x] & 15
+    if flaw > 1 || flaw == 1 && !relaxes(i.op) { return false }
+    let note = j.notes[x]
+    match i.op {
+        .Nop | .Mov | .Fixed | .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Jmp => true
+        .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JNotKind | .CheckHole | .Not => true
+        .JNotLike | .JNotObj => true
+        .JSEq | .JSNe | .SEq | .SNe => true
+        .Add | .Sub | .Mul | .Div | .Mod | .AddN | .SubN | .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor | .BitAndN | .ShrN | .BitNot | .Neg | .Inc | .Dec | .ToNumeric | .Plus | .Lt | .Gt | .Le | .Ge | .JLt | .JNLt | .JLe | .JNLe => note != IC_ODD
+        .Get => j.looks[x].shape == IC_STRING || j.looks[x].shape != NONE && (j.looks[x].holder != NONE || j.looks[x].grown == 0)
+        .Set => j.looks[x].shape != NONE && (if j.looks[x].to == NONE { j.looks[x].grown == 0 } else { b.of_new(j, k) })
+        .Def => j.def_of(k) != NONE || j.looks[x].shape != NONE && j.looks[x].to != NONE && b.of_new(j, k)
+        .Make | .Object | .Array => j.looks[x].shape != NONE
+        .CopyProps => j.looks[x].shape != NONE && b.of_new(j, k)
+        .Push => b.of_new(j, k)
+        .NewCell | .FreshCell => true
+        .Closure => {
+            if j.looks[x].shape == NONE || !j.many[x] || p.funs[i.b.to_u64()].flags & (FN_ASYNC | FN_GEN) != 0 || p.funs[i.b.to_u64()].ups.len() > 24 { return false }
+            let known = j.ctx[x] != 0 && j.within[j.ctx[x].to_u64()].me == NONE
+            for u in p.funs[i.b.to_u64()].ups { if u & UP_LOCAL == 0 && !known { if !b.is_around(j.knows(j.start + k, u & UP_PLACE)) { return false } } }
+            true
+        }
+        .Rest => j.ctx[x] != 0 && j.looks[x].shape != NONE
+        .PushAll => i.c == 3 && j.looks[x].shape != NONE
+        // Whoever is not in a loop does that.
+        .Drop | .Gift | .Ask | .Take | .Leave => true
+        .CallArr => j.begins[x] != NONE
+        .New => j.begins[x] != NONE && j.within[j.begins[x].to_u64()].made && j.looks[x].shape != NONE && j.looks[x].grown != NONE
+        .GetGlobal => j.looks[x].to != NONE
+        .IterInit => i.c == 4 || i.c == 0 && j.looks[x].shape != NONE
+        // What it gets is there only where it goes on, and that may be reached in no other way.
+        .IterNext => note == IC_LIST && k < b.hi && !j.label[x + 1] && !j.lives.has(i.c - j.start, i.a)
+        .IterClose => true
+        .GetLen => true
+        .GetIdx => note == IC_MIXED || note == IC_LETTER || note >= IC_TYPED && note < IC_TYPED + 9
+        .SetIdx => note == IC_MIXED || note >= IC_TYPED && note < IC_TYPED + 9 && note != IC_TYPED + 2
+        .Call => {
+            let w = j.begins[x]
+            if w != NONE { !j.within[w.to_u64()].made } else { j.nats[x].0 != NONE && i.c >= j.further(k) && known_nat(j.nat_at(k), i.c - j.further(k)) }
+        }
+        .GetUp | .SetUp | .InitUp if j.ctx[x] != 0 && j.within[j.ctx[x].to_u64()].me == NONE => true
+        .GetUp => {
+            let u = j.knows(j.start + k, i.b)
+            u.v is .Obj(_) | .Num(_) || u.cell != NONE
+        }
+        .SetUp | .InitUp => j.knows(j.start + k, i.a).cell != NONE
+        .GetCell | .SetCell | .InitCell => true
+        _ => false
+    }
+}
+
+/// Whether what is around a function is the same variable or value for good.
+fn Best.is_around(b: Best, u: Around) -> bool { u.cell != NONE || u.v is .Obj(_) | .Num(_) }
+
+/// Whether an instruction gives something to the object a constructor was called for, right in there, or to one that was made shortly
+/// before it.
+fn Best.of_new(b: Best, j: Comper, k: u32) -> bool {
+    let w = j.within[j.ctx[k.to_u64()].to_u64()]
+    let r = j.code[k.to_u64()].a
+    if w.made && r == w.off { return true }
+    let m = k
+    while m > b.lo && k - m < 200 {
+        m -= 1
+        let i = j.code[m.to_u64()]
+        if i.a == r && i.op is .Object | .Make | .Array { return true }
+    }
+    false
+}
+
+/// The `Make` whose object an instruction gives a property it was already made for, or NONE.
+fn Comper.def_of(j: Comper, k: u32) -> u32 {
+    let m = k
+    while m != 0 && j.code[m.to_u64()].op is .Def { m -= 1 }
+    if j.code[m.to_u64()].op is .Make && k - m <= j.code[m.to_u64()].c { m } else { NONE }
+}
+
+/// Takes the instructions from the loop's first apart into blocks. False if there is no way round.
+fn Best.cut(mut b: Best, j: Comper, p: Prog) -> bool {
+    b.blks = []
+    b.turns = []
+    b.blks.push(Blk.new(b.head, 0))
+    let begins: Vec<u32> = Vec.filled((b.hi - b.lo + 1).to_u64(), NONE)
+    let todo: Vec<u32> = [b.head]
+    begins[(b.head - b.lo).to_u64()] = 1
+    b.blks.push(Blk.new(b.head, b.head * 4 + 4))
+    b.blks[0].yes = 1
+    let n = 0u64
+    while n < todo.len() {
+        let from = todo[n]
+        n += 1
+        let me = begins[(from - b.lo).to_u64()].to_u64()
+        let k = from
+        let (yes, no, jump) = (NONE, NONE, NONE)
+        loop {
+            if k > b.hi || k != from && j.label[k.to_u64()] {
+                yes = if b.flat && k <= b.hi && j.looped(k) { OUT | k } else { k }
+                break
+            }
+            if !b.able(j, p, k) {
+                yes = OUT | k
+                break
+            }
+            let i = j.code[k.to_u64()]
+            k += 1
+            if jumps(i.op) {
+                jump = k - 1
+                yes = i.c - j.start
+                if !(i.op is .Jmp) && yes != k {
+                    let s = b.sure[(jump - b.lo).to_u64()]
+                    if s == SURE_NO { yes = k } else if s != SURE_YES { no = k }
+                }
+                break
+            }
+        }
+        b.blks[me].to = k
+        b.blks[me].jump = jump
+        let ways: Vec<u32> = [yes, no]
+        for w in 0..2u64 {
+            let t = ways[w]
+            if t == NONE || t & OUT != 0 { continue }
+            if t < b.lo || t > b.hi || b.flat && (t < k || j.looped(t)) {
+                ways[w] = OUT | t
+                continue
+            }
+            let x = (t - b.lo).to_u64()
+            if begins[x] == NONE {
+                begins[x] = b.blks.len().to_u32()
+                b.blks.push(Blk.new(t, t * 4 + 4))
+                todo.push(t)
+            }
+            ways[w] = begins[x]
+        }
+        b.blks[me].yes = ways[0]
+        b.blks[me].no = ways[1]
+    }
+    if b.flat {
+        let much = 0u32
+        for x in b.blks[1..] { much += x.to - x.from }
+        return much >= 4
+    }
+    // Whatever does not come round again is outside.
+    let round: Vec<bool> = Vec.filled(b.blks.len(), false)
+    round[1] = true
+    let any = false
+    loop {
+        let more = false
+        for x in 1..b.blks.len() {
+            if round[x] && x != 1 { continue }
+            for t in [b.blks[x].yes, b.blks[x].no] {
+                if t == NONE || t & OUT != 0 || !round[t.to_u64()] { continue }
+                if x == 1 && !any {
+                    any = true
+                    more = true
+                }
+                if !round[x] {
+                    round[x] = true
+                    more = true
+                }
+            }
+        }
+        if !more { break }
+    }
+    let back = false
+    for x in 1..b.blks.len() {
+        if !round[x] { continue }
+        for t in [b.blks[x].yes, b.blks[x].no] { if t == 1 { back = true } }
+        if b.blks[x].yes != NONE && b.blks[x].yes & OUT == 0 && !round[b.blks[x].yes.to_u64()] { b.blks[x].yes = OUT | b.blks[b.blks[x].yes.to_u64()].from }
+        if b.blks[x].no != NONE && b.blks[x].no & OUT == 0 && !round[b.blks[x].no.to_u64()] { b.blks[x].no = OUT | b.blks[b.blks[x].no.to_u64()].from }
+    }
+    back
+}
+
+/// Whether a loop begins with an instruction, or what stands before one.
+fn Comper.looped(j: Comper, k: u32) -> bool { j.places[k.to_u64()].last != 0 || j.places[k.to_u64()].gate != NONE }
+
+/// Puts the blocks in an order in which each comes after all that lead to it, but for the ways back, and finds which block all ways
+/// to each lead through.
+fn Best.sort(mut b: Best) {
+    let n = b.blks.len()
+    for x in 0..n {
+        b.blks[x].order = NONE
+        b.blks[x].preds = []
+        b.blks[x].dom = NONE
+    }
+    let done: Vec<bool> = Vec.filled(n, false)
+    let after: Vec<u32> = []
+    let stack: Vec<(u32, u32)> = [(0, 0)]
+    done[0] = true
+    while stack.len() != 0 {
+        let top = stack.len() - 1
+        let (x, way) = stack[top]
+        if way == 2 {
+            after.push(x)
+            stack = stack[..top].to_vec()
+            continue
+        }
+        stack[top] = (x, way + 1)
+        // The way out of a condition last: then the body of a loop comes before what is behind it.
+        let t = if way == 0 { b.blks[x.to_u64()].no } else { b.blks[x.to_u64()].yes }
+        if t == NONE || t & OUT != 0 { continue }
+        if !done[t.to_u64()] {
+            done[t.to_u64()] = true
+            stack.push((t, 0))
+        }
+    }
+    b.order = []
+    let k = after.len()
+    while k != 0 {
+        k -= 1
+        b.blks[after[k].to_u64()].order = b.order.len().to_u32()
+        b.order.push(after[k])
+    }
+    for x in b.order.clone() {
+        let (yes, no) = (b.blks[x.to_u64()].yes, b.blks[x.to_u64()].no)
+        for t in [yes, no] { if t != NONE && t & OUT == 0 { b.blks[t.to_u64()].preds.push(x) } }
+    }
+    b.blks[0].dom = 0
+    loop {
+        let changed = false
+        for x in b.order.clone() {
+            if x == 0 { continue }
+            let d = NONE
+            for q in b.blks[x.to_u64()].preds.clone() {
+                if b.blks[q.to_u64()].dom == NONE { continue }
+                if d == NONE { d = q } else {
+                    let e = q
+                    while d != e { if b.blks[d.to_u64()].order > b.blks[e.to_u64()].order { d = b.blks[d.to_u64()].dom } else { e = b.blks[e.to_u64()].dom } }
+                }
+            }
+            if b.blks[x.to_u64()].dom != d {
+                b.blks[x.to_u64()].dom = d
+                changed = true
+            }
+        }
+        if !changed { return }
+    }
+}
+
+/// Whether all ways to block `y` lead through `x`.
+fn Best.over(b: Best, x: u32, y: u32) -> bool {
+    let z = y
+    while b.blks[z.to_u64()].order > b.blks[x.to_u64()].order { z = b.blks[z.to_u64()].dom }
+    z == x
+}
+
+/// Finds the loops in it, and gives each a block before it, and a block to every way that both parts and meets others. False if there
+/// is a way into the middle of a loop.
+fn Best.find_turns(mut b: Best) -> bool {
+    b.sort()
+    let n = b.blks.len()
+    for x in b.order.clone() {
+        for t in [b.blks[x.to_u64()].yes, b.blks[x.to_u64()].no] {
+            if t == NONE || t & OUT != 0 || b.blks[t.to_u64()].order > b.blks[x.to_u64()].order { continue }
+            if !b.over(t, x) { return false }
+            let at = NONE
+            for y in 0..b.turns.len() { if b.turns[y].head == t { at = y.to_u32() } }
+            if at == NONE {
+                at = b.turns.len().to_u32()
+                b.turns.push(Turn { head: t, pre: NONE, up: NONE, deep: 1, has: Vec.filled(n, false), writes: 0, snap: NONE })
+                b.turns[at.to_u64()].has[t.to_u64()] = true
+            }
+            let todo: Vec<u32> = [x]
+            while todo.len() != 0 {
+                let y = todo.pop() ?? 0
+                if b.turns[at.to_u64()].has[y.to_u64()] { continue }
+                b.turns[at.to_u64()].has[y.to_u64()] = true
+                for q in b.blks[y.to_u64()].preds { todo.push(q) }
+            }
+        }
+    }
+    // The one around each is the smallest other one that has its first block.
+    let size: Vec<u64> = []
+    for t in b.turns {
+        let s = 0u64
+        for h in t.has { if h { s += 1 } }
+        size.push(s)
+    }
+    for x in 0..b.turns.len() {
+        for y in 0..b.turns.len() {
+            if x == y || !b.turns[y].has[b.turns[x].head.to_u64()] || size[y] <= size[x] { continue }
+            if b.turns[x].up == NONE || size[y] < size[b.turns[x].up.to_u64()] { b.turns[x].up = y.to_u32() }
+        }
+    }
+    for x in 0..b.turns.len() {
+        let u = b.turns[x].up
+        while u != NONE {
+            b.turns[x].deep += 1
+            u = b.turns[u.to_u64()].up
+        }
+    }
+    for x in 0..n {
+        let best = NONE
+        for y in 0..b.turns.len() { if b.turns[y].has[x] && (best == NONE || size[y] < size[best.to_u64()]) { best = y.to_u32() } }
+        b.blks[x].turn = best
+    }
+    for x in 0..b.turns.len() {
+        let head = b.turns[x].head
+        if head == 1 {
+            b.turns[x].pre = 0
+            continue
+        }
+        // Before the first instruction of the loop, as they lie in the code.
+        let key = NONE
+        for y in 0..n { if b.turns[x].has[y] { key = std.num.min(key, b.blks[y].key) } }
+        let pre = b.add_blk(b.blks[head.to_u64()].from, key - 2, b.turns[x].up)
+        b.turns[x].pre = pre
+        for y in 0..n {
+            if b.turns[x].has[y] { continue }
+            if b.blks[y].yes == head { b.blks[y].yes = pre }
+            if b.blks[y].no == head { b.blks[y].no = pre }
+        }
+        b.blks[pre.to_u64()].yes = head
+    }
+    b.sort()
+    for x in 0..b.blks.len() {
+        if b.blks[x].order == NONE || b.blks[x].no == NONE { continue }
+        for w in 0..2 {
+            let t = if w == 0 { b.blks[x].yes } else { b.blks[x].no }
+            if t & OUT != 0 || b.blks[t.to_u64()].preds.len() < 2 { continue }
+            // It belongs to the innermost loop that has both ends.
+            let u = b.blks[x].turn
+            while u != NONE && !b.turns[u.to_u64()].has[t.to_u64()] { u = b.turns[u.to_u64()].up }
+            let mid = b.add_blk(b.blks[t.to_u64()].from, b.blks[x].key + 1, u)
+            b.blks[mid.to_u64()].yes = t
+            if w == 0 { b.blks[x].yes = mid } else { b.blks[x].no = mid }
+        }
+    }
+    b.sort()
+    true
+}
+
+fn Best.add_blk(mut b: Best, from: u32, key: u32, turn: u32) -> u32 {
+    let x = b.blks.len().to_u32()
+    let n = Blk.new(from, key)
+    n.turn = turn
+    b.blks.push(n)
+    for t in 0..b.turns.len() { b.turns[t].has.push(false) }
+    let u = turn
+    while u != NONE {
+        b.turns[u.to_u64()].has[x.to_u64()] = true
+        u = b.turns[u.to_u64()].up
+    }
+    x
+}
+
+/// Whether a block is run every time round, in the loop it is in and in all around that.
+fn Best.always(b: Best, x: u32) -> bool {
+    let (y, u) = (x, b.blks[x.to_u64()].turn)
+    while u != NONE {
+        if !b.every(y, u) { return false }
+        y = b.turns[u.to_u64()].pre
+        u = b.turns[u.to_u64()].up
+    }
+    true
+}
+
+/// Whether a block is run every time round in loop `u`, which has it.
+fn Best.every(b: Best, x: u32, u: u32) -> bool {
+    let head = b.turns[u.to_u64()].head
+    for q in b.blks[head.to_u64()].preds { if b.turns[u.to_u64()].has[q.to_u64()] && !b.over(x, q) { return false } }
+    true
+}
+
+fn Best.reg(mut b: Best, r: u32) {
+    if b.rid[r.to_u64()] != NONE { return }
+    b.rid[r.to_u64()] = b.regs.len().to_u32()
+    b.regs.push(r)
+}
+
+fn Best.val(mut b: Best, kind: u32, k: u32, reg: u32, blk: u32) -> u32 {
+    b.vals.push(Val { kind, k, reg, blk, t: 0, want: 0, args: [] })
+    b.vals.len().to_u32() - 1
+}
+
+/// Finds out which value each instruction reads.
+fn Best.name(mut b: Best, j: Comper, p: Prog, l: Lives) {
+    let size = (b.hi - b.lo + 1).to_u64()
+    b.regs = []
+    b.rid = Vec.filled(j.regs.to_u64() + 1, NONE)
+    b.vals = []
+    b.ua = Vec.filled(size, NONE)
+    b.ub = Vec.filled(size, NONE)
+    b.uc = Vec.filled(size, NONE)
+    b.ud = Vec.filled(size, NONE)
+    b.def = Vec.filled(size, NONE)
+    let wrote: Vec<Vec<bool>> = []
+    for x in 0..b.blks.len() {
+        if b.blks[x].order == NONE { continue }
+        for k in b.blks[x].from..b.blks[x].to {
+            let i = j.code[k.to_u64()]
+            let m = parts_of(i.op)
+            if m & (R_A | W_A) != 0 || i.op is .Closure { b.reg(i.a) }
+            if m & R_B != 0 { b.reg(i.b) }
+            if m & R_C != 0 { b.reg(i.c) }
+            if m & (W_PAIR | R_PAIR) != 0 { b.reg(i.a + 1) }
+            if m & R_ITER != 0 {
+                b.reg(i.b)
+                b.reg(i.b + 1)
+            }
+            if i.op is .Closure | .Rest { for r in j.taken_by(p, k) { b.reg(r) } }
+            if i.op is .GetUp | .SetUp | .InitUp && b.by_reg(j, k) != NONE { b.reg(b.by_reg(j, k)) }
+            if m & (R_CALL | R_NEW) != 0 { for n in 0..std.num.max(i.c + 2, 10) { b.reg(std.num.min(i.b + n, j.regs)) } }
+        }
+    }
+    let count = b.regs.len()
+    for _ in b.turns { wrote.push(Vec.filled(count, false)) }
+    for x in 0..b.blks.len() {
+        if b.blks[x].order == NONE { continue }
+        for k in b.blks[x].from..b.blks[x].to {
+            let i = j.code[k.to_u64()]
+            let list: Vec<u32> = []
+            if (parts_of(i.op) & W_A != 0 || i.op is .Closure) && !(i.op is .New) { list.push(i.a) }
+            if i.op is .IterInit { list.push(i.a + 1) }
+            if i.op is .IterNext { list.push(i.b + 1) }
+            // Arguments that a function put in was not given.
+            if i.op is .Call | .CallArr | .New && j.begins[k.to_u64()] != NONE { for n in b.given_from(j, k)..b.params(j, k) { list.push(i.b + 2 + n) } }
+            if i.op is .New { list.push(i.b + 1) }
+            for r in list {
+                let u = b.blks[x].turn
+                while u != NONE {
+                    wrote[u.to_u64()][b.rid[r.to_u64()].to_u64()] = true
+                    u = b.turns[u.to_u64()].up
+                }
+            }
+        }
+    }
+    for x in b.order.clone() {
+        let ins: Vec<u32> = []
+        let from = b.blks[x.to_u64()].from
+        if x == 0 {
+            for r in 0..count { ins.push(b.val(0, NONE, r.to_u32(), 0)) }
+        } else {
+            let turn = NONE
+            for t in 0..b.turns.len() { if b.turns[t].head == x { turn = t.to_u32() } }
+            let preds = b.blks[x.to_u64()].preds.clone()
+            for r in 0..count {
+                if !l.has(from, b.regs[r]) {
+                    ins.push(NONE)
+                    continue
+                }
+                let first = NONE
+                for q in preds { if b.blks[q.to_u64()].outs.len() != 0 { first = b.blks[q.to_u64()].outs[r]; break } }
+                let differ = if turn != NONE { wrote[turn.to_u64()][r] } else { false }
+                if turn == NONE { for q in preds { if b.blks[q.to_u64()].outs[r] != first { differ = true } } }
+                ins.push(if differ { b.val(1, NONE, r.to_u32(), x) } else { first })
+            }
+        }
+        let cur = ins.clone()
+        b.blks[x.to_u64()].ins = ins
+        for k in from..b.blks[x.to_u64()].to {
+            let i = j.code[k.to_u64()]
+            let m = parts_of(i.op)
+            let at = (k - b.lo).to_u64()
+            if m & R_A != 0 { b.ua[at] = cur[b.rid[i.a.to_u64()].to_u64()] }
+            if m & R_B != 0 { b.ub[at] = cur[b.rid[i.b.to_u64()].to_u64()] }
+            if m & R_C != 0 { b.uc[at] = cur[b.rid[i.c.to_u64()].to_u64()] }
+            if m & R_CALL != 0 {
+                b.ub[at] = cur[b.rid[i.b.to_u64()].to_u64()]
+                let f = j.further(k)
+                b.ua[at] = cur[b.rid[(i.b + 1 + f).to_u64()].to_u64()]
+                if i.c >= 1 + f || i.op is .CallArr { b.uc[at] = cur[b.rid[(i.b + 2 + f).to_u64()].to_u64()] }
+                if i.c >= 2 + f && i.op is .Call { b.ud[at] = cur[b.rid[(i.b + 3 + f).to_u64()].to_u64()] }
+            }
+            if i.op is .Mov {
+                cur[b.rid[i.a.to_u64()].to_u64()] = b.ub[at]
+                continue
+            }
+            if i.op is .IterInit {
+                let r = b.rid[(i.a + 1).to_u64()]
+                cur[b.rid[i.a.to_u64()].to_u64()] = b.ub[at]
+                b.def[at] = b.val(2, k, r, x)
+                cur[r.to_u64()] = b.def[at]
+                continue
+            }
+            if i.op is .IterClose { b.ub[at] = cur[b.rid[(i.a + 1).to_u64()].to_u64()] }
+            if i.op is .IterNext {
+                // Two: what is there, and the next place.
+                let (r, s) = (b.rid[i.a.to_u64()], b.rid[(i.b + 1).to_u64()])
+                b.ub[at] = cur[b.rid[i.b.to_u64()].to_u64()]
+                b.uc[at] = cur[s.to_u64()]
+                b.def[at] = b.val(2, k, r, x)
+                cur[r.to_u64()] = b.def[at]
+                cur[s.to_u64()] = b.val(2, k, s, x)
+                continue
+            }
+            if m & R_NEW != 0 { b.ub[at] = cur[b.rid[i.b.to_u64()].to_u64()] }
+            if i.op is .GetUp | .SetUp | .InitUp && b.by_reg(j, k) != NONE { b.uc[at] = cur[b.rid[b.by_reg(j, k).to_u64()].to_u64()] }
+            if i.op is .Closure {
+                let w = j.within[j.ctx[k.to_u64()].to_u64()]
+                let list: Vec<u32> = []
+                for u in p.funs[i.b.to_u64()].ups {
+                    let r = if u & UP_LOCAL != 0 { (u & UP_PLACE) + w.off } else { b.by_reg(j, k) }
+                    list.push(if r == NONE { NONE } else { cur[b.rid[r.to_u64()].to_u64()] })
+                }
+                b.takes.insert(k, list)
+            }
+            if i.op is .Rest {
+                let list: Vec<u32> = []
+                for r in j.taken_by(p, k) { list.push(cur[b.rid[r.to_u64()].to_u64()]) }
+                b.takes.insert(k, list)
+            }
+            if i.op is .Call | .CallArr | .New && j.begins[k.to_u64()] != NONE {
+                // Nothing comes of it here, but the arguments that are missing, and before those the new object.
+                let first = NONE
+                if i.op is .New {
+                    let r = b.rid[(i.b + 1).to_u64()]
+                    first = b.val(2, k, r, x)
+                    cur[r.to_u64()] = first
+                }
+                for n in b.given_from(j, k)..b.params(j, k) {
+                    let r = b.rid[(i.b + 2 + n).to_u64()]
+                    let v = b.val(2, k, r, x)
+                    if first == NONE { first = v }
+                    cur[r.to_u64()] = v
+                }
+                b.def[at] = first
+                continue
+            }
+            if m & W_A != 0 || i.op is .Closure {
+                let r = b.rid[i.a.to_u64()]
+                let v = b.val(2, k, r, x)
+                b.def[at] = v
+                cur[r.to_u64()] = v
+            }
+        }
+        b.blks[x.to_u64()].outs = cur
+    }
+    for v in 0..b.vals.len() {
+        if b.vals[v].kind != 1 { continue }
+        let args: Vec<u32> = []
+        for q in b.blks[b.vals[v].blk.to_u64()].preds { args.push(b.blks[q.to_u64()].outs[b.vals[v].reg.to_u64()]) }
+        b.vals[v].args = args
+    }
+}
+
+/// Which register has the function an instruction belongs to, if that is one of many put in here; else NONE.
+fn Best.by_reg(b: Best, j: Comper, k: u32) -> u32 {
+    let w = j.ctx[k.to_u64()].to_u64()
+    if w != 0 && j.within[w].me == NONE { j.within[w].off - 1 } else { NONE }
+}
+
+/// How many parameters the function has that is put in at a call; with a list every item of it is given to a register, too.
+fn Best.params(b: Best, j: Comper, k: u32) -> u32 {
+    let n = j.within[j.begins[k.to_u64()].to_u64()].params
+    if j.code[k.to_u64()].op is .CallArr { std.num.max(n, j.code[k.to_u64()].c) } else { n }
+}
+
+/// The first one that has to be set there.
+fn Best.given_from(b: Best, j: Comper, k: u32) -> u32 { if j.code[k.to_u64()].op is .CallArr { 0 } else { j.code[k.to_u64()].c } }
+
+fn Best.ask(mut b: Best, v: u32, w: u32) { if v != NONE { b.vals[v.to_u64()].want |= w } }
+
+/// What instructions need their operands to be: noted for values that come from outside or from memory, of which nobody knows
+/// otherwise.
+fn Best.wants(mut b: Best, j: Comper) {
+    for x in b.order.clone() {
+        let always = b.always(x)
+        for k in b.blks[x.to_u64()].from..b.blks[x.to_u64()].to {
+            let at = (k - b.lo).to_u64()
+            let i = j.code[k.to_u64()]
+            let list: Vec<(u32, u32)> = match i.op {
+                .JLt | .JNLt | .JLe | .JNLe => [(b.ua[at], W_NUM | W_PLACE), (b.ub[at], W_NUM | W_PLACE)]
+                .Mod => [(b.ub[at], W_NUM | W_PLACE), (b.uc[at], W_NUM | W_PLACE)]
+                .Add | .Sub | .Mul | .Div | .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor | .Lt | .Gt | .Le | .Ge => [(b.ub[at], W_NUM), (b.uc[at], W_NUM)]
+                .AddN | .SubN | .BitAndN | .ShrN | .BitNot | .Neg | .Inc | .Dec | .ToNumeric | .Plus => [(b.ub[at], W_NUM)]
+                .New => [(b.ub[at], W_OBJ)]
+                .Def => [(b.ua[at], W_OBJ)]
+                .Get => [(b.ub[at], if j.looks[k.to_u64()].shape == IC_STRING { W_STR } else { W_OBJ })]
+                .Set | .JNotLike | .JNotObj => [(b.ua[at], W_OBJ)]
+                .IterInit => [(b.ub[at], W_OBJ)]
+                .IterNext => [(b.ub[at], W_OBJ), (b.uc[at], W_NUM | W_PLACE)]
+                .IterClose => [(b.ub[at], W_NUM | W_PLACE)]
+                .GetIdx => [(b.ub[at], if j.notes[k.to_u64()] == IC_LETTER { W_STR } else { W_OBJ }), (b.uc[at], W_NUM | W_PLACE)]
+                .SetIdx => [(b.ua[at], W_OBJ), (b.ub[at], W_NUM | W_PLACE), (b.uc[at], if j.notes[k.to_u64()] == IC_MIXED { 0 } else { W_NUM })]
+                .GetLen => [(b.ub[at], if j.notes[k.to_u64()] == IC_LETTER { W_STR } else { W_OBJ })]
+                .GetCell => [(b.ub[at], W_CELL)]
+                .SetCell | .InitCell => [(b.ua[at], W_CELL)]
+                .CallArr => [(b.ub[at], W_OBJ)]
+                .Call => if j.begins[k.to_u64()] != NONE { [(b.ub[at], W_OBJ)] } else if j.nat_at(k) is .Array_prototype_push | .Array_prototype_pop { [(b.ub[at], W_OBJ), (b.ua[at], W_OBJ)] } else if j.nat_at(k) is .String_prototype_charCodeAt { [(b.ub[at], W_OBJ), (b.ua[at], W_STR), (b.uc[at], W_NUM | W_PLACE)] } else { [(b.ub[at], W_OBJ), (b.uc[at], W_NUM), (b.ud[at], W_NUM)] }
+                _ => []
+            }
+            for (v, w) in list {
+                if v == NONE { continue }
+                // Only what is certainly asked for: or in the block that has it.
+                if always || b.vals[v.to_u64()].blk == x && b.vals[v.to_u64()].kind == 2 { b.ask(v, w) } else { b.ask(v, w & W_PLACE) }
+            }
+        }
+    }
+    // Where ways meet the same is wanted of all that come. And places are worked out from places.
+    loop {
+        let changed = false
+        for v in 0..b.vals.len() {
+            let w = b.vals[v].want
+            if w == 0 { continue }
+            let list: Vec<(u32, u32)> = []
+            if b.vals[v].kind == 1 { for a in b.vals[v].args { list.push((a, w)) } } else if b.vals[v].kind == 2 && w & W_PLACE != 0 {
+                let k = b.vals[v].k
+                let at = (k - b.lo).to_u64()
+                if j.code[k.to_u64()].op is .Add | .Sub | .Mul | .Div | .AddN | .SubN | .Inc | .Dec | .ToNumeric | .Plus {
+                    list.push((b.ub[at], W_PLACE))
+                    list.push((b.uc[at], W_PLACE))
+                }
+            }
+            for (a, w) in list {
+                if a == NONE || b.vals[a.to_u64()].want | w == b.vals[a.to_u64()].want { continue }
+                b.vals[a.to_u64()].want |= w
+                changed = true
+            }
+        }
+        if !changed { return }
+    }
+}
+
+/// The kind of value a wish stands for, if it is one wish only.
+fn wish(w: u32) -> u32 {
+    match w & ~W_PLACE {
+        W_NUM => T_DBL
+        W_OBJ => T_OBJ
+        W_STR => T_STR
+        W_CELL => T_CELL
+        _ => T_ANY
+    }
+}
+
+fn small(n: f64) -> bool { n == n.trunc() && n >= -2147483648.0 && n <= 2147483647.0 && std.f64.to_bits(n) != 0x8000_0000_0000_0000 }
+
+fn Best.ty(b: Best, v: u32) -> u32 { if v == NONE { T_ANY } else { b.vals[v.to_u64()].t } }
+
+/// What kind of value instruction `k` makes, from what its operands are; 0 while that is not known.
+fn Best.made(b: Best, j: Comper, p: Prog, v: u32) -> u32 {
+    let k = b.vals[v.to_u64()].k
+    let at = (k - b.lo).to_u64()
+    let i = j.code[k.to_u64()]
+    let less = j.flaws[k.to_u64()] & 15 != 0
+    let place = b.vals[v.to_u64()].want & W_PLACE != 0
+    let (s, t) = (b.ty(b.ub[at]), b.ty(b.uc[at]))
+    match i.op {
+        .Undef => T_UNDEF
+        .Null => T_NULL
+        .True | .False | .Lt | .Gt | .Le | .Ge | .SEq | .SNe | .Not | .Take => T_BOOL
+        .Hole => T_REST
+        .Int => if i.b < 0x8000_0000 { T_INT } else { T_DBL }
+        .Num => if small(p.nums[i.b.to_u64()]) { T_INT } else { T_DBL }
+        .Str => T_STR
+        .Make | .Object | .Array | .Closure | .Rest | .PushAll => T_OBJ
+        .NewCell | .FreshCell => T_CELL
+        .New => if v == b.def[at] { T_OBJ } else { T_UNDEF }
+        .Inc | .Dec => if s == 0 { 0 } else if s == T_INT && !less { T_INT } else { T_DBL }
+        .AddN | .SubN => if s == 0 { 0 } else if s == T_INT && !less && small(p.nums[i.c.to_u64()]) { T_INT } else { T_DBL }
+        .ToNumeric | .Plus => if s == 0 { 0 } else if s == T_INT { T_INT } else { T_DBL }
+        .Add | .Sub | .Mul => if s == 0 || t == 0 { 0 } else if s == T_INT && t == T_INT && place && !less { T_INT } else { T_DBL }
+        .Mod => if s == 0 || t == 0 { 0 } else if s == T_INT && t == T_INT && !less { T_INT } else { T_DBL }
+        .Div => if s == 0 || t == 0 { 0 } else if s == T_INT && place && !less && b.halves(j, b.uc[at]) != 0 { T_INT } else { T_DBL }
+        .Neg => T_DBL
+        .Shl | .Shr | .BitAnd | .BitOr | .BitXor | .BitAndN | .ShrN | .BitNot => T_INT
+        .UShr => {
+            let c = b.uc[at]
+            if c != NONE && b.vals[c.to_u64()].kind == 2 && j.code[b.vals[c.to_u64()].k.to_u64()].op is .Int && j.code[b.vals[c.to_u64()].k.to_u64()].b & 31 != 0 { T_INT } else { T_DBL }
+        }
+        .GetLen | .IterInit => T_INT
+        .IterClose => T_UNDEF
+        .IterNext => if v != b.def[at] { T_INT } else if less { T_ANY } else { wish(b.vals[v.to_u64()].want) }
+        .GetIdx => {
+            let n = j.notes[k.to_u64()]
+            if n == IC_LETTER { T_STR } else if n == IC_MIXED { if less { T_ANY } else { wish(b.vals[v.to_u64()].want) } } else if typed_kind(n) < 6 { T_INT } else { T_DBL }
+        }
+        .GetGlobal if j.looks[k.to_u64()].shape != NONE => T_OBJ
+        .Get | .GetCell | .GetGlobal => if less { T_ANY } else { wish(b.vals[v.to_u64()].want) }
+        .GetUp => {
+            let u = j.knows(j.start + k, i.b)
+            match u.v {
+                .Obj(_) => T_OBJ
+                .Num(n) => if small(n) { T_INT } else { T_DBL }
+                _ => if less { T_ANY } else { wish(b.vals[v.to_u64()].want) }
+            }
+        }
+        .Call => {
+            if j.begins[k.to_u64()] != NONE { return T_UNDEF }
+            match j.nat_at(k) {
+                .Math_floor | .Math_ceil | .Math_trunc => if place && !less { T_INT } else { T_DBL }
+                .Math_imul | .String_prototype_charCodeAt | .Array_prototype_push => T_INT
+                .Math_max | .Math_min => {
+                    let (s, t) = (b.ty(b.uc[at]), b.ty(b.ud[at]))
+                    if s == 0 || t == 0 { 0 } else if s == T_INT && t == T_INT { T_INT } else { T_DBL }
+                }
+                .Array_prototype_pop => if less { T_ANY } else { wish(b.vals[v.to_u64()].want) }
+                _ => T_DBL
+            }
+        }
+        _ => T_ANY
+    }
+}
+
+/// What a register is taken to have at the beginning: a whole number, if it has one now, or got one just before the loop.
+fn Best.hoped(b: Best, j: Comper, r: u32, want: u32) -> u32 {
+    let t = wish(want)
+    if t != T_DBL || b.careful != 0 { return t }
+    let reg = b.regs[r.to_u64()]
+    if reg.to_u64() < j.peeks.len() && j.peeks[reg.to_u64()] { return T_INT }
+    let k = b.lo
+    while k != 0 {
+        k -= 1
+        let i = j.code[k.to_u64()]
+        if parts_of(i.op) & W_A == 0 || i.a != reg { continue }
+        if i.op is .Mov {
+            reg = i.b
+            continue
+        }
+        return if i.op is .GetLen || i.op is .Int && i.b < 0x8000_0000 { T_INT } else { T_DBL }
+    }
+    T_DBL
+}
+
+/// How often something is halved that is divided by a value, if that is a power of two; else 0.
+fn Best.halves(b: Best, j: Comper, v: u32) -> u32 {
+    if v == NONE || b.vals[v.to_u64()].kind != 2 { return 0 }
+    let i = j.code[b.vals[v.to_u64()].k.to_u64()]
+    if !(i.op is .Int) || i.b < 2 || i.b > 0x4000_0000 || i.b & (i.b - 1) != 0 { return 0 }
+    let n: u32 = 0
+    while i.b >> n != 1 { n += 1 }
+    n
+}
+
+/// Whether `a` is what the register of `v` has before the loop. Another register's may come round, too.
+fn Best.enters(b: Best, v: u64, a: u32) -> bool { a != NONE && b.vals[a.to_u64()].kind == 0 && b.vals[a.to_u64()].reg == b.vals[v].reg }
+
+/// Says of every value what it is.
+fn Best.types(mut b: Best, j: Comper, p: Prog) {
+    for v in 0..b.vals.len() {
+        if b.vals[v].kind != 0 { continue }
+        b.vals[v].t = if b.careful > 1 { T_ANY } else { b.hoped(j, b.vals[v].reg, b.vals[v].want) }
+    }
+    // Those that are only the beginning of what a loop changes become what the loop makes of them.
+    let first: Vec<bool> = Vec.filled(b.vals.len(), false)
+    for v in 0..b.vals.len() { if b.vals[v].kind == 1 && b.vals[v].blk == 1 { first[v] = true } }
+    loop {
+        let changed = false
+        for v in 0..b.vals.len() {
+            let t = b.vals[v].t
+            if b.vals[v].kind == 2 { t |= b.made(j, p, v.to_u32()) } else if b.vals[v].kind == 1 {
+                for a in b.vals[v].args {
+                    if first[v] && b.enters(v, a) && b.careful < 2 { continue }
+                    t |= b.ty(a)
+                }
+            }
+            if held(t) == H_ANY && (first[v] || !(t is T_UNDEF | T_NULL | T_REST)) { t = T_ANY }
+            if t == T_NUM { t = T_DBL }
+            if t != b.vals[v].t {
+                b.vals[v].t = t
+                changed = true
+            }
+        }
+        if changed { continue }
+        // Nothing but itself comes round: then it is what is wanted of it.
+        for v in 0..b.vals.len() {
+            if first[v] && b.vals[v].t == 0 {
+                b.vals[v].t = b.hoped(j, b.vals[v].reg, b.vals[v].want)
+                changed = true
+                break
+            }
+        }
+        if !changed { break }
+    }
+    for v in 0..b.vals.len() {
+        if !first[v] || b.careful > 1 { continue }
+        for a in b.vals[v].args.clone() { if b.enters(v, a) { b.vals[a.to_u64()].t = b.vals[v].t } }
+    }
+}

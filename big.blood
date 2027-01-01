@@ -1,0 +1,720 @@
+/// Whole numbers of any size, what `1n` is. One of up to 64 bits is in `low` and has no memory of its own; a longer one has all its words in `more`, the last of them not 0.
+namespace vein
+
+pub struct Big { neg: bool, low: u64, more: Vec<u64> }
+
+pub fn Big.zero() -> Big { Big { neg: false, low: 0, more: [] } }
+pub fn Big.one() -> Big { Big { neg: false, low: 1, more: [] } }
+pub fn Big.from_u64(n: u64) -> Big { Big { neg: false, low: n, more: [] } }
+pub fn Big.from_i64(n: i64) -> Big { Big { neg: n < 0, low: if n < 0 { std.u64.wrapping_sub(0, n.cast_unsigned()) } else { n.cast_unsigned() }, more: [] } }
+pub fn Big.twin(x: Big) -> Big { if x.more.len() == 0 { Big { neg: x.neg, low: x.low, more: [] } } else { Big { neg: x.neg, low: 0, more: x.more.clone() } } }
+pub fn Big.is_zero(x: Big) -> bool { x.low == 0 && x.more.len() == 0 }
+pub fn Big.is_neg(x: Big) -> bool { x.neg }
+
+/// A number of these words, some of which may be 0 at the end.
+fn made(neg: bool, move v: Vec<u64>) -> Big {
+    let n = v.len()
+    while n != 0 && v[n - 1] == 0 { n -= 1 }
+    if n < 2 {
+        let low = if n == 0 { 0u64 } else { v[0] }
+        return Big { neg: neg && low != 0, low, more: [] }
+    }
+    v.truncate(n)
+    Big { neg, low: 0, more: move v }
+}
+
+fn Big.signed(neg: bool, low: u64) -> Big { Big { neg: neg && low != 0, low, more: [] } }
+
+pub fn Big.neg(x: Big) -> Big {
+    let r = x.twin()
+    r.neg = !x.neg && !x.is_zero()
+    r
+}
+
+pub fn Big.bit_len(x: Big) -> u64 {
+    let n = x.more.len()
+    if n == 0 { 64 - x.low.leading_zeros() } else { n * 64 - x.more[n - 1].leading_zeros() }
+}
+
+/// The value modulo 2^64.
+pub fn Big.to_u64(x: Big) -> u64 {
+    let w = if x.more.len() == 0 { x.low } else { x.more[0] }
+    if x.neg { std.u64.wrapping_sub(0, w) } else { w }
+}
+
+/// How far to shift, or how often to multiply: what is too much either way is given as 2^48.
+pub fn Big.amount(x: Big) -> u64 { if x.more.len() != 0 || x.low > 0xffff_ffff_ffff { 0x1_0000_0000_0000 } else { x.low } }
+
+// What follows works on words alone, the lowest first.
+
+fn cmp_words(a: [u64], b: [u64]) -> Ordering {
+    if a.len != b.len { return if a.len < b.len { .Less } else { .Greater } }
+    let i = a.len
+    while i != 0 {
+        i -= 1
+        if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } }
+    }
+    .Equal
+}
+
+/// out[at..] += a, and what is left over is carried on for as long as there are words.
+fn add_at(mut out: [u64], at: u64, a: [u64]) -> bool requires at <= out.len && a.len <= out.len - at {
+    let c = false
+    for i in 0..a.len { let (s, d) = out[at + i].carrying_add(a[i], c); out[at + i] = s; c = d }
+    let i = at + a.len
+    while c && i < out.len { let (s, d) = out[i].carrying_add(0, true); out[i] = s; c = d; i += 1 }
+    c
+}
+
+/// out[at..] -= a, borrowing from as many words as there are; true when that was not enough.
+fn sub_at(mut out: [u64], at: u64, a: [u64]) -> bool requires at <= out.len && a.len <= out.len - at {
+    let c = false
+    for i in 0..a.len { let (s, d) = out[at + i].borrowing_sub(a[i], c); out[at + i] = s; c = d }
+    let i = at + a.len
+    while c && i < out.len { let (s, d) = out[i].borrowing_sub(0, true); out[i] = s; c = d; i += 1 }
+    c
+}
+
+fn sum_words(a: [u64], b: [u64], move room: Vec<u64>) -> Vec<u64> requires b.len <= a.len {
+    let out = words_for(a.len, move room)
+    let c = false
+    for i in 0..b.len { let (s, d) = a[i].carrying_add(b[i], c); out[i] = s; c = d }
+    for i in b.len..a.len { let (s, d) = a[i].carrying_add(0, c); out[i] = s; c = d }
+    if c { out.push(1) }
+    out
+}
+
+/// out[at..] += a * y; gives the word that comes after. Four at a time, so that what is carried stays in the processor's flag.
+fn mul_add(mut out: [u64], at: u64, a: [u64], y: u64) -> u64 requires at <= out.len && a.len <= out.len - at {
+    let (carry, i): (u64, u64) = (0, 0)
+    while i + 4 <= a.len {
+        let (p, q, r, t) = (a[i].mul_wide(y), a[i + 1].mul_wide(y), a[i + 2].mul_wide(y), a[i + 3].mul_wide(y))
+        let (s0, c0) = p.lo.carrying_add(carry, false)
+        let (s1, c1) = q.lo.carrying_add(p.hi, c0)
+        let (s2, c2) = r.lo.carrying_add(q.hi, c1)
+        let (s3, c3) = t.lo.carrying_add(r.hi, c2)
+        let (h, _) = t.hi.carrying_add(0, c3)
+        let (t0, d0) = out[at + i].carrying_add(s0, false)
+        let (t1, d1) = out[at + i + 1].carrying_add(s1, d0)
+        let (t2, d2) = out[at + i + 2].carrying_add(s2, d1)
+        let (t3, d3) = out[at + i + 3].carrying_add(s3, d2)
+        let (k, _) = h.carrying_add(0, d3)
+        out[at + i] = t0
+        out[at + i + 1] = t1
+        out[at + i + 2] = t2
+        out[at + i + 3] = t3
+        carry = k
+        i += 4
+    }
+    while i < a.len {
+        let w = a[i].mul_wide(y)
+        let (s, c) = w.lo.add_carry(carry, 0)
+        let (t, d) = out[at + i].add_carry(s, 0)
+        out[at + i] = t
+        carry = w.hi.wrapping_add(c).wrapping_add(d)
+        i += 1
+    }
+    carry
+}
+
+/// out[at..] -= a * y; gives what the word that comes after is to be made less by.
+fn mul_sub(mut out: [u64], at: u64, a: [u64], y: u64) -> u64 requires at <= out.len && a.len <= out.len - at {
+    let carry: u64 = 0
+    for i in 0..a.len {
+        let w = a[i].mul_wide(y)
+        let (s, c) = w.lo.add_carry(carry, 0)
+        let (t, d) = out[at + i].sub_borrow(s, 0)
+        out[at + i] = t
+        carry = w.hi.wrapping_add(c).wrapping_add(d)
+    }
+    carry
+}
+
+/// `n` words to write over, in memory something else had unless that is much too large.
+fn words_for(n: u64, move room: Vec<u64>) -> Vec<u64> ensures { r => r.len() == n } {
+    if room.cap() < n || room.cap() > n * 4 + 16 { return Vec.filled(n, 0) }
+    if room.len() > n { room.truncate(n) }
+    while room.len() < n { room.push(0) }
+    room
+}
+
+/// a * y, written over `out`.
+fn by_word(a: [u64], y: u64, move room: Vec<u64>) -> Vec<u64> {
+    let out = words_for(a.len, move room)
+    let (carry, i): (u64, u64) = (0, 0)
+    while i + 4 <= a.len {
+        let (p, q, r, t) = (a[i].mul_wide(y), a[i + 1].mul_wide(y), a[i + 2].mul_wide(y), a[i + 3].mul_wide(y))
+        let (s0, c0) = p.lo.carrying_add(carry, false)
+        let (s1, c1) = q.lo.carrying_add(p.hi, c0)
+        let (s2, c2) = r.lo.carrying_add(q.hi, c1)
+        let (s3, c3) = t.lo.carrying_add(r.hi, c2)
+        let (h, _) = t.hi.carrying_add(0, c3)
+        out[i] = s0
+        out[i + 1] = s1
+        out[i + 2] = s2
+        out[i + 3] = s3
+        carry = h
+        i += 4
+    }
+    while i < a.len {
+        let w = a[i].mul_wide(y)
+        let (s, c) = w.lo.add_carry(carry, 0)
+        out[i] = s
+        carry = w.hi.wrapping_add(c)
+        i += 1
+    }
+    if carry != 0 { out.push(carry) }
+    out
+}
+
+const KARATSUBA: u64 = 36
+
+/// out += a * b, for an `out` that has room for all of it.
+fn mul_into(mut out: [u64], a: [u64], b: [u64]) requires a.len <= out.len && b.len <= out.len - a.len {
+    if a.len < b.len { mul_into(mut out, b, a); return }
+    if b.len < KARATSUBA {
+        for i in 0..b.len {
+            let c = mul_add(mut out, i, a, b[i])
+            if i + a.len < out.len { let one = [c]; let _ = add_at(mut out, i + a.len, one) }
+        }
+        return
+    }
+    if a.len > b.len + b.len / 2 {
+        // A long one by a shorter one: a piece as long as the shorter one at a time.
+        let at: u64 = 0
+        while at < a.len {
+            let n = std.num.min(b.len, a.len - at)
+            let r = product(a[at..at + n], b)
+            let _ = add_at(mut out, at, r)
+            at += n
+        }
+        return
+    }
+    let h = (a.len + 1) / 2
+    let low = product(a[..h], b[..h])
+    let high = product(a[h..], b[h..])
+    let _ = add_at(mut out, 0, low)
+    let _ = add_at(mut out, 2 * h, high)
+    let (x, p) = gap_words(a[..h], a[h..])
+    let (y, q) = gap_words(b[..h], b[h..])
+    let mid = product(x, y)
+    // low + high - (a0 - a1)(b0 - b1), which is never less than nothing.
+    let all: Vec<u64> = Vec.filled(2 * h + 1, 0)
+    let _ = add_at(mut all, 0, low)
+    let _ = add_at(mut all, 0, high)
+    if p == q { let _ = sub_at(mut all, 0, mid) } else { let _ = add_at(mut all, 0, mid) }
+    let _ = add_at(mut out, h, trimmed(all))
+}
+
+fn trimmed(a: [u64]) -> [u64] {
+    let n = a.len
+    while n != 0 && a[n - 1] == 0 { n -= 1 }
+    a[..n]
+}
+
+/// How far two numbers are apart, and whether the second is the greater.
+fn gap_words(a: [u64], b: [u64]) -> (Vec<u64>, bool) {
+    let (x, y) = (trimmed(a), trimmed(b))
+    if cmp_words(x, y) is .Less { (less_words(y, x, []), true) } else { (less_words(x, y, []), false) }
+}
+
+/// a - b, which is not less than nothing.
+fn less_words(a: [u64], b: [u64], move room: Vec<u64>) -> Vec<u64> requires b.len <= a.len {
+    let out = words_for(a.len, move room)
+    let c = false
+    for i in 0..b.len { let (s, d) = a[i].borrowing_sub(b[i], c); out[i] = s; c = d }
+    for i in b.len..a.len { let (s, d) = a[i].borrowing_sub(0, c); out[i] = s; c = d }
+    out
+}
+
+/// All a.len + b.len words of a * b.
+fn product(a: [u64], b: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(a.len + b.len, 0)
+    if a.len != 0 && b.len != 0 { mul_into(mut out, a, b) }
+    out
+}
+
+/// What dividing by `d` is made of, when its highest bit is set: (2^128 - 1) / d - 2^64.
+fn inverse(d: u64) -> u64 { let (q, _) = std.u64.div_rem_wide(std.u64.Wide { lo: 0xffff_ffff_ffff_ffff, hi: ~d }, d) ?? (0u64, 0u64); q }
+
+/// (hi, lo) / d for hi < d, with its inverse.
+fn divide(hi: u64, lo: u64, d: u64, v: u64) -> (u64, u64) {
+    let w = v.mul_wide(hi)
+    let (q0, c) = w.lo.add_carry(lo, 0)
+    let q = w.hi.wrapping_add(hi).wrapping_add(c).wrapping_add(1)
+    let r = lo.wrapping_sub(q.wrapping_mul(d))
+    if r > q0 { q = q.wrapping_sub(1); r = r.wrapping_add(d) }
+    if r >= d { q = q.wrapping_add(1); r = r.wrapping_sub(d) }
+    (q, r)
+}
+
+/// Divides `a` in its own place by a word that is not 0; gives the remainder.
+fn div_word(mut a: [u64], d: u64) -> u64 {
+    let s = d.leading_zeros()
+    let (n, v) = (d << s, inverse(d << s))
+    let i = a.len
+    if s == 0 {
+        let r: u64 = 0
+        while i != 0 { i -= 1; let (q, t) = divide(r, a[i], n, v); a[i] = q; r = t }
+        return r
+    }
+    if i == 0 { return 0 }
+    let r = a[i - 1] >> (64 - s)
+    while i != 0 {
+        i -= 1
+        let next = (a[i] << s) | (if i == 0 { 0u64 } else { a[i - 1] >> (64 - s) })
+        let (q, t) = divide(r, next, n, v)
+        a[i] = q
+        r = t
+    }
+    r >> s
+}
+
+const RECURSIVE: u64 = 80
+
+/// Divides `a` by `b`, whose highest bit is set, in the place of `a`, where the remainder stays. The answer has as many words as `a` has more than `b`; where it would be too much for those it is the most they can be, and the remainder is not less than `b` then.
+fn div_in(mut a: [u64], b: [u64], mut q: [u64]) requires b.len >= 2 && q.len + b.len == a.len {
+    let (n, m) = (b.len, q.len)
+    if m == 0 { return }
+    if m < RECURSIVE || n < RECURSIVE {
+        let (d, e, v) = (b[n - 1], b[n - 2], inverse(b[n - 1]))
+        let j = m
+        while j != 0 {
+            j -= 1
+            let (u2, u1, u0) = (a[j + n], a[j + n - 1], a[j + n - 2])
+            let g: u64 = 0xffff_ffff_ffff_ffff
+            if u2 < d {
+                let (x, r) = divide(u2, u1, d, v)
+                g = x
+                for _ in 0..2u64 {
+                    let w = g.mul_wide(e)
+                    if w.hi < r || (w.hi == r && w.lo <= u0) { break }
+                    g -= 1
+                    let (s, c) = r.add_carry(d, 0)
+                    if c != 0 { break }
+                    r = s
+                }
+            }
+            let c = mul_sub(mut a, j, b, g)
+            let over = c > a[j + n]
+            a[j + n] = a[j + n].wrapping_sub(c)
+            while over && g != 0 {
+                g -= 1
+                let up = add_at(mut a[j..j + n + 1], 0, b)
+                if up { over = false }
+            }
+            q[j] = g
+        }
+        return
+    }
+    if m > n {
+        // As many words at a time as the divisor has.
+        let at = m
+        while at != 0 {
+            let k = if at % n == 0 { n } else { at % n }
+            at -= k
+            div_in(mut a[at..at + k + n], b, mut q[at..at + k])
+        }
+        return
+    }
+    let k = m / 2
+    let (low, high) = (b[..k], b[k..])
+    half(mut a[k..], b, low, high, mut q[k..], k)
+    half(mut a[..n + k], b, low, high, mut q[..k], k)
+}
+
+/// One half of the answer: from the high words of the divisor first, and then put right for its `k` low ones.
+fn half(mut a: [u64], b: [u64], low: [u64], high: [u64], mut q: [u64], k: u64) {
+    let m = q.len
+    let top = a.len - high.len
+    if !(cmp_words(a[top..], high) is .Less) {
+        for i in 0..m { q[i] = 0xffff_ffff_ffff_ffff }
+        // - high * (2^(64 m) - 1)
+        let _ = sub_at(mut a, k + m, high)
+        let _ = add_at(mut a, k, high)
+    } else { div_in(mut a[k..], high, mut q) }
+    let over = sub_at(mut a, 0, trimmed(product(q, low)))
+    while over {
+        let one: [u64; 1] = [1]
+        let _ = sub_at(mut q, 0, one)
+        if add_at(mut a, 0, b) { over = false }
+    }
+}
+
+/// The words of a / b and of what remains.
+fn div_words(a: [u64], b: [u64]) -> (Vec<u64>, Vec<u64>) requires b.len >= 2 {
+    if cmp_words(a, b) is .Less { return ([], to_list(a)) }
+    let s = b[b.len - 1].leading_zeros()
+    let d = left(b, s, false)
+    let u = left(a, s, true)
+    let q: Vec<u64> = Vec.filled(u.len() - d.len(), 0)
+    div_in(mut u, d, mut q)
+    u.truncate(d.len())
+    if s != 0 {
+        for i in 0..u.len() { u[i] = (u[i] >> s) | (if i + 1 < u.len() { u[i + 1] << (64 - s) } else { 0u64 }) }
+    }
+    (q, u)
+}
+
+fn to_list(a: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(a.len)
+    for x in a { out.push(x) }
+    out
+}
+
+/// The words moved up by less than 64 bits; with one word more if `more`.
+fn left(a: [u64], s: u64, more: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(a.len + 1)
+    if s == 0 { for x in a { out.push(x) }; if more { out.push(0) }; return out }
+    let was: u64 = 0
+    for x in a { out.push((x << s) | was); was = x >> (64 - s) }
+    if more { out.push(was) }
+    out
+}
+
+// Arithmetic.
+
+pub fn Big.cmp(x: Big, y: Big) -> Ordering {
+    if x.neg != y.neg { return if x.neg { .Less } else { .Greater } }
+    let r: Ordering = if x.more.len() == 0 && y.more.len() == 0 { if x.low < y.low { .Less } else if x.low > y.low { .Greater } else { .Equal } }
+        else { cmp_words(x.more, y.more) }
+    if !x.neg { r } else if r is .Less { .Greater } else if r is .Greater { .Less } else { .Equal }
+}
+
+pub fn Big.same(x: Big, y: Big) -> bool { x.neg == y.neg && x.low == y.low && x.more.len() == y.more.len() && (x.more.len() == 0 || cmp_words(x.more, y.more) is .Equal) }
+
+pub fn Big.add(x: Big, y: Big) -> Big { sum(x, y, y.neg, []) }
+pub fn Big.sub(x: Big, y: Big) -> Big { sum(x, y, !y.neg, []) }
+pub fn Big.add_in(x: Big, y: Big, move room: Vec<u64>) -> Big { sum(x, y, y.neg, move room) }
+pub fn Big.sub_in(x: Big, y: Big, move room: Vec<u64>) -> Big { sum(x, y, !y.neg, move room) }
+
+/// x + y, taking `neg` for the sign of y.
+fn sum(x: Big, y: Big, neg: bool, move room: Vec<u64>) -> Big {
+    let (m, n) = (x.more.len(), y.more.len())
+    if m == 0 && n == 0 {
+        if x.neg == neg {
+            let (s, c) = x.low.carrying_add(y.low, false)
+            if !c { return Big.signed(neg, s) }
+            return Big { neg, low: 0, more: [s, 1] }
+        }
+        return if x.low >= y.low { Big.signed(x.neg, x.low - y.low) } else { Big.signed(neg, y.low - x.low) }
+    }
+    if m == 0 { return with_word(y.more, neg, x.low, x.neg, move room) }
+    if n == 0 { return with_word(x.more, x.neg, y.low, neg, move room) }
+    if x.neg == neg { return Big { neg, low: 0, more: if m >= n { sum_words(x.more, y.more, move room) } else { sum_words(y.more, x.more, move room) } } }
+    match cmp_words(x.more, y.more) {
+        .Equal => Big.zero()
+        .Greater => made(x.neg, less_words(x.more, y.more, move room))
+        .Less => made(neg, less_words(y.more, x.more, move room))
+    }
+}
+
+fn with_word(a: [u64], neg: bool, w: u64, minus: bool, move room: Vec<u64>) -> Big {
+    let one = [w]
+    if neg == minus { Big { neg, low: 0, more: sum_words(a, one, move room) } } else { made(neg, less_words(a, one, move room)) }
+}
+
+pub fn Big.mul(x: Big, y: Big) -> Big { x.mul_in(y, []) }
+
+/// The same, in memory something else had.
+pub fn Big.mul_in(x: Big, y: Big, move room: Vec<u64>) -> Big {
+    if x.is_zero() || y.is_zero() { return Big.zero() }
+    let neg = x.neg != y.neg
+    if x.more.len() == 0 {
+        if y.more.len() != 0 { return Big { neg, low: 0, more: by_word(y.more, x.low, move room) } }
+        let w = x.low.mul_wide(y.low)
+        return if w.hi == 0 { Big { neg, low: w.lo, more: [] } } else { Big { neg, low: 0, more: [w.lo, w.hi] } }
+    }
+    if y.more.len() == 0 { return Big { neg, low: 0, more: by_word(x.more, y.low, move room) } }
+    made(neg, product(x.more, y.more))
+}
+
+/// The answer without its fraction, and what remains, which has the sign of x. `y` is not 0.
+pub fn Big.div_rem(x: Big, y: Big) -> (Big, Big) {
+    let neg = x.neg != y.neg
+    if y.more.len() == 0 {
+        if y.low == 0 { return (Big.zero(), Big.zero()) }
+        if x.more.len() == 0 { return (Big.signed(neg, x.low / y.low), Big.signed(x.neg, x.low % y.low)) }
+        let q = x.more.clone()
+        let r = div_word(mut q, y.low)
+        return (made(neg, move q), Big.signed(x.neg, r))
+    }
+    if x.more.len() == 0 { return (Big.zero(), x.twin()) }
+    let (q, r) = div_words(x.more, y.more)
+    (made(neg, move q), made(x.neg, move r))
+}
+
+/// Only the remainder.
+pub fn Big.rem(x: Big, y: Big) -> Big {
+    if x.more.len() == 0 && y.more.len() == 0 && y.low != 0 { return Big.signed(x.neg, x.low % y.low) }
+    let (_, r) = x.div_rem(y)
+    r
+}
+
+pub fn Big.pow(x: Big, n: u64) -> Big {
+    if x.more.len() == 0 && x.low == 2 && n != 0 { let r = Big.one().shl(n); r.neg = x.neg && n & 1 == 1; return r }
+    let (r, b, e) = (Big.one(), x.twin(), n)
+    while e != 0 {
+        if e & 1 == 1 { r = r.mul(b) }
+        e >>= 1
+        if e != 0 { b = b.mul(b) }
+    }
+    r
+}
+
+pub fn Big.shl(x: Big, bits: u64) -> Big {
+    if x.is_zero() { return Big.zero() }
+    let (w, s) = (bits / 64, bits % 64)
+    if x.more.len() == 0 && w == 0 && (s == 0 || x.low >> (64 - s) == 0) { return Big { neg: x.neg, low: x.low << s, more: [] } }
+    let n = std.num.max(x.more.len(), 1)
+    let out: Vec<u64> = Vec.with_capacity(w + n + 1)
+    for _ in 0..w { out.push(0) }
+    let was: u64 = 0
+    for i in 0..n {
+        let v = if x.more.len() == 0 { x.low } else { x.more[i] }
+        out.push((v << s) | was)
+        was = if s == 0 { 0u64 } else { v >> (64 - s) }
+    }
+    out.push(was)
+    made(x.neg, move out)
+}
+
+/// Towards less, as if there were no end of bits.
+pub fn Big.shr(x: Big, bits: u64) -> Big {
+    let (w, s) = (bits / 64, bits % 64)
+    let n = std.num.max(x.more.len(), 1)
+    if w >= n { return if x.neg { Big.from_i64(-1) } else { Big.zero() } }
+    let lost = false
+    if x.more.len() == 0 {
+        lost = x.neg && s != 0 && x.low & ((1u64 << s) - 1) != 0
+        return Big.signed(x.neg, (x.low >> s) + (if lost { 1u64 } else { 0u64 }))
+    }
+    let out: Vec<u64> = Vec.with_capacity(n - w + 1)
+    for i in w..n { out.push((x.more[i] >> s) | (if s != 0 && i + 1 < n { x.more[i + 1] << (64 - s) } else { 0u64 })) }
+    if x.neg {
+        for i in 0..w { if x.more[i] != 0 { lost = true } }
+        if s != 0 && x.more[w] & ((1u64 << s) - 1) != 0 { lost = true }
+        if lost { out.push(0); let one: [u64; 1] = [1]; let _ = add_at(mut out, 0, one) }
+    }
+    made(x.neg, move out)
+}
+
+/// The words of a number as two's complement, as many as asked for.
+fn turned(x: Big, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let c = x.neg
+    for i in 0..n {
+        let v = if i < x.more.len() { x.more[i] } else if i == 0 { x.low } else { 0u64 }
+        if x.neg { let (s, d) = (~v).carrying_add(0, c); out.push(s); c = d } else { out.push(v) }
+    }
+    out
+}
+
+/// And back.
+fn back(move v: Vec<u64>, neg: bool) -> Big {
+    if neg {
+        let c = true
+        for i in 0..v.len() { let (s, d) = (~v[i]).carrying_add(0, c); v[i] = s; c = d }
+    }
+    made(neg, move v)
+}
+
+/// 0 is and, 1 is or, 2 is xor.
+pub fn Big.bits(x: Big, y: Big, op: u32) -> Big {
+    if x.more.len() == 0 && y.more.len() == 0 && !x.neg && !y.neg { return Big.from_u64(match op { 0 => x.low & y.low, 1 => x.low | y.low, _ => x.low ^ y.low }) }
+    if !x.neg && !y.neg && x.more.len() != 0 && y.more.len() != 0 {
+        if x.more.len() < y.more.len() { return y.bits(x, op) }
+        let n = y.more.len()
+        let out: Vec<u64> = Vec.with_capacity(x.more.len())
+        match op {
+            0 => { for i in 0..n { out.push(x.more[i] & y.more[i]) } }
+            1 => { for i in 0..n { out.push(x.more[i] | y.more[i]) } }
+            _ => { for i in 0..n { out.push(x.more[i] ^ y.more[i]) } }
+        }
+        if op != 0 { for i in n..x.more.len() { out.push(x.more[i]) } }
+        return made(false, move out)
+    }
+    let n = std.num.max(std.num.max(x.more.len(), y.more.len()), 1) + 1
+    let (a, b) = (turned(x, n), turned(y, n))
+    for i in 0..n { a[i] = match op { 0 => a[i] & b[i], 1 => a[i] | b[i], _ => a[i] ^ b[i] } }
+    let neg = match op { 0 => x.neg && y.neg, 1 => x.neg || y.neg, _ => x.neg != y.neg }
+    back(move a, neg)
+}
+
+pub fn Big.bit_not(x: Big) -> Big { let r = x.add(Big.one()); r.neg() }
+
+/// The value modulo 2^bits, and if `signed` with the highest of those bits for a sign.
+pub fn Big.wrap(x: Big, bits: u64, signed: bool) -> Big {
+    if bits == 0 { return Big.zero() }
+    if bits <= 64 {
+        let v = x.to_u64()
+        if signed { return Big.from_i64((v << (64 - bits)).cast_signed() >> (64 - bits).to_i64()) }
+        return Big.from_u64(if bits == 64 { v } else { v & ((1u64 << bits) - 1) })
+    }
+    if x.bit_len() < bits && (!x.neg || signed) { return x.twin() }
+    let n = (bits + 63) / 64
+    let v = turned(x, n)
+    let s = bits % 64
+    let last = v[n - 1]
+    let neg = signed && (last >> (if s == 0 { 63u64 } else { s - 1 })) & 1 == 1
+    if s != 0 { v[n - 1] = if neg { last | ~((1u64 << s) - 1) } else { last & ((1u64 << s) - 1) } }
+    back(move v, neg)
+}
+
+/// The nearest number, and of two that are as near the even one.
+pub fn Big.to_f64(x: Big) -> f64 {
+    let n = x.more.len()
+    let r = if n == 0 { x.low.to_f64() } else {
+        let bits = x.bit_len()
+        if bits > 1024 { std.f64.INFINITY } else {
+            let s = x.more[n - 1].leading_zeros()
+            let top = if s == 0 { x.more[n - 1] } else { (x.more[n - 1] << s) | (x.more[n - 2] >> (64 - s)) }
+            let rest = if s == 0 { x.more[n - 2] != 0 } else { x.more[n - 2] << s != 0 }
+            for i in 0..n - 2 { if x.more[i] != 0 { rest = true } }
+            (top | (if rest { 1u64 } else { 0u64 })).to_f64() * std.f64.from_bits((1023 + bits - 64) << 52)
+        }
+    }
+    if x.neg { -r } else { r }
+}
+
+// Text.
+
+/// The greatest power of a radix that fits in a word, and which power it is.
+fn chunk_of(radix: u64) -> (u64, u64) {
+    let (p, n) = (radix, 1u64)
+    while p <= 0xffff_ffff_ffff_ffff / radix { p *= radix; n += 1 }
+    (p, n)
+}
+
+/// radix^(digits * 2^k) for k = 0, 1, …, the last with not more than `most` words.
+fn powers(radix: u64, most: u64) -> Vec<Vec<u64>> {
+    let (p, _) = chunk_of(radix)
+    let all: Vec<Vec<u64>> = [[p]]
+    while all[all.len() - 1].len() * 2 <= most + 1 {
+        let l = product(all[all.len() - 1], all[all.len() - 1])
+        if l[l.len() - 1] == 0 { l.truncate(l.len() - 1) }
+        all.push(move l)
+    }
+    all
+}
+
+fn put_digits(mut out: Vec<u8>, v: u64, radix: u64, width: u64) {
+    let (buf, n, x): ([u8; 64], u64, u64) = ([0; 64], 0, v)
+    while x != 0 {
+        let d = (x % radix).to_u8()
+        buf[n & 63] = if d < 10 { d + '0' } else { d + 87 }
+        n += 1
+        x /= radix
+    }
+    for _ in n..std.num.max(n, width) { out.push('0') }
+    while n != 0 { n -= 1; out.push(buf[n & 63]) }
+}
+
+/// Writes a number, with zeros before it up to `width` digits.
+fn put_words(mut out: Vec<u8>, a: [u64], radix: u64, ps: Vec<Vec<u64>>, k: u64, width: u64) {
+    let (p, digits) = chunk_of(radix)
+    if a.len <= 1 { put_digits(mut out, if a.len == 0 { 0u64 } else { a[0] }, radix, width); return }
+    if a.len < 24 || k == 0 {
+        let v = to_list(a)
+        let parts: Vec<u64> = []
+        while v.len() != 0 {
+            parts.push(div_word(mut v, p))
+            while v.len() != 0 && v[v.len() - 1] == 0 { v.truncate(v.len() - 1) }
+        }
+        let i = parts.len()
+        let first = if width > (i - 1) * digits { width - (i - 1) * digits } else { 0u64 }
+        while i != 0 {
+            i -= 1
+            put_digits(mut out, parts[i], radix, if i + 1 == parts.len() { first } else { digits })
+        }
+        return
+    }
+    let half = digits << (k - 1)
+    if ps[k - 1].len() < 2 || cmp_words(a, ps[k - 1]) is .Less { put_words(mut out, a, radix, ps, k - 1, width); return }
+    let (q, r) = div_words(a, ps[k - 1])
+    put_words(mut out, trimmed(q), radix, ps, k, if width > half { width - half } else { 0 })
+    put_words(mut out, trimmed(r), radix, ps, k - 1, half)
+}
+
+pub fn Big.to_text(x: Big, radix: u32) -> str {
+    let r = radix.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(x.more.len() * 20 + 24)
+    if x.neg { out.push('-') }
+    if x.more.len() == 0 {
+        put_digits(mut out, x.low, r, 1)
+    } else if r & (r - 1) == 0 {
+        // Each digit is some bits of its own.
+        let s = r.trailing_zeros()
+        let n = (x.bit_len() + s - 1) / s
+        out.reserve(n)
+        while n != 0 {
+            n -= 1
+            let (w, b) = (n * s / 64, n * s % 64)
+            let v = x.more[w] >> b
+            if b + s > 64 && w + 1 < x.more.len() { v = v | (x.more[w + 1] << (64 - b)) }
+            let d = (v & (r - 1)).to_u8()
+            out.push(if d < 10 { d + '0' } else { d + 87 })
+        }
+    } else {
+        let ps = if x.more.len() < 24 { [] } else { powers(r, x.more.len()) }
+        put_words(mut out, x.more, r, ps, ps.len(), 1)
+    }
+    out.into_str_lossy()
+}
+
+/// The number some digits name, without a sign; none when there are none or one is not of the radix.
+pub fn Big.parse(s: str, radix: u32) -> Option<Big> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 { return .None }
+    let ds: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'z' { c - 87 } else if c >= 'A' && c <= 'Z' { c - 55 } else { 255u8 }
+        if d.to_u32() >= radix { return .None }
+        ds.push(d)
+    }
+    .Some(made(false, take_digits(ds, radix.to_u64())))
+}
+
+fn take_digits(d: [u8], radix: u64) -> Vec<u64> {
+    let (p, n) = chunk_of(radix)
+    if d.len > n * 128 {
+        let k = n * 64
+        while k * 2 < d.len { k *= 2 }
+        let high = take_digits(d[..d.len - k], radix)
+        let low = take_digits(d[d.len - k..], radix)
+        let r = product(high, digits_power(radix, p, k / n))
+        if low.len() > r.len() { return low }
+        let _ = add_at(mut r, 0, low)
+        while r.len() != 0 && r[r.len() - 1] == 0 { r.truncate(r.len() - 1) }
+        return r
+    }
+    let (out, i): (Vec<u64>, u64) = ([], 0)
+    while i < d.len {
+        let k = if i == 0 && d.len % n != 0 { d.len % n } else { n }
+        let (v, m) = (0u64, 1u64)
+        for j in i..i + k { v = v * radix + d[j].to_u64(); m = if j + 1 == i + n { p } else { m * radix } }
+        i += k
+        let more = mul_all(mut out, m, v)
+        if more != 0 { out.push(more) }
+    }
+    out
+}
+
+fn mul_all(mut a: Vec<u64>, y: u64, first: u64) -> u64 {
+    let carry = first
+    for i in 0..a.len() {
+        let w = a[i].mul_wide(y)
+        let (s, c) = w.lo.add_carry(carry, 0)
+        a[i] = s
+        carry = w.hi.wrapping_add(c)
+    }
+    carry
+}
+
+/// p^n for an n that is a power of two.
+fn digits_power(radix: u64, p: u64, n: u64) -> Vec<u64> {
+    let (r, k): (Vec<u64>, u64) = ([p], n)
+    while k > 1 { r = product(r, r); while r.len() != 0 && r[r.len() - 1] == 0 { r.truncate(r.len() - 1) }; k /= 2 }
+    r
+}

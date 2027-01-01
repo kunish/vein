@@ -1,0 +1,5001 @@
+/// One function's instructions as machine code. Registers are written through: what machine registers hold besides is only a copy,
+/// so that leaving needs nothing but the place to go on.
+namespace vein
+
+/// Something known of a register: what kind of value it holds, which xmm register has the number (NONE for none), and whether that
+/// is whole for certain, or not finite; which object or text it is, or for a boolean 0 or 1; and the family of an object, as `Found` has it. Sums, differences and products of such numbers are such numbers.
+@derive(Copy)
+struct Known { reg: u32, tag: u32, x: u32, whole: bool, id: u32, family: u32 }
+
+/// A variable around the only object of a function: its cell, whether that has a value already, and the value if it stays that;
+/// `Hole` if nothing is known of it.
+@derive(Copy)
+struct Around { cell: u32, set: bool, v: Value }
+
+const MANY: u32 = 0xffff_fffe
+
+/// What is known where jumps meet.
+struct Spot {
+    /// Whether the interpreter jumps here, of whom nothing is known.
+    cold: bool
+    /// The last jump back to it, 0 for none: then it begins a loop.
+    last: u32
+    /// For the condition of a loop that begins with a jump to it: that jump, and where the loop begins.
+    gate: u32
+    head: u32
+    /// What all have in common that came here so far, in this pass.
+    met: bool
+    into: Vec<Known>
+    /// The same of the jumps back.
+    again: bool
+    tail: Vec<Known>
+    /// For a loop, once decided: what has to hold here.
+    fixed: bool
+    must: Vec<Known>
+}
+
+/// What two families have in common, or 0.
+fn shared_family(p: u32, q: u32) -> u32 { if p == q { p } else if p >> 16 == q >> 16 { p & 0xffff_0000 } else { 0 } }
+
+/// What two states have in common.
+fn common(a: Vec<Known>, b: Vec<Known>) -> Vec<Known> {
+    let out: Vec<Known> = []
+    for p in a { for q in b { if p.reg == q.reg && p.tag == q.tag { out.push(Known { reg: p.reg, tag: p.tag, x: if p.x == q.x { p.x } else { NONE }, whole: p.whole && q.whole, id: if p.id == q.id { p.id } else { NONE }, family: shared_family(p.family, q.family) }) } } }
+    out
+}
+
+/// In `Vm.ic`, of instructions that look up nothing: that the interpreter found something else than numbers here; or that the
+/// object was a typed array, whose kind is added.
+pub const IC_ODD: u32 = 0x3fff_ff00
+/// A loop got something from a generator.
+pub const IC_GEN: u32 = 0x3fff_fff0
+/// A call: the number of the function is added.
+pub const IC_CALL: u32 = 0x2000_0000
+pub const IC_MIXED: u32 = 0x3fff_ff01
+pub const IC_TYPED: u32 = 0x3fff_ff10
+/// A call of a function that is no program's.
+/// What the `slot` of an assignment by index says when it has made a list longer, see `N.Reach`.
+pub const IC_GREW: u32 = 1
+/// In a note of a call of `apply`: it was for `Math.max` or `Math.min`; twice that, for something else.
+pub const IC_MOST: u32 = 1
+pub const IC_NATIVE: u32 = 0x3fff_ff02
+/// What stands in brackets was a name or a small number, and the object no list; or it was a letter of a string.
+pub const IC_NAME: u32 = 0x3fff_ff03
+pub const IC_LETTER: u32 = 0x3fff_ff04
+/// Goes through a list by its places.
+pub const IC_LIST: u32 = 0x3fff_ff05
+/// Goes through a map or a set, through what an array's own methods give to go through it, or through the characters of a text.
+pub const IC_TABLE: u32 = 0x3fff_ff06
+pub const IC_PLACES: u32 = 0x3fff_ff07
+pub const IC_SIGNS: u32 = 0x3fff_ff08
+/// With the number of one of the machine's own functions: it is called by way of `call`, bound to it, and everything stands one place on.
+pub const FURTHER: u32 = 0x8000_0000
+/// The property was one that strings have.
+pub const IC_STRING: u32 = 0xffff_fffe
+/// And of numbers, only in the table all instructions share.
+pub const IC_NUMBER: u32 = 0xffff_fffc
+/// Where an instruction found a property in the object itself, as the `epoch` of that: other objects had it elsewhere.
+pub const IC_VARIED: u32 = 0xffff_fffd
+
+/// A layout an instruction found before, where the property is in it or in `holder`, and the layout with one property more.
+@derive(Copy)
+struct Found {
+    shape: u32, to: u32, slot: u32, holder: u32, family: u32, grown: u32, sure: bool
+    /// The instruction right before has asked already whether it is that one.
+    asked: bool
+}
+
+/// A constructor that is called for an object to come: which function, as which object, what `new` was said of, the layout of the
+/// function whose `super` it is, and where the prototype is found (nowhere if the object is made further up).
+@derive(Copy)
+struct Super { n: u32, fun: u32, obj: u32, nt: u32, shape: u32, look: Found }
+
+/// The long way of such an instruction, behind the rest of the code: the jumps to it, one more when it was no object, and where to go on.
+@derive(Copy)
+struct Later { ip: u32, i: Ins, other: u32, moved: u32, text: u32, back: u32 }
+
+/// A function called from the one being compiled, or from another such, whose instructions stand right there instead of the call. The first
+/// one is the function itself. No frame is made for it as long as nothing asks: `mat` makes those that would be there.
+struct Within {
+    /// The one it is called from, how deep that makes it, and how far its registers are from those of the function itself.
+    up: u32
+    deep: u32
+    off: u32
+    fun: u32
+    /// Which object it is, and what that has around it.
+    me: u32
+    ups: Vec<Around>
+    /// The call: its place, how many arguments it gives, the register for the result, and the place behind all of it.
+    call: u32
+    args: u32
+    dst: u32
+    end: u32
+    /// Whether it is a constructor `new` was said of. Then its first register has the object made, which is also what comes of it.
+    made: bool
+    params: u32
+}
+
+struct Comper {
+    /// What is compiled: the instructions of the function, and of those that were put in; which instruction of the program each stands
+    /// for, and what it belongs to. Places are counted in these: only `real` tells the program's.
+    code: Vec<Ins>
+    reals: Vec<u32>
+    ctx: Vec<u32>
+    within: Vec<Within>
+    /// By instruction, what begins with this call, or NONE.
+    begins: Vec<u32>
+    /// Where the function's own instructions have come to stand.
+    place: Vec<u32>
+    /// Calls of what makes the frames: where, and for which.
+    mats: Vec<(u32, u32)>
+    mat_at: Vec<u32>
+    /// Loops that were made better, see `best`; where the ordinary code goes into them: the instruction, the place, the jump. Where they
+    /// come back to it: the jump, the instruction. Which instructions these are; and the number the next loop gets.
+    loops: Vec<Best>
+    hooks: Vec<(u32, u32, u32)>
+    leaves: Vec<(u32, u32)>
+    keep: Vec<bool>
+    lives: Lives
+    /// Counters that lie behind the code: for each four bytes, which instruction is counted there; and where the code uses them: the
+    /// place, the counter, how many bytes of the instruction follow. Then what is known from before, by instruction; and which registers
+    /// have whole numbers right now.
+    tallies: Vec<u32>
+    counts: Vec<(u32, u32, u32)>
+    flaws: Vec<u8>
+    peeks: Vec<bool>
+    /// Where the names of the types of typed arrays are, as numbers of strings.
+    tags: u64
+    /// This code is for one object of the function: that, and where the code for others is (0 for none).
+    best: bool
+    old: u32
+    olds: Vec<u32>
+    /// Where the interpreter comes back to, in code for one object.
+    doors: Vec<(u32, u32)>
+    /// Where the counter of a function is that may be compiled better, or 0. And the jump for when it has reached its end.
+    count: u32
+    often: u32
+    /// Which instructions make functions there are many of.
+    many: Vec<bool>
+    /// Which functions of a nest are made without waiting for anybody to ask, or NONE.
+    makes: Vec<u32>
+    /// The strings that instructions name.
+    texts: Vec<u32>
+    s: Asm
+    l: Lay
+    /// Where this code will lie, from the beginning of the region.
+    org: u32
+    start: u32
+    /// How many registers it has, and whether it is a generator whose caller waits for each value.
+    regs: u32
+    sync: bool
+    /// Where the code of each instruction begins, which ones jumps go to, and which ones the interpreter may come back to.
+    at: Vec<u32>
+    label: Vec<bool>
+    want: Vec<bool>
+    /// Jumps between instructions, to be aimed at the end.
+    jumps: Vec<(u32, u32)>
+    /// Ways out of the running instruction, and of those before: where the jump is, and the instruction the interpreter shall do.
+    slow: Vec<u32>
+    outs: Vec<(u32, u32)>
+    /// Jumps back that found a collection due: where from, the instruction, where to go on if it is not.
+    polls: Vec<(u32, u32, u32)>
+    /// Entries that have to check first what the code there takes for granted.
+    backs: Vec<(u32, u32)>
+    state: Vec<Known>
+    /// An object just made that nobody but this code can have touched since: its register, its layout, and where it is made.
+    fresh: (u32, u32, u32)
+    /// An array just made that is being filled: its register, how many items it has, and how many it has room for.
+    filling: (u32, u32, u32)
+    /// Registers with a string that is the one of its name: others among these are the same only if they are the very same.
+    atoms: Vec<u32>
+    /// By label.
+    places: Vec<Spot>
+    /// Whether the place reached is only come to by jumps.
+    dead: bool
+    /// Whether the interpreter does this instruction sometimes, and what was known before it: all that may be counted on after it.
+    odd: bool
+    before: Vec<Known>
+    /// Whether what the loops were taken to begin with was too much.
+    broke: bool
+    /// Whether to know nothing at labels: guesses about this function have been wrong too often.
+    plain: bool
+    /// Jumps from checks that failed, and the instruction to go on with.
+    bads: Vec<(u32, u32)>
+    held: (u32, u32)
+    /// As long as none of the machine registers in question has been written: the register whose object rsi has the address of, the one whose
+    /// object's further properties begin at rdi, the one whose value rax and rdx have, and the one whose whole number is in eax.
+    near_by: u32
+    beyond: u32
+    got: u32
+    count_in: u32
+    /// Where a typed array is another than the last time: the jump, where to go on, the instruction, the place for it, its kind.
+    views: Vec<(u32, u32, u32, u32, u32)>
+    /// Where constants are used, and which.
+    pool: Vec<(u32, u64)>
+    /// By instruction, the function object it always calls, and where the code for all such functions begins (0 for not there).
+    callees: Vec<u32>
+    direct: Vec<u32>
+    /// The same for functions that are no program's: which, and the object.
+    nats: Vec<(u32, u32)>
+    /// For steps through what an iterator of the machine's own gives: its `next`, and which part of the entries, see `iter_on`.
+    steps: Vec<(u32, u32)>
+    /// For calls of what `bind` made of a function: how many arguments that adds, and one. 0 for all others.
+    bounds: Vec<u32>
+    /// Whether arrays are what they were made, as long as `epoch` stays.
+    lists: bool
+    supers: Vec<Super>
+    /// The texts `typeof` gives: undefined, boolean, number, string, object, function.
+    kinds: Vec<u32>
+    few: Vec<u32>
+    looks: Vec<Found>
+    later: Vec<Later>
+    epoch: u32
+    traps: u32
+    /// Where calls that bring all arguments enter.
+    entry: u32
+    /// The same for calls of the very object this code is for.
+    inner: u32
+    /// What the interpreter noted of each instruction.
+    notes: Vec<u32>
+    /// The assignments by index that make lists longer.
+    grew: Vec<bool>
+}
+
+@inline
+fn at_reg(r: u32) -> u32 { r * 16 }
+
+@inline
+fn at_val(r: u32) -> u32 { r * 16 + 8 }
+
+const XORPS: u32 = 0x0f57
+const MOVSD_LOAD: u32 = 0x0f10
+const MOVSD_SAVE: u32 = 0x0f11
+const MOVHPS_LOAD: u32 = 0x0f16
+const MOVAPS: u32 = 0x0f28
+const UCOMISD: u32 = 0x0f2e
+
+fn Comper.tag(j: Comper, r: u32) -> u32 {
+    for k in j.state { if k.reg == r { return k.tag } }
+    NONE
+}
+
+fn Comper.forget(mut j: Comper, r: u32) {
+    if j.near_by == r { j.near_by = NONE }
+    if j.beyond == r { j.beyond = NONE }
+    if j.got == r { j.got = NONE }
+    if j.count_in == r { j.count_in = NONE }
+    let (n, size) = (0u64, j.state.len())
+    while n < size && j.state[n].reg != r { n += 1 }
+    if n == size { return }
+    let to = n
+    while n < size {
+        if j.state[n].reg != r {
+            j.state[to] = j.state[n]
+            to += 1
+        }
+        n += 1
+    }
+    while to < size {
+        let _ = j.state.pop() ?? NOTHING
+        to += 1
+    }
+}
+
+const NOTHING: Known = Known { reg: 0, tag: 0, x: 0, whole: false, id: 0, family: 0 }
+
+fn Comper.learn(mut j: Comper, r: u32, tag: u32, x: u32) {
+    j.forget(r)
+    if j.state.len() >= 24 { j.state = j.state[1..].to_vec() }
+    j.state.push(Known { reg: r, tag, x, whole: false, id: NONE, family: 0 })
+}
+
+/// Which object the register holds, which it was just given.
+fn Comper.is_object(mut j: Comper, r: u32, id: u32) { for i in 0..j.state.len() { if j.state[i].reg == r { j.state[i].id = id } } }
+
+fn Comper.object_in(j: Comper, r: u32) -> u32 {
+    for k in j.state { if k.reg == r { return k.id } }
+    NONE
+}
+
+/// The number in a register, which it was just given, is whole.
+fn Comper.whole(mut j: Comper, r: u32, yes: bool) { for i in 0..j.state.len() { if j.state[i].reg == r { j.state[i].whole = yes } } }
+
+fn Comper.is_whole(j: Comper, r: u32) -> bool {
+    for k in j.state { if k.reg == r { return k.whole } }
+    false
+}
+
+/// An xmm register for something new: one that is free, or else the one not used for longest. What was used last stands last. The two
+/// used last are never given away: an instruction may have fetched them just now.
+fn Comper.fresh(mut j: Comper) -> u32 {
+    for x in 2..16u32 {
+        let free = true
+        for k in j.state { if k.x == x { free = false; break } }
+        if free && !(x == j.held.0 || x == j.held.1) {
+            j.hold(x)
+            return x
+        }
+    }
+    for i in 0..j.state.len() {
+        let x = j.state[i].x
+        if x != NONE && x != j.held.0 && x != j.held.1 {
+            j.state[i].x = NONE
+            j.hold(x)
+            return x
+        }
+    }
+    15
+}
+
+fn Comper.hold(mut j: Comper, x: u32) { if x != j.held.0 { j.held = (x, j.held.0) } }
+
+/// Leaves this instruction to the interpreter if the condition holds.
+fn Comper.out_if(mut j: Comper, cc: u32) { let at = j.s.jcc(cc); j.slow.push(at) }
+
+fn Comper.out(mut j: Comper) { let at = j.s.jmp(); j.slow.push(at) }
+
+/// After an instruction left to the interpreter, which writes to register `r`. Whoever comes back from there is asked whether all that
+/// is known still holds, and most likely it does: what is seldom done should not spoil the rest of a loop.
+fn Comper.guess(mut j: Comper, r: u32) {
+    let left: Vec<Known> = []
+    for s in j.state { if s.reg != r { left.push(s) } }
+    j.state = left
+}
+
+/// The same after a call: whatever stood from register `b` on is gone.
+fn Comper.guess_call(mut j: Comper, r: u32, b: u32) {
+    let left: Vec<Known> = []
+    for s in j.state { if s.reg != r && s.reg < b { left.push(s) } }
+    j.state = left
+}
+
+fn Comper.need(mut j: Comper, r: u32, tag: u32) {
+    if j.tag(r) == tag { return }
+    let (got, near) = (j.has_got(r), j.near_by)
+    j.is_tag(r, tag)
+    j.out_if(CC_NE)
+    j.learn(r, tag, NONE)
+    if got { j.got = r }
+    j.near_by = near
+}
+
+fn Comper.has_got(j: Comper, r: u32) -> bool { j.got == r && j.s.hit & 5 == 0 }
+
+/// Compares the kind of value in a register.
+fn Comper.is_tag(mut j: Comper, r: u32, tag: u32) {
+    if j.has_got(r) {
+        j.s.b(0x3c)
+        j.s.b(tag)
+    } else { j.s.is8(REGS, at_reg(r), tag) }
+}
+
+/// The kind of value in a register, to eax.
+fn Comper.tag_of(mut j: Comper, r: u32) { if j.has_got(r) { j.s.rr(0, false, 0x0fb6, RAX, RAX) } else { j.s.load8(RAX, REGS, at_reg(r)) } }
+
+/// The number in a register that may hold something else, to xmm1.
+fn Comper.maybe_num(mut j: Comper, r: u32) { if j.has_got(r) { j.s.rr(0x66, true, 0x0f6e, 1, RDX) } else { j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at_val(r)) } }
+
+/// The address of the object in register `r`, known to be one, to rsi. Uses nothing else.
+fn Comper.address(mut j: Comper, r: u32) {
+    if j.near_by == r && j.s.hit & 0x40 == 0 { return }
+    if j.has_got(r) { j.s.rr(0, false, 0x8b, RSI, RDX) } else { j.s.load32(RSI, REGS, at_val(r)) }
+    j.s.object_of(RSI, RSI)
+    j.is_near(r)
+}
+
+/// Rsi has the address of the object in register `r` now.
+fn Comper.is_near(mut j: Comper, r: u32) {
+    j.near_by = r
+    j.s.hit &= 0xffff_ffbf
+}
+
+fn Comper.family(j: Comper, r: u32) -> u32 {
+    for k in j.state { if k.reg == r { return k.family } }
+    0
+}
+
+/// Whether what is known of the object in a register says where a property is.
+fn Comper.sees(j: Comper, r: u32, k: Found) -> bool {
+    if j.fresh.0 == r && j.fresh.1 == k.shape { return true }
+    let f = j.family(r)
+    k.family != 0 && (f == k.family || f >> 16 == k.family >> 16 && k.family & 0xffff == 0)
+}
+
+fn Comper.is_family(mut j: Comper, r: u32, f: u32) {
+    let near = j.near_by
+    if j.tag(r) != V_OBJ { j.learn(r, V_OBJ, NONE) }
+    j.near_by = near
+    for i in 0..j.state.len() { if j.state[i].reg == r { j.state[i].family = f } }
+}
+
+/// Whether the object at rsi is of a family. Uses rcx.
+fn Comper.like(mut j: Comper, f: u32) {
+    if f & 0xffff != 0 { j.s.is32(RSI, j.l.oa, f) } else {
+        j.s.rm(0, false, 0x0fb7, RCX, RSI, j.l.oa + 2)
+        j.s.imm(false, 7, RCX, f >> 16)
+    }
+}
+
+/// Instructions that neither take a property away nor change one or an object's prototype, unless the interpreter does them.
+/// The function an instruction belongs to.
+fn fun_of(j: Comper, ip: u32) -> u64 { j.within[j.ctx[(ip - j.start).to_u64()].to_u64()].fun.to_u64() }
+
+fn mild(o: Op) -> bool { o is .Nop | .Mov | .Fixed | .Keep | .Lend | .Drop | .Gift | .Ask | .Take | .Leave | .Nest | .Late | .Wake | .Undef | .Null | .Hole | .True | .False | .Num | .Int | .Str | .Big | .Jmp | .JTrue | .JFalse | .JUndef | .JNotUndef | .JNull | .JNotNull | .JNullish | .JNotNullish | .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .JNotKind | .JNotLike | .JNotObj | .ArgCount | .SEq | .SNe | .Eq | .Ne | .Not | .Lt | .Gt | .Le | .Ge | .Add | .Sub | .Mul | .Div | .AddN | .SubN | .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr | .BitAndN | .ShrN | .BitNot | .Neg | .Inc | .Dec | .ToNumeric | .Plus | .CheckHole | .NewCell | .FreshCell | .GetCell | .SetCell | .InitCell | .GetUp | .SetUp | .InitUp | .Get | .Set | .Def | .GetLen | .GetIdx | .SetIdx | .Array | .Object | .Make | .Closure | .Push | .Typeof | .GetGlobal }
+
+/// The number in a register, in an xmm register.
+fn Comper.num(mut j: Comper, r: u32) -> u32 {
+    j.need(r, V_NUM)
+    let w = j.is_whole(r)
+    for i in 0..j.state.len() {
+        if j.state[i].reg == r && j.state[i].x != NONE {
+            let x = j.state[i].x
+            j.hold(x)
+            if i + 1 != j.state.len() {
+                j.learn(r, V_NUM, x)
+                j.whole(r, w)
+            }
+            return x
+        }
+    }
+    let x = j.fresh()
+    if j.has_got(r) { j.s.rr(0x66, true, 0x0f6e, x, RDX) } else { j.s.rm(0xf2, false, MOVSD_LOAD, x, REGS, at_val(r)) }
+    j.learn(r, V_NUM, x)
+    j.whole(r, w)
+    x
+}
+
+fn Comper.constant(mut j: Comper, n: f64) -> u32 {
+    let x = j.fresh()
+    let bits = std.f64.to_bits(n)
+    if bits == 0 { j.s.rr(0, false, XORPS, x, x) } else { j.pooled(0xf2, MOVSD_LOAD, x, bits) }
+    x
+}
+
+/// An instruction on an xmm register and a constant, which lies behind the code.
+fn Comper.pooled(mut j: Comper, pre: u32, op: u32, x: u32, bits: u64) {
+    j.s.head(pre, false, op, x, 0, 0)
+    j.s.b(5 | (x & 7) << 3)
+    j.pool.push((j.s.at(), bits))
+    j.s.d(0)
+}
+
+fn Comper.set_tag(mut j: Comper, r: u32, tag: u32) { if j.tag(r) != tag { j.s.put(REGS, at_reg(r), tag) } }
+
+/// A register gets the number an xmm register holds.
+fn Comper.set_num(mut j: Comper, r: u32, x: u32) {
+    j.set_tag(r, V_NUM)
+    j.s.rm(0xf2, false, MOVSD_SAVE, x, REGS, at_val(r))
+    j.learn(r, V_NUM, x)
+}
+
+/// A register gets the number that another one's value means, which may be a string.
+@overflow(wrap)
+fn Comper.number_of(mut j: Comper, a: u32, from: u32) {
+    j.s.load(RAX, REGS, at_reg(from))
+    j.s.load(RDX, REGS, at_val(from))
+    j.s.imm(false, 7, RAX, V_NUM)
+    let fine = j.s.jcc(CC_E)
+    j.s.set(RDX, nat_id(.Number))
+    j.s.lea(RDI, REGS, at_reg(from) - 32)
+    j.s.set(R9, 1)
+    j.stub(NUMBER)
+    j.out_if(CC_B)
+    j.s.land(fine)
+    j.give(a)
+    j.learn(a, V_NUM, NONE)
+}
+
+/// A register gets a value whose payload is in a machine register.
+fn Comper.set_as(mut j: Comper, r: u32, tag: u32, from: u32) {
+    j.set_tag(r, tag)
+    j.s.save(REGS, at_val(r), from)
+    j.learn(r, tag, NONE)
+}
+
+/// A register gets the value at `base + disp`, of any kind. Uses rax and rdx.
+fn Comper.take(mut j: Comper, r: u32, base: u32, disp: u32) {
+    j.s.load(RDX, base, disp + 8)
+    j.s.load(RAX, base, disp)
+    j.give(r)
+}
+
+/// A register gets the value whose halves are in rax and rdx.
+fn Comper.give(mut j: Comper, r: u32) {
+    j.s.save(REGS, at_reg(r), RAX)
+    j.s.save(REGS, at_val(r), RDX)
+    j.forget(r)
+    j.count_in = NONE
+    j.got = r
+    j.s.hit &= 0xffff_fffa
+}
+
+/// The address of the object in register `r`, known to be one.
+fn Comper.object(mut j: Comper, to: u32, r: u32) {
+    j.s.load32(RAX, REGS, at_val(r))
+    j.object_of(to, RAX)
+}
+
+fn Comper.object_of(mut j: Comper, to: u32, from: u32) {
+    j.s.object_of(to, from)
+}
+
+/// Goes to another instruction, by a jump back only when no collection is due.
+fn Comper.go(mut j: Comper, ip: u32, to: u32) {
+    if to <= ip {
+        j.s.load(RAX, RBX, j.l.debt)
+        j.s.rm(0, true, 0x3b, RAX, RBX, j.l.limit)
+        let p = j.s.jcc(CC_A)
+        j.polls.push((p, ip, j.s.at()))
+    }
+    j.edge(ip, to)
+    let p = j.s.jmp()
+    j.jumps.push((p, to))
+}
+
+/// Before a jump to an instruction, or before getting there: what is known here counts there, or what must be known there is seen to.
+@overflow(wrap)
+fn Comper.edge(mut j: Comper, ip: u32, to: u32) {
+    let k = (to - j.start).to_u64()
+    j.after_calls(k)
+    if j.plain || j.places[k].cold { return }
+    let all: Vec<Known> = []
+    if j.odd {
+        all = j.state.clone()
+        j.state = j.certain(NONE)
+    }
+    j.edge_with(ip, to, k)
+    if j.odd { j.state = move all }
+}
+
+/// What was known before this instruction and still is; of all but `r`.
+fn Comper.certain(j: Comper, r: u32) -> Vec<Known> {
+    let left: Vec<Known> = []
+    for s in j.state { for b in j.before { if b.reg == s.reg && b.tag == s.tag && s.reg != r { left.push(s); break } } }
+    left
+}
+
+@overflow(wrap)
+fn Comper.edge_with(mut j: Comper, ip: u32, to: u32, k: u64) {
+    // Whether this is a way of going round.
+    let back = ip + 1 > to || j.places[k].gate != NONE && j.places[k].gate != ip
+    if back {
+        j.places[k].tail = if j.places[k].again { common(j.places[k].tail, j.state) } else { j.state.clone() }
+        j.places[k].again = true
+    }
+    if !j.places[k].fixed {
+        if !back {
+            j.places[k].into = if j.places[k].met { common(j.places[k].into, j.state) } else { j.state.clone() }
+            j.places[k].met = true
+        }
+        return
+    }
+    let must = j.places[k].must.clone()
+    // Which xmm registers have got something new, so that what was in them is only in memory.
+    let lost: Vec<u32> = []
+    for m in must {
+        let had = Known { reg: m.reg, tag: NONE, x: NONE, whole: false, id: NONE, family: 0 }
+        for h in j.state { if h.reg == m.reg { had = h } }
+        if had.tag != m.tag {
+            if back { j.broke = true }
+            j.s.is8(REGS, at_reg(m.reg), m.tag)
+            let bad = j.s.jcc(CC_NE)
+            j.bads.push((bad, to))
+        }
+        if m.id != NONE && had.id != m.id {
+            if back { j.broke = true }
+            j.s.is32(REGS, at_val(m.reg), m.id)
+            let bad = j.s.jcc(CC_NE)
+            j.bads.push((bad, to))
+        }
+        if m.whole && !(had.whole && had.tag == m.tag) {
+            if back { j.broke = true }
+            j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at_val(m.reg))
+            j.check_whole(1, to)
+        }
+        if m.x != NONE && had.x != m.x {
+            if had.x == NONE || had.tag != m.tag || lost.contains(had.x) { j.s.rm(0xf2, false, MOVSD_LOAD, m.x, REGS, at_val(m.reg)) } else { j.s.rr(0, false, MOVAPS, m.x, had.x) }
+            lost.push(m.x)
+        }
+    }
+}
+
+/// If a call that was put in ends at `k`, nothing is known any more of the registers of what was called: the interpreter may do the next
+/// one itself and come back here, and then there is something else in them.
+fn Comper.after_calls(mut j: Comper, k: u64) {
+    for w in 1..j.within.len() {
+        if j.within[w].end.to_u64() != k { continue }
+        let (off, dst) = (j.within[w].off, j.within[w].dst)
+        let left: Vec<Known> = []
+        for s in j.state { if s.reg < off || s.reg == dst { left.push(s) } }
+        j.state = left
+    }
+}
+
+/// The number in xmm register `x` has to be whole for the code at an instruction. Uses rcx and xmm0.
+fn Comper.check_whole(mut j: Comper, x: u32, ip: u32) {
+    j.s.rr(0xf2, true, 0x0f2c, RCX, x)
+    j.s.rr(0, false, XORPS, 0, 0)
+    j.s.rr(0xf2, true, 0x0f2a, 0, RCX)
+    j.s.rr(0x66, false, UCOMISD, 0, x)
+    for cc in [CC_NE, CC_P] {
+        let bad = j.s.jcc(cc)
+        j.bads.push((bad, ip))
+    }
+}
+
+/// Jumps when a condition holds.
+fn Comper.go_if(mut j: Comper, cc: u32, ip: u32, to: u32) {
+    if to > ip && (j.plain || !j.places[(to - j.start).to_u64()].fixed) {
+        j.edge(ip, to)
+        let p = j.s.jcc(cc)
+        j.jumps.push((p, to))
+        return
+    }
+    let over = j.s.jcc(cc ^ 1)
+    j.go(ip, to)
+    j.s.land(over)
+}
+
+fn Comper.land_all(mut j: Comper, l: Vec<u32>) { for p in l { j.s.land(p) } }
+
+/// Jumps by whether register `r` holds something true: gives the jumps for yes and those for no.
+fn Comper.truth(mut j: Comper, r: u32) -> (Vec<u32>, Vec<u32>) {
+    let (yes, no): (Vec<u32>, Vec<u32>) = ([], [])
+    let t = j.tag(r)
+    if t == V_BOOL {
+        let one = j.object_in(r)
+        if one == NONE {
+            j.s.is8(REGS, at_val(r), 0)
+            no.push(j.s.jcc(CC_E))
+        }
+        if one != NONE && one == 0 { no.push(j.s.jmp()) } else { yes.push(j.s.jmp()) }
+        return (yes, no)
+    }
+    if t == V_NUM {
+        let x = j.num(r)
+        j.s.rr(0, false, XORPS, 0, 0)
+        j.s.rr(0x66, false, UCOMISD, x, 0)
+        no.push(j.s.jcc(CC_P))
+        no.push(j.s.jcc(CC_E))
+        yes.push(j.s.jmp())
+        return (yes, no)
+    }
+    if t is V_UNDEF | V_NULL {
+        no.push(j.s.jmp())
+        return (yes, no)
+    }
+    if t == V_OBJ {
+        yes.push(j.s.jmp())
+        return (yes, no)
+    }
+    j.tag_of(r)
+    j.s.imm(false, 7, RAX, V_BOOL)
+    let not_bool = j.s.jcc(CC_NE)
+    j.s.is8(REGS, at_val(r), 0)
+    no.push(j.s.jcc(CC_E))
+    yes.push(j.s.jmp())
+    j.s.land(not_bool)
+    j.s.imm(false, 7, RAX, V_OBJ)
+    yes.push(j.s.jcc(CC_E))
+    j.s.imm(false, 7, RAX, V_NULL)
+    no.push(j.s.jcc(CC_BE))
+    j.s.imm(false, 7, RAX, V_NUM)
+    let not_num = j.s.jcc(CC_NE)
+    j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at_val(r))
+    j.s.rr(0, false, XORPS, 0, 0)
+    j.s.rr(0x66, false, UCOMISD, 1, 0)
+    no.push(j.s.jcc(CC_P))
+    no.push(j.s.jcc(CC_E))
+    yes.push(j.s.jmp())
+    j.s.land(not_num)
+    j.s.imm(false, 7, RAX, V_STR)
+    j.out_if(CC_NE)
+    j.text_len(r)
+    j.s.imm(false, 7, RAX, 0)
+    no.push(j.s.jcc(CC_E))
+    yes.push(j.s.jmp())
+    (yes, no)
+}
+
+/// The length of the string in register `r`, in eax.
+fn Comper.text_len(mut j: Comper, r: u32) {
+    j.s.load32(RAX, REGS, at_val(r))
+    j.s.rr(0, true, 0x69, RAX, RAX)
+    j.s.d(j.l.text)
+    j.s.rm(0, true, 0x03, RAX, RBX, j.l.texts)
+    j.s.load32(RAX, RAX, j.l.tlen)
+}
+
+/// Jumps to `to` with the first of these and goes on with the others. They come from `truth` or `same`: the very last one stands at the
+/// end of the code, and is not needed if it would only lead behind itself.
+fn Comper.branch(mut j: Comper, ip: u32, to: u32, go: Vec<u32>, stay: Vec<u32>) {
+    if to > ip && (j.plain || !j.places[(to - j.start).to_u64()].fixed) {
+        j.edge(ip, to)
+        for p in go { j.jumps.push((p, to)) }
+        j.fall(stay)
+        return
+    }
+    j.fall(go)
+    j.go(ip, to)
+    j.land_all(stay)
+}
+
+/// Lets all of these go on here.
+fn Comper.fall(mut j: Comper, l: Vec<u32>) {
+    let n = l.len()
+    if n != 0 && l[n - 1] + 4 == j.s.at() && j.s.out[(l[n - 1] - 1).to_u64()] == 0xe9 {
+        for _ in 0..5u32 { let _ = j.s.out.pop() ?? 0 }
+        n -= 1
+    }
+    for k in 0..n { j.s.land(l[k]) }
+}
+
+/// Jumps by whether two registers are `===`: for yes and for no.
+fn Comper.same(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, loose: bool) -> (Vec<u32>, Vec<u32>) {
+    let (yes, no): (Vec<u32>, Vec<u32>) = ([], [])
+    let (ta, tb) = (j.tag(a), j.tag(b))
+    if ta == V_NUM || tb == V_NUM {
+        // Any number but these two is the same as another if all its bits are.
+        let n = j.sure(p, ip, b) ?? 0.0
+        if n != 0.0 && n == n {
+            if ta != V_NUM {
+                j.is_tag(a, V_NUM)
+                if loose { j.out_if(CC_NE) } else { no.push(j.s.jcc(CC_NE)) }
+            }
+            let x = NONE
+            for k in j.state { if k.reg == a { x = k.x } }
+            let r = RAX
+            if x != NONE { j.s.rr(0x66, true, 0x0f7e, x, RAX) } else if j.has_got(a) { r = RDX } else { j.s.load(RAX, REGS, at_val(a)) }
+            j.s.head(0, true, 0x3b, r, 0, 0)
+            j.s.b(5 | (r & 7) << 3)
+            j.pool.push((j.s.at(), std.f64.to_bits(n)))
+            j.s.d(0)
+            no.push(j.s.jcc(CC_NE))
+            yes.push(j.s.jmp())
+            return (yes, no)
+        }
+        // What is a number for certain is fetched first: the other way out of here must find it too.
+        let xs: Vec<u32> = []
+        for (r, t) in [(a, ta), (b, tb)] { xs.push(if t == V_NUM { j.num(r) } else { 1 }) }
+        // Loosely, a number may be the same as something else.
+        for (r, t) in [(a, ta), (b, tb)] {
+            if t == V_NUM { continue }
+            j.is_tag(r, V_NUM)
+            if loose { j.out_if(CC_NE) } else { no.push(j.s.jcc(CC_NE)) }
+        }
+        for (r, t) in [(a, ta), (b, tb)] { if t != V_NUM { j.maybe_num(r) } }
+        j.s.rr(0x66, false, UCOMISD, xs[0], xs[1])
+        // Whole numbers, too: a product may be infinite, and from two of these comes what is no number.
+        no.push(j.s.jcc(CC_P))
+        no.push(j.s.jcc(CC_NE))
+        yes.push(j.s.jmp())
+        return (yes, no)
+    }
+    if !loose && ta != NONE && tb != NONE && ta != tb {
+        no.push(j.s.jmp())
+        return (yes, no)
+    }
+    let (t, o, k) = if tb != NONE { (tb, a, b) } else { (ta, b, a) }
+    if t is V_UNDEF | V_NULL {
+        // Null and undefined are loosely the same as each other and as nothing else.
+        if ta != tb || loose {
+            j.is_tag(o, if loose { V_NULL } else { t })
+            no.push(j.s.jcc(if loose { CC_A } else { CC_NE }))
+        }
+        yes.push(j.s.jmp())
+        return (yes, no)
+    }
+    if !loose && t is V_BOOL | V_STR | V_OBJ {
+        if ta != tb {
+            j.is_tag(o, t)
+            no.push(j.s.jcc(CC_NE))
+        }
+        let one = j.object_in(k)
+        if t == V_BOOL {
+            if one != NONE { j.s.is8(REGS, at_val(o), one) } else {
+                j.s.load8(RCX, REGS, at_val(k))
+                j.s.rm(0, false, 0x3a, RCX, REGS, at_val(o))
+            }
+        } else if one != NONE { j.s.is32(REGS, at_val(o), one) } else {
+            j.s.load32(RCX, REGS, at_val(k))
+            j.s.rm(0, false, 0x3b, RCX, REGS, at_val(o))
+        }
+        if t == V_STR {
+            // Two strings may have the same letters.
+            yes.push(j.s.jcc(CC_E))
+            if j.atoms.contains(a) && j.atoms.contains(b) {
+                no.push(j.s.jmp())
+                return (yes, no)
+            }
+            j.s.load32(RCX, REGS, at_val(b))
+            j.s.load32(RAX, REGS, at_val(a))
+            j.stub(SAME_TEXT)
+            j.out_if(CC_B)
+        }
+        no.push(j.s.jcc(CC_NE))
+        yes.push(j.s.jmp())
+        return (yes, no)
+    }
+    if j.has_got(b) {
+        j.s.rr(0, false, 0x0fb6, RCX, RAX)
+        j.s.load8(RAX, REGS, at_reg(a))
+    } else {
+        j.tag_of(a)
+        j.s.load8(RCX, REGS, at_reg(b))
+    }
+    j.s.rr(0, false, 0x3b, RAX, RCX)
+    if loose {
+        let alike = j.s.jcc(CC_E)
+        // Null and undefined are the same as each other and as nothing else.
+        j.s.imm(false, 7, RAX, V_NULL)
+        let not_null = j.s.jcc(CC_A)
+        j.s.imm(false, 7, RCX, V_NULL)
+        yes.push(j.s.jcc(CC_BE))
+        no.push(j.s.jmp())
+        j.s.land(not_null)
+        j.s.imm(false, 7, RCX, V_NULL)
+        no.push(j.s.jcc(CC_BE))
+        j.out()
+        j.s.land(alike)
+    } else { no.push(j.s.jcc(CC_NE)) }
+    j.s.imm(false, 7, RAX, V_NULL)
+    yes.push(j.s.jcc(CC_BE))
+    j.s.imm(false, 7, RAX, V_NUM)
+    let not_num = j.s.jcc(CC_NE)
+    j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at_val(a))
+    j.s.rm(0x66, false, UCOMISD, 1, REGS, at_val(b))
+    no.push(j.s.jcc(CC_P))
+    no.push(j.s.jcc(CC_NE))
+    yes.push(j.s.jmp())
+    j.s.land(not_num)
+    j.s.imm(false, 7, RAX, V_BOOL)
+    let not_bool = j.s.jcc(CC_NE)
+    j.s.load8(RCX, REGS, at_val(a))
+    j.s.rm(0, false, 0x3a, RCX, REGS, at_val(b))
+    yes.push(j.s.jcc(CC_E))
+    no.push(j.s.jmp())
+    j.s.land(not_bool)
+    j.s.load32(RCX, REGS, at_val(b))
+    j.s.rm(0, false, 0x3b, RCX, REGS, at_val(a))
+    yes.push(j.s.jcc(CC_E))
+    j.s.imm(false, 7, RAX, V_OBJ)
+    no.push(j.s.jcc(CC_E))
+    // Two strings may have the same letters.
+    j.s.imm(false, 7, RAX, V_STR)
+    j.out_if(CC_NE)
+    j.s.load32(RAX, REGS, at_val(a))
+    j.stub(SAME_TEXT)
+    j.out_if(CC_B)
+    no.push(j.s.jcc(CC_NE))
+    yes.push(j.s.jmp())
+    (yes, no)
+}
+
+/// A register gets true or false by which of the jumps was taken.
+fn Comper.decide(mut j: Comper, r: u32, yes: Vec<u32>, no: Vec<u32>, flip: bool) {
+    if yes.len() == 0 || no.len() == 0 {
+        // Known before.
+        let x = if (no.len() == 0) == flip { 0 } else { 1 }
+        if yes.len() == 0 { j.fall(no) } else { j.fall(yes) }
+        j.set_tag(r, V_BOOL)
+        j.s.put(REGS, at_val(r), x)
+        j.learn(r, V_BOOL, NONE)
+        j.is_object(r, x)
+        return
+    }
+    j.fall(yes)
+    j.s.set(RAX, if flip { 0 } else { 1 })
+    let over = j.s.jmp()
+    j.land_all(no)
+    j.s.set(RAX, if flip { 1 } else { 0 })
+    j.s.land(over)
+    j.set_as(r, V_BOOL, RAX)
+}
+
+/// The number in a register as a whole number of 32 bits, in the lower half of a machine register.
+fn Comper.int(mut j: Comper, to: u32, r: u32) {
+    let x = j.num(r)
+    j.s.rr(0xf2, true, 0x0f2c, to, x)
+    // What does not fit in 64 bits gives the smallest number there is.
+    j.s.imm(true, 7, to, 1)
+    j.out_if(0)
+}
+
+/// A register gets a whole number of 32 bits, with its sign or without.
+fn Comper.set_int(mut j: Comper, r: u32, from: u32, signed: bool) {
+    let x = j.fresh()
+    j.s.rr(0, false, XORPS, x, x)
+    if !signed { j.s.rr(0, false, 0x8b, from, from) }
+    j.s.rr(0xf2, !signed, 0x0f2a, x, from)
+    j.set_num(r, x)
+    j.whole(r, true)
+    if from == RAX {
+        // What else was there is gone, and nothing will tell of that any more.
+        j.got = NONE
+        j.count_in = r
+        j.s.hit &= 0xffff_fffe
+    }
+}
+
+/// The number in register `r` as a place in a list, in rcx; out if it is not whole.
+fn Comper.index(mut j: Comper, r: u32) {
+    let x = j.num(r)
+    j.s.rr(0xf2, true, 0x0f2c, RCX, x)
+    // What does not fit becomes a place no list has.
+    if j.is_whole(r) { return }
+    j.s.rr(0, false, XORPS, 0, 0)
+    j.s.rr(0xf2, true, 0x0f2a, 0, RCX)
+    j.s.rr(0x66, false, UCOMISD, 0, x)
+    j.out_if(CC_NE)
+    j.out_if(CC_P)
+    j.whole(r, true)
+}
+
+/// More memory was taken into use.
+fn Comper.owe(mut j: Comper, n: u32) {
+    j.s.rm(0, true, 0x81, 0, RBX, j.l.debt)
+    j.s.d(n)
+}
+
+/// Takes the next free place of a table: its number goes to rax, the table's list of them stands at `list`. Uses rcx.
+fn Comper.free_one(mut j: Comper, list: u32) {
+    j.s.load(RCX, RBX, list + 8)
+    j.s.imm(true, 5, RCX, 1)
+    j.out_if(CC_B)
+    j.s.save(RBX, list + 8, RCX)
+    j.s.load(RAX, RBX, list)
+    j.s.rx(0, false, 0x8b, RAX, RAX, RCX, 2, 0)
+}
+
+/// Whether what a register holds can not be something to collect.
+fn Comper.dull(j: Comper, r: u32) -> bool { j.tag(r) == V_NUM || j.tag(r) == V_UNDEF || j.tag(r) == V_HOLE }
+
+/// An object that outlived a collection is to be written down before it refers to anything new.
+/// It is not old any more after that. The object's number is in rax. Uses rdx.
+fn Comper.young(mut j: Comper, from: u32) {
+    if j.dull(from) { return }
+    j.s.load(RDX, RBX, j.l.mark)
+    j.s.rx(0, false, 0x80, 7, RDX, RAX, 0, 0)
+    j.s.b(OLD.to_u32())
+    let fine = j.s.jcc(CC_NE)
+    j.stub(TOUCH)
+    j.out_if(CC_B)
+    j.s.land(fine)
+}
+
+/// Where the property with its number in edi is, in the object at rsi: to rdi.
+@overflow(wrap)
+fn Comper.slot(mut j: Comper) {
+    j.s.imm(false, 7, RDI, NEAR.to_u32())
+    let far = j.s.jcc(CC_AE)
+    j.s.shift(true, 4, RDI, 4)
+    j.s.rx(0, true, 0x8d, RDI, RSI, RDI, 0, j.l.near)
+    let over = j.s.jmp()
+    j.s.land(far)
+    j.s.imm(false, 7, RDI, INNER.to_u32())
+    let out = j.s.jcc(CC_AE)
+    j.s.shift(true, 4, RDI, 4)
+    j.s.rm(0, true, 0x03, RDI, RBX, APART)
+    j.s.rx(0, true, 0x8d, RDI, RSI, RDI, 0, 0 - NEAR.to_u32() * 16)
+    let also = j.s.jmp()
+    j.s.land(out)
+    j.s.shift(true, 4, RDI, 4)
+    j.s.rx(0, true, 0x03, RDI, RSI, R15, 0, j.l.far_slots)
+    j.s.imm(true, 5, RDI, INNER.to_u32() * 16)
+    j.s.land(also)
+    j.s.land(over)
+}
+
+/// The address of what is in `Mid` of the object at `base + at`, to rdi.
+fn Comper.to_mid(mut j: Comper, base: u32, at: u32) {
+    j.s.load(RDI, RBX, APART)
+    j.s.rx(0, true, 0x8d, RDI, base, RDI, 0, at)
+}
+
+/// Gives the object at rsi one more property. Uses rax, rdx, rdi.
+@overflow(wrap)
+fn Comper.push_slot(mut j: Comper, from: u32) {
+    j.s.load8(RDI, RSI, j.l.count)
+    j.s.imm(false, 7, RDI, NEAR.to_u32())
+    let far = j.s.jcc(CC_AE)
+    j.s.shift(true, 4, RDI, 4)
+    j.s.load(RAX, REGS, at_reg(from))
+    j.s.load(RDX, REGS, at_val(from))
+    j.s.rx(0, true, 0x89, RAX, RSI, RDI, 0, j.l.near)
+    j.s.rx(0, true, 0x89, RDX, RSI, RDI, 0, j.l.near + 8)
+    // inc byte
+    j.s.rm(0, false, 0xfe, 0, RSI, j.l.count)
+    let over = j.s.jmp()
+    j.s.land(far)
+    j.s.imm(false, 7, RDI, INNER.to_u32())
+    let out = j.s.jcc(CC_AE)
+    j.s.shift(true, 4, RDI, 4)
+    j.s.rm(0, true, 0x03, RDI, RBX, APART)
+    j.s.load(RAX, REGS, at_reg(from))
+    j.s.load(RDX, REGS, at_val(from))
+    j.s.rx(0, true, 0x89, RAX, RSI, RDI, 0, 0 - NEAR.to_u32() * 16)
+    j.s.rx(0, true, 0x89, RDX, RSI, RDI, 0, 8 - NEAR.to_u32() * 16)
+    j.s.rm(0, false, 0xfe, 0, RSI, j.l.count)
+    let also = j.s.jmp()
+    j.s.land(out)
+    j.push(j.l.far_slots, from)
+    j.s.put8(RSI, j.l.count, INNER.to_u32() + 1)
+    j.is_odd()
+    j.s.land(also)
+    j.s.land(over)
+}
+
+/// Puts the value of a register behind the last of a list, whose address is at `rsi + list`. Uses rax, rdx, rdi, r8, r9.
+fn Comper.push(mut j: Comper, list: u32, from: u32) {
+    j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, list + 8)
+    j.s.rx(0, true, 0x3b, RDI, RSI, R15, 0, list + 16)
+    let room = j.s.jcc(CC_B)
+    j.stub(if list == j.l.elems { GROW_ELEMS } else { GROW_FAR })
+    j.out_if(CC_B)
+    j.s.land(room)
+    j.s.load(RAX, REGS, at_reg(from))
+    j.s.load(RDX, REGS, at_val(from))
+    j.s.rx(0, true, 0xff, 0, RSI, R15, 0, list + 8)
+    j.s.shift(true, 4, RDI, 4)
+    j.s.rx(0, true, 0x03, RDI, RSI, R15, 0, list)
+    j.s.save(RDI, 0, RAX)
+    j.s.save(RDI, 8, RDX)
+}
+
+/// Nothing is known of machine registers.
+fn Comper.alone(mut j: Comper) {
+    j.near_by = NONE
+    j.beyond = NONE
+    j.got = NONE
+    j.count_in = NONE
+}
+
+/// Compiles until what loops are taken to begin with is true for every time round.
+fn Comper.compile(mut j: Comper, p: Prog, fun: u32) -> u32 {
+    let f = fun.to_u64()
+    let (start, len) = (j.start, j.code.len().to_u32())
+    let loops: Vec<u64> = []
+    for h in p.funs[f].handlers {
+        let k = j.place[(h.target - p.funs[f].start).to_u64()].to_u64()
+        j.label[k] = true
+        j.places[k].cold = true
+    }
+    for k in 0..len.to_u64() {
+        let i = j.code[k]
+        if jumps(i.op) && i.c >= start && i.c - start < len {
+            let to = (i.c - start).to_u64()
+            j.label[to] = true
+            // Left to the interpreter altogether.
+            if i.op is .IterUnpack | .Deleg | .StillIn { j.places[to].cold = true }
+            if to <= k {
+                if !loops.contains(to) { loops.push(to) }
+                j.places[to].last = std.num.max(j.places[to].last, k.to_u32())
+            }
+        }
+    }
+    for n in 0..loops.len() {
+        let to = loops[n]
+        if to == 0 || !(j.code[to - 1].op is .Jmp) { continue }
+        let c = j.code[to - 1].c
+        if c <= start + to.to_u32() || c - start > j.places[to].last { continue }
+        let k = (c - start).to_u64()
+        if j.places[k].cold || j.places[k].last != 0 || j.places[k].gate != NONE { continue }
+        j.places[k].gate = start + to.to_u32() - 1
+        j.places[k].head = to.to_u32()
+        j.places[k].last = 0
+        loops.push(k)
+    }
+    let entry = j.pass(p, fun)
+    if j.plain || loops.len() == 0 { return j.improve(p, fun, entry) }
+    let told = j.can_tell()
+    if told { j.lives = j.lives(p, fun) }
+    for to in loops {
+        if j.places[to].cold { continue }
+        let (into, tail) = (j.places[to].into.clone(), j.places[to].tail.clone())
+        let must = if j.places[to].met { common(into, tail) } else { tail.clone() }
+        for m in 0..must.len() { for t in tail { if t.reg == must[m].reg { must[m].x = t.x } } }
+        // What the loop never changes and always needs is looked at once, before it.
+        for t in tail {
+            let known = false
+            for m in must { if m.reg == t.reg { known = true; break } }
+            if !known && j.places[to].again && j.steady(p, if j.places[to].gate != NONE { j.places[to].head.to_u64() } else { to }, t.reg) { must.push(t) }
+        }
+        // What nobody will read again may be anything the next time.
+        if told {
+            let alive: Vec<Known> = []
+            for m in must { if j.lives.has(to.to_u32(), m.reg) { alive.push(m) } }
+            must = alive
+        }
+        // Two that are the same every time round need not be when the loop begins: each has a register of its own, or none.
+        for m in 1..must.len() {
+            let twice = false
+            for n in 0..m { if must[m].x != NONE && must[n].x == must[m].x { twice = true; break } }
+            if !twice { continue }
+            must[m].x = NONE
+            // A few stay free, for what is worked out inside.
+            for x in 2..12u32 {
+                let free = true
+                for n in must { if n.x == x { free = false; break } }
+                if free { must[m].x = x; break }
+            }
+        }
+        // Another round may do anything to an object.
+        for m in 0..must.len() {
+            must[m].family = 0
+            // Of which kind something is will hold the next time the loop begins. That it is true, or this text, may only have been so the
+            // first time round another loop.
+            if must[m].tag != V_OBJ { must[m].id = NONE }
+        }
+        j.places[to].must = must
+        j.places[to].fixed = true
+    }
+    for n in 0..8u32 {
+        j.broke = false
+        entry = j.pass(p, fun)
+        if !j.broke { return j.improve(p, fun, entry) }
+        for to in loops {
+            if j.places[to].cold || !j.places[to].again { continue }
+            let less = common(j.places[to].must, j.places[to].tail)
+            for m in 0..less.len() { for x in j.places[to].must { if x.reg == less[m].reg { less[m].x = x.x } } }
+            j.places[to].must = if n < 6 { less } else { [] }
+        }
+    }
+    j.plain = true
+    j.pass(p, fun)
+}
+
+/// Whether it is worth finding out which registers are read again.
+fn Comper.can_tell(j: Comper) -> bool { j.code.len() <= 4000 && j.regs.to_u64() * j.code.len() <= 4000000 }
+
+/// What holds at a label where nothing has to.
+fn Comper.arrive(j: Comper, p: Prog, k: u64) -> Vec<Known> {
+    let s = j.places[k]
+    if s.gate != NONE && s.again { return if s.met { common(s.into, s.tail) } else { s.tail.clone() } }
+    if s.met { return s.into.clone() }
+    // A loop that begins at its condition: for a start, what is known on the way there.
+    if s.last != 0 && k > 0 && j.code[k - 1].op is .Jmp {
+        let c = j.code[k - 1].c
+        if c > j.start && c - j.start <= s.last && j.places[(c - j.start).to_u64()].met {
+            let guess = j.places[(c - j.start).to_u64()].into.clone()
+            let i = j.code[s.last.to_u64()]
+            if i.op is .JLt | .JNLt | .JLe | .JNLe && j.notes[s.last.to_u64()] != IC_ODD {
+                for r in [i.a, i.b] {
+                    let known = false
+                    for g in guess { if g.reg == r { known = true; break } }
+                    if !known { guess.push(Known { reg: r, tag: V_NUM, x: NONE, whole: false, id: NONE, family: 0 }) }
+                }
+            }
+            return guess
+        }
+    }
+    []
+}
+
+/// Whether a loop leaves a register alone, as far as that is easy to see.
+fn Comper.steady(j: Comper, p: Prog, to: u64, r: u32) -> bool {
+    for k in to..j.places[to].last.to_u64() + 1 {
+        let i = j.code[k]
+        match i.op {
+            .Jmp | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .JNotLike | .JNotObj => {}
+            .Set | .Def | .SetIdx | .Push | .SetCell | .InitCell | .SetUp | .InitUp | .Ret | .RetUndef | .Throw | .CheckHole | .Nop => {}
+            .Mov | .Fixed | .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Big | .GetCell | .GetUp | .GetGlobal | .Add | .Sub | .Mul | .Div | .Mod | .Exp | .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor | .Lt | .Gt | .Le | .Ge | .Eq | .Ne | .SEq | .SNe | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .Plus | .BitNot | .Typeof | .ToNumeric | .Inc | .Dec | .Get | .GetLen | .GetIdx | .Object | .Make | .Array | .Closure | .Nest | .Late | .Wake | .NewCell | .FreshCell => { if i.a == r { return false } }
+            .Call | .New => { if i.a == r || r >= i.b { return false } }
+            _ => return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
+    let f = fun.to_u64()
+    let (start, len) = (j.start, j.code.len().to_u32())
+    // The same room for every pass.
+    j.s.hit = 0
+    j.s.out.clear()
+    j.jumps = []
+    j.polls = []
+    j.outs = []
+    j.backs = []
+    j.doors = []
+    j.mats = []
+    j.bads = []
+    j.views = []
+    j.hooks = []
+    j.leaves = []
+    j.tallies = []
+    j.counts = []
+    j.pool = []
+    j.later = []
+    j.state = []
+    j.fresh = (NONE, NONE, 0)
+    j.filling = (NONE, 0, 0)
+    j.atoms.clear()
+    j.dead = false
+    j.alone()
+    for k in 0..len.to_u64() {
+        j.want[k] = j.label[k] || j.keep.len() != 0 && j.keep[k]
+        j.places[k].met = false
+        j.places[k].into = []
+        j.places[k].again = false
+    }
+    let entry = j.prologue(p, fun)
+    j.want[0] = true
+    let checks: Vec<(u32, Vec<Known>, u32, u32, u32, (u32, u32, u32), (u32, u32, u32))> = []
+    let on: u64 = 0
+    for k in 0..len.to_u64() {
+        if k < on || j.dead && !j.label[k] && !j.want[k] {
+            j.at[k] = j.s.at()
+            continue
+        }
+        if j.label[k] || j.plain { j.alone() }
+        if j.label[k] {
+            if !j.dead { j.edge(start + k.to_u32() - 1, start + k.to_u32()) }
+            j.state = if j.plain || j.places[k].cold { [] } else if j.places[k].fixed { j.places[k].must.clone() } else { j.arrive(p, k) }
+            j.dead = false
+        }
+        j.after_calls(k)
+        if j.label[k] || j.ctx[k] != j.fresh.2 { j.fresh = (NONE, NONE, 0) }
+        if j.label[k] {
+            j.filling = (NONE, 0, 0)
+            j.atoms.clear()
+        }
+        for n in 0..j.loops.len() { if j.loops[n].head.to_u64() == k { j.hook(k.to_u32(), n) } }
+        let here = j.s.at()
+        j.at[k] = here
+        // Whoever comes from elsewhere finds these empty.
+        if j.s.hit & 0x40 != 0 { j.near_by = NONE }
+        if j.s.hit & 0x80 != 0 { j.beyond = NONE }
+        if j.s.hit & 5 != 0 { j.got = NONE }
+        if j.s.hit & 1 != 0 || j.got != NONE { j.count_in = NONE }
+        if j.want[k] { j.beyond = NONE }
+        // Whoever comes back from the interpreter may bring something else than a whole number, and only what is known is asked about.
+        if j.want[k] && j.count_in != NONE && !(j.tag(j.count_in) == V_NUM && j.is_whole(j.count_in)) { j.count_in = NONE }
+        if j.want[k] && (j.fresh.0 != NONE || j.filling.0 != NONE || j.state.len() != 0 || j.near_by != NONE || j.got != NONE || j.count_in != NONE) {
+            j.want[k] = false
+            checks.push((k.to_u32(), j.state.clone(), j.near_by, j.got, j.count_in, j.fresh, j.filling))
+        }
+        let ip = start + k.to_u32()
+        let i = j.code[k]
+        j.odd = j.notes[k] == IC_ODD
+        if j.odd { j.before = j.state.clone() }
+        j.held = (NONE, NONE)
+        j.one(p, ip, i)
+        // What the interpreter puts there instead is no different.
+        let m = parts_of(i.op)
+        if !mild(i.op) || m & (R_ALL | W_PAIR) != 0 { j.atoms.clear() } else if m & W_A != 0 {
+            let left: Vec<u32> = []
+            for r in j.atoms { if r != i.a { left.push(r) } }
+            if i.op is .Str | .Typeof { left.push(i.a) }
+            j.atoms = left
+        }
+        if j.filling.0 != NONE && !(i.op is .Array | .Push) && (m & W_A != 0 && i.a == j.filling.0 || i.op is .Mov && i.b == j.filling.0) { j.filling = (NONE, 0, 0) }
+        if j.filling.0 != NONE && !(i.op is .Array | .Push | .Mov | .Undef | .Null | .True | .False | .Num | .Int | .Str | .GetIdx | .GetCell | .GetUp) { j.filling = (NONE, 0, 0) }
+        if i.op is .Jmp | .Ret | .RetUndef | .RetDerived | .Throw { j.dead = true }
+        if !mild(i.op) {
+            j.alone()
+            for s in 0..j.state.len() { j.state[s].family = 0 }
+            if !(i.op is .New && j.begins[k] != NONE) { j.fresh = (NONE, NONE, 0) }
+        }
+        // From the function called on there is nothing anybody will read again, and what is there depends on who made the call.
+        if i.op is .Call | .CallArr | .New | .NewArr | .SuperCall && j.begins[k] == NONE {
+            let left: Vec<Known> = []
+            for s in j.state { if s.reg < i.b || s.reg == i.a { left.push(s) } }
+            j.state = left
+        }
+        // The interpreter will do this one sometimes: what it needs to be done here says nothing about what comes after.
+        if j.odd && j.slow.len() != 0 { j.state = j.certain(if jumps(i.op) { NONE } else { i.a }) }
+        j.odd = false
+        if j.slow.len() != 0 {
+            for at in std.mem.take(mut j.slow) { j.outs.push((at, ip)) }
+            let next = if j.begins[k] != NONE { j.within[j.begins[k].to_u64()].end.to_u64() } else { k + 1 }
+            if next < len.to_u64() { j.want[next] = true }
+        }
+        if j.begins[k] != NONE {
+            let end = j.within[j.begins[k].to_u64()].end.to_u64()
+            if end < len.to_u64() { j.want[end] = true }
+        }
+        if i.op is .Make {
+            on = k + 1 + i.c.to_u64()
+            j.want[on] = true
+        }
+    }
+    // Never reached.
+    j.s.b(0xcc)
+    j.state = []
+    for x in std.mem.take(mut j.later) {
+        j.long_way(x)
+        for at in std.mem.take(mut j.slow) { j.outs.push((at, x.ip)) }
+    }
+    for (from, to) in std.mem.take(mut j.jumps) {
+        let there = j.at[(to - start).to_u64()]
+        for (k, at, _) in j.hooks { if k == to - start { there = at } }
+        j.s.aim(from, there)
+    }
+    for (from, ip, on_with) in std.mem.take(mut j.polls) {
+        j.s.land(from)
+        j.stub(POLL)
+        let on = j.s.jcc(CC_AE)
+        j.s.aim(on, on_with)
+        j.leave(ip)
+    }
+    for (from, again, ip, at, t) in std.mem.take(mut j.views) {
+        j.s.land(from)
+        j.s.lea(R10, RBX, at)
+        j.s.set(RDX, t)
+        j.stub(if t == 9 { VIEW_BYTES } else { VIEW })
+        let bad = j.s.jcc(CC_B)
+        j.bads.push((bad, ip))
+        j.s.load32(RAX, R10, 0)
+        let on = j.s.jmp()
+        j.s.aim(on, again)
+    }
+    j.epilogue(p, fun)
+    if j.count != 0 {
+        j.s.land(j.often)
+        j.s.put(RBX, MORE, fun + 1)
+        j.leave(start)
+    }
+    let last = NONE
+    let ends: Vec<(u32, u32)> = []
+    // Where it goes on after an instruction the interpreter did: where that would come back to.
+    let onward: Vec<(u32, u32)> = []
+    for (from, ip) in std.mem.take(mut j.outs) {
+        if ip != last {
+            ends.push((ip, j.s.at()))
+            if does(j.code[(ip - start).to_u64()].op) {
+                let w = j.ctx[(ip - start).to_u64()]
+                if w != 0 {
+                    j.mat(w)
+                    j.s.lea(REGS, REGS, at_reg(j.within[w.to_u64()].off))
+                }
+                j.s.set(RAX, j.real(ip))
+                j.stub(SLOW)
+                if w != 0 {
+                    j.s.lea(REGS, REGS, 0 - at_reg(j.within[w.to_u64()].off))
+                    j.unmat(ip)
+                }
+                let on = j.s.jmp()
+                let begun = j.begins[(ip - start).to_u64()]
+                onward.push((on, if begun != NONE { j.within[begun.to_u64()].end } else { ip + 1 - start }))
+            } else { j.leave(ip) }
+            last = ip
+        }
+        j.s.aim(from, ends[ends.len() - 1].1)
+    }
+    for (k, state, near_by, got, count_in, fresh, filling) in checks {
+        let here = j.s.at()
+        j.backs.push((k, here))
+        let bad: Vec<u32> = []
+        let hold = state.clone()
+        if j.lives.words != 0 {
+            // What nobody will read again may be anything, and a better loop does not even write it down. But the code here counts on what it
+            // found out about that: that its kind is there already, or that it is the same as something else. So let it be so.
+            let alive: Vec<Known> = []
+            for x in hold {
+                if j.lives.has(k, x.reg) || !(x.tag is V_NUM | V_OBJ | V_STR | V_BOOL | V_UNDEF | V_NULL | V_CELL) {
+                    alive.push(x)
+                    continue
+                }
+                if x.tag != V_NUM {
+                    // Any that surely exists will do.
+                    if x.tag == V_OBJ { if x.id != NONE { j.s.set(RAX, x.id) } else { j.s.load32(RAX, RBP, j.l.fme) } } else { j.s.set(RAX, if x.id != NONE { x.id } else if x.tag == V_STR { j.kinds[0] } else { 0 }) }
+                    j.s.put(REGS, at_reg(x.reg), x.tag)
+                    j.s.save(REGS, at_val(x.reg), RAX)
+                    continue
+                }
+                j.s.put(REGS, at_reg(x.reg), V_NUM)
+                let same = NONE
+                for y in hold { if x.x != NONE && y.x == x.x && j.lives.has(k, y.reg) { same = y.reg } }
+                if same != NONE {
+                    j.s.load(RAX, REGS, at_val(same))
+                    j.s.save(REGS, at_val(x.reg), RAX)
+                } else {
+                    j.s.put(REGS, at_val(x.reg), 0)
+                    if x.x != NONE { j.s.rr(0, false, XORPS, x.x, x.x) }
+                }
+            }
+            hold = alive
+        }
+        for x in hold {
+            j.s.is8(REGS, at_reg(x.reg), x.tag)
+            bad.push(j.s.jcc(CC_NE))
+            if x.id != NONE {
+                j.s.is32(REGS, at_val(x.reg), x.id)
+                bad.push(j.s.jcc(CC_NE))
+            }
+            if x.family != 0 {
+                j.s.load32(RSI, REGS, at_val(x.reg))
+                j.s.object_of(RSI, RSI)
+                j.like(x.family)
+                bad.push(j.s.jcc(CC_NE))
+            }
+        }
+        for x in hold {
+            if x.x != NONE { j.s.rm(0xf2, false, MOVSD_LOAD, x.x, REGS, at_val(x.reg)) }
+            if x.whole {
+                if x.x == NONE { j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at_val(x.reg)) }
+                j.check_whole(if x.x == NONE { 1 } else { x.x }, start + k)
+            }
+        }
+        if filling.0 != NONE {
+            j.s.is8(REGS, at_reg(filling.0), V_OBJ)
+            bad.push(j.s.jcc(CC_NE))
+            j.s.load32(RAX, REGS, at_val(filling.0))
+            j.s.object_of(RSI, RAX)
+            j.s.is8(RSI, j.l.kind, K_ARRAY)
+            bad.push(j.s.jcc(CC_NE))
+            j.s.rx(0, true, 0x81, 7, RSI, R15, 0, j.l.elems + 8)
+            j.s.d(filling.1)
+            bad.push(j.s.jcc(CC_NE))
+            j.s.rx(0, true, 0x81, 7, RSI, R15, 0, j.l.elems + 16)
+            j.s.d(filling.2)
+            bad.push(j.s.jcc(CC_B))
+            // It may have outlived a collection in the meantime.
+            j.s.load(RDX, RBX, j.l.mark)
+            j.s.rx(0, false, 0x80, 7, RDX, RAX, 0, 0)
+            j.s.b(OLD.to_u32())
+            let fine = j.s.jcc(CC_NE)
+            j.stub(TOUCH)
+            bad.push(j.s.jcc(CC_B))
+            j.s.land(fine)
+        }
+        if fresh.0 != NONE {
+            j.s.load32(RAX, REGS, at_val(fresh.0))
+            j.s.object_of(RSI, RAX)
+            j.s.is32(RSI, j.l.shape, fresh.1)
+            bad.push(j.s.jcc(CC_NE))
+            j.s.is8(RSI, j.l.flags, 0)
+            bad.push(j.s.jcc(CC_NE))
+            j.s.is32(RBX, j.l.traps, j.traps)
+            bad.push(j.s.jcc(CC_NE))
+            // It may have outlived a collection in the meantime.
+            j.s.load(RDX, RBX, j.l.mark)
+            j.s.rx(0, false, 0x80, 7, RDX, RAX, 0, 0)
+            j.s.b(OLD.to_u32())
+            let fine = j.s.jcc(CC_NE)
+            j.stub(TOUCH)
+            bad.push(j.s.jcc(CC_B))
+            j.s.land(fine)
+        }
+        // If it is no object nobody will look there.
+        if near_by != NONE {
+            j.s.load32(RSI, REGS, at_val(near_by))
+            j.s.object_of(RSI, RSI)
+        }
+        if got != NONE {
+            j.s.load(RAX, REGS, at_reg(got))
+            j.s.load(RDX, REGS, at_val(got))
+        }
+        if count_in != NONE {
+            j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at_val(count_in))
+            j.s.rr(0xf2, true, 0x0f2c, RAX, 1)
+        }
+        let on = j.s.jmp()
+        j.s.aim(on, j.at[k.to_u64()])
+        for b in bad { j.bads.push((b, start + k)) }
+    }
+    j.put_loops()
+    onward.append_copy(j.leaves)
+    onward.append_copy(j.frames())
+    let ways = Vec.filled<u32>(len.to_u64() + 1, NONE)
+    for (n, at) in j.backs { if ways[n.to_u64()] == NONE { ways[n.to_u64()] = at } }
+    for (from, k) in onward { j.s.aim(from, if k < len && ways[k.to_u64()] != NONE { ways[k.to_u64()] } else { j.at[k.to_u64()] }) }
+    // Where each instruction is left to the interpreter; the last for one without a number.
+    let exits = Vec.filled<u32>(len.to_u64() + 1, NONE)
+    for (from, ip) in std.mem.take(mut j.bads) {
+        let place = if ip == NONE { len.to_u64() } else { (ip - start).to_u64() }
+        let there = exits[place]
+        if there == NONE {
+            there = j.s.at()
+            exits[place] = there
+            if ip == NONE {
+                // No room for the registers of this function: the interpreter makes the call, from the instruction that was to.
+                j.s.is8(RBP, j.l.frame + j.l.fkind, 1)
+                let plain = j.s.jcc(CC_NE)
+                // `super` finds there for whom the object is, and that is where the object goes.
+                j.s.load(RAX, RBP, j.l.frame + j.l.fnt)
+                j.s.load(RDX, RBP, j.l.frame + j.l.fnt + 8)
+                j.s.save(R11, 0, RAX)
+                j.s.save(R11, 8, RDX)
+                j.s.land(plain)
+                j.s.load32(RAX, RBP, j.l.frame + j.l.fret)
+                j.s.rr(0, false, 0xff, 1, RAX)
+                let at = j.s.jmp()
+                j.far(at, LEAVE.to_u32())
+            } else {
+                let w = j.ctx[(ip - j.start).to_u64()]
+                if w != 0 { j.mat(w) }
+                j.s.set(RAX, j.real(ip))
+                let at = j.s.jmp()
+                j.far(at, MISS.to_u32())
+            }
+        }
+        j.s.aim(from, there)
+    }
+    if j.best {
+        // Whoever comes back from the interpreter may be another object of this function, or may have less room.
+        let check = j.s.at()
+        if j.within[0].me == NONE {
+            j.s.rm(0, true, 0x83, 7, RBX, j.l.home)
+            j.s.b(0)
+        } else { j.s.is32(RBP, j.l.fme, j.within[0].me) }
+        let other = j.s.jcc(CC_NE)
+        j.s.lea(RCX, REGS, (j.regs + 40) * 16)
+        j.s.rm(0, true, 0x3b, RCX, RBX, 0)
+        let full = j.s.jcc(CC_A)
+        j.s.lea(RCX, RBP, (j.most() + 1) * j.l.frame)
+        j.s.rm(0, true, 0x3b, RCX, RBX, FEND)
+        let high = j.s.jcc(CC_A)
+        // clc; ret
+        j.s.b(0xf8)
+        j.s.b(0xc3)
+        j.s.land(other)
+        // Another object of it, and no code for that yet.
+        if j.old == 0 && j.within[0].me != NONE { j.s.put(RBX, MORE, fun + 1) }
+        for p in [full, high] { j.s.land(p) }
+        // stc; ret
+        j.s.b(0xf9)
+        j.s.b(0xc3)
+        for k in 0..len.to_u64() {
+            // Of an instruction that was written down several times only one is right for all who come from elsewhere.
+            if j.ctx[k] != 0 || j.place[(j.reals[k] - p.funs[f].start).to_u64()] != k.to_u32() { continue }
+            let to = NONE
+            if j.want[k] { to = j.at[k] }
+            if ways[k] != NONE { to = ways[k] }
+            if to == NONE { continue }
+            let here = j.s.at()
+            let old = j.olds[(j.reals[k] - p.funs[f].start).to_u64()]
+            if old == 0 { j.s.set(RAX, j.reals[k]) }
+            let call = j.s.call()
+            j.s.aim(call, check)
+            let no = j.s.jcc(CC_B)
+            j.far(no, if old == 0 { LEAVE.to_u32() } else { old })
+            let on = j.s.jmp()
+            j.s.aim(on, to)
+            j.doors.push((k.to_u32(), here))
+        }
+    }
+    for (at, w) in std.mem.take(mut j.mats) { j.s.aim(at, j.mat_at[w.to_u64()]) }
+    while j.s.out.len() % 16 != 0 { j.s.b(0xcc) }
+    let placed: Vec<(u64, u32)> = []
+    for (from, bits) in std.mem.take(mut j.pool) {
+        let there = NONE
+        for (b, at) in placed { if b == bits { there = at; break } }
+        if there == NONE {
+            there = j.s.at()
+            placed.push((bits, there))
+            j.s.q(bits)
+            // Minus has another one beside it: the instruction that uses it takes 16 bytes.
+            j.s.q(0)
+        }
+        j.s.aim(from, there)
+    }
+    if j.tallies.len() != 0 {
+        // Away from the code: writing next to what runs is slow.
+        for _ in 0..64 { j.s.b(0xcc) }
+        while j.s.out.len() % 64 != 0 { j.s.b(0xcc) }
+        let first = j.s.at()
+        for _ in j.tallies { j.s.d(0) }
+        for (from, n, behind) in std.mem.take(mut j.counts) { j.s.aim(from, first + n * 4 - behind) }
+    }
+    entry
+}
+
+/// The instruction of the program that this one is.
+fn Comper.real(j: Comper, ip: u32) -> u32 { j.reals[(ip - j.start).to_u64()] }
+
+/// What is known of a variable around the function an instruction belongs to.
+fn Comper.knows(j: Comper, ip: u32, k: u32) -> Around {
+    let w = j.ctx[(ip - j.start).to_u64()].to_u64()
+    if k.to_u64() < j.within[w].ups.len() { j.within[w].ups[k.to_u64()] } else { Around { cell: NONE, set: false, v: .Hole } }
+}
+
+/// How many frames an instruction should have above the one there is.
+fn Comper.deep(j: Comper, ip: u32) -> u32 { j.within[j.ctx[(ip - j.start).to_u64()].to_u64()].deep }
+
+/// Makes the frames that a function put in and those around it would have. Uses rax, rdi, r8.
+fn Comper.mat(mut j: Comper, w: u32) {
+    let at = j.s.call()
+    j.mats.push((at, w))
+}
+
+/// Takes them away again.
+@overflow(wrap)
+fn Comper.unmat(mut j: Comper, ip: u32) {
+    let n = j.deep(ip)
+    if n != 0 { j.s.lea(RBP, RBP, 0 - n * j.l.frame) }
+}
+
+/// The code for that, and where each of them goes on when it has returned from its frame nevertheless. Gives the jumps to there.
+@overflow(wrap)
+fn Comper.frames(mut j: Comper) -> Vec<(u32, u32)> {
+    let l = j.l
+    let on: Vec<(u32, u32)> = []
+    let begin: Vec<u32> = [0]
+    for w in 1..j.within.len() {
+        while j.s.at() % 16 != 0 { j.s.b(0xcc) }
+        begin.push(j.s.at())
+        let chain: Vec<u64> = []
+        let x = w
+        while x != 0 {
+            chain.push(x)
+            x = j.within[x].up.to_u64()
+        }
+        let codes: Vec<(u32, u64)> = []
+        j.s.load(R8, RBP, l.fbase)
+        for n in 0..chain.len() {
+            let v = chain[chain.len() - 1 - n]
+            let at = (n.to_u32() + 1) * l.frame
+            let up = j.within[v].up.to_u64()
+            j.s.put32(RBP, at + l.ffun, j.within[v].fun)
+            if j.within[v].me != NONE { j.s.put32(RBP, at + l.fme, j.within[v].me) } else {
+                // It is still in the register it was called from.
+                j.s.lea(RDI, R8, j.within[v].off - 1)
+                j.s.shift(true, 4, RDI, 4)
+                j.s.rm(0, true, 0x03, RDI, RBX, l.regs)
+                j.s.load32(RAX, RDI, 8)
+                j.s.save32(RBP, at + l.fme, RAX)
+            }
+            j.s.lea(RDI, R8, j.within[v].off)
+            j.s.save(RBP, at + l.fbase, RDI)
+            j.s.put(RBP, at + l.fret, j.reals[j.within[v].call.to_u64()] + 1)
+            j.s.lea(RDI, R8, j.within[v].dst)
+            j.s.save(RBP, at + l.fdst, RDI)
+            j.s.put32(RBP, at + l.fargs, j.within[v].args)
+            j.s.put8(RBP, at + l.fkind, if j.within[v].made { 1 } else { 0 })
+            j.s.put(RBP, at + l.fnt, if j.within[v].made { V_OBJ } else { V_UNDEF })
+            if j.within[v].made { j.s.put(RBP, at + l.fnt + 8, j.within[v].me) }
+            j.s.put32(RBP, at + l.fgen, NONE)
+            // lea rax, [rip + its end]
+            for b in [0x48u32, 0x8d, 0x05] { j.s.b(b) }
+            codes.push((j.s.at(), v))
+            j.s.d(0)
+            j.s.save(RBP, at + l.fcode, RAX)
+        }
+        j.s.lea(RBP, RBP, j.within[w].deep * l.frame)
+        j.s.b(0xc3)
+        for (at, v) in codes {
+            j.s.land(at)
+            if j.within[v].made {
+                j.s.b(0x3c)
+                j.s.b(V_OBJ)
+                let other = j.s.jcc(CC_E)
+                j.s.load(RAX, REGS, 0)
+                j.s.load(RDX, REGS, 8)
+                j.s.land(other)
+            }
+            j.s.lea(REGS, REGS, 0 - at_reg(j.within[v].off))
+            let n = j.within[j.within[v].up.to_u64()].deep
+            if n != 0 { j.s.lea(RBP, RBP, 0 - n * l.frame) }
+            j.s.save(REGS, at_reg(j.within[v].dst), RAX)
+            j.s.save(REGS, at_val(j.within[v].dst), RDX)
+            let p = j.s.jmp()
+            on.push((p, j.within[v].end))
+        }
+    }
+    j.mat_at = begin
+    on
+}
+
+/// Instead of a call: makes sure that it is that function, and gives it the arguments that are missing.
+fn Comper.go_in(mut j: Comper, ip: u32, w: u64, b: u32, c: u32, params: u32, fixed: bool) {
+    let me = j.within[w].me
+    j.need(b, V_OBJ)
+    if me == NONE {
+        let l = j.l
+        j.object(RSI, b)
+        j.s.is8(RSI, l.kind, K_FUNC)
+        let a = j.s.jcc(CC_NE)
+        j.s.is32(RSI, l.oa, j.within[w].fun)
+        let b = j.s.jcc(CC_NE)
+        j.s.rx(0, true, 0x83, 7, RSI, R15, 0, l.num)
+        j.s.b(0)
+        let c = j.s.jcc(CC_NE)
+        for x in [a, b, c] { j.bads.push((x, ip)) }
+    } else if j.object_in(b) != me {
+        j.s.is32(REGS, at_val(b), me)
+        let other = j.s.jcc(CC_NE)
+        j.bads.push((other, ip))
+        j.is_object(b, me)
+    }
+    if j.within[w].made { j.make_in(ip, w, b, fixed) }
+    for n in c..params {
+        j.s.put(REGS, at_reg(b + 2 + n), V_UNDEF)
+        j.learn(b + 2 + n, V_UNDEF, NONE)
+    }
+}
+
+/// Whether plain assignment still makes the properties it did.
+fn Comper.still(mut j: Comper, ip: u32) {
+    j.s.is32(RBX, j.l.traps, j.traps)
+    let no = j.s.jcc(CC_NE)
+    j.bads.push((no, ip))
+}
+
+/// The object for a constructor that stands right here.
+fn Comper.make_in(mut j: Comper, ip: u32, w: u64, b: u32, fixed: bool) {
+    let l = j.l
+    let look = j.looks[(ip - j.start).to_u64()]
+    if look.shape == NONE || look.grown == NONE { return j.out() }
+    if !fixed {
+        // The prototype is still the one it was. That of a class never changes.
+        j.s.set(RAX, j.within[w].me)
+        j.object_of(RSI, RAX)
+        j.s.is32(RSI, l.shape, look.shape)
+        j.out_if(CC_NE)
+        j.s.set(RDI, look.slot)
+        j.slot()
+        j.s.is8(RDI, 0, V_OBJ)
+        j.out_if(CC_NE)
+        j.s.is32(RDI, 8, look.to)
+        j.out_if(CC_NE)
+    }
+    j.still(ip)
+    j.next_free(0)
+    j.taken()
+    j.head(0, look.grown, 0)
+    j.owe(SIZE.to_u32())
+    j.set_as(b + 1, V_OBJ, RAX)
+    j.is_near(b + 1)
+    j.fresh = (b + 1, look.grown, w.to_u32())
+}
+
+/// Hands over to the interpreter at an instruction.
+@overflow(wrap)
+fn Comper.leave(mut j: Comper, ip: u32) {
+    let w = j.ctx[(ip - j.start).to_u64()]
+    if w != 0 { j.mat(w) }
+    j.s.set(RAX, j.real(ip))
+    let at = j.s.jmp()
+    j.s.aim(at, LEAVE.to_u32() - j.org)
+}
+
+/// What a call from machine code runs first. The caller has written what it knows of the new frame: the function's object, how many
+/// arguments, where to go on. r11 is where the new frame's registers begin; r9, for the first entry, how many arguments there are.
+/// Gives that entry; the one behind it is for callers that bring enough.
+fn Comper.prologue(mut j: Comper, p: Prog, fun: u32) -> u32 {
+    let f = fun.to_u64()
+    let l = j.l
+    let entry = j.s.at()
+    let params = p.funs[f].params
+    let few: u32 = NONE
+    if params != 0 {
+        if params > 30 {
+            j.s.lea(RSI, R11, (p.funs[f].regs + 40) * 16)
+            j.s.rm(0, true, 0x3b, RSI, RBX, 0)
+            let none = j.s.jcc(CC_A)
+            j.bads.push((none, NONE))
+        }
+        j.s.imm(false, 7, R9, params)
+        few = j.s.jcc(CC_B)
+    }
+    j.entry = j.s.at()
+    called(mut j.s, l)
+    if j.best {
+        // Everyone else goes on at the same place of the code that is for all.
+        if j.within[0].me == NONE {
+            j.s.rm(0, true, 0x83, 7, RBX, l.home)
+            j.s.b(0)
+        } else { j.s.is32(RBP, l.frame + l.fme, j.within[0].me) }
+        if j.within[0].me != NONE && j.old == 0 {
+            // The first of the others: from now on there is code for all.
+            let same = j.s.jcc(CC_E)
+            j.s.put(RBX, MORE, fun + 1)
+            let no = j.s.jmp()
+            j.bads.push((no, NONE))
+            j.s.land(same)
+        } else { j.others(CC_NE) }
+        j.inner = j.s.at()
+        // The caller has made sure of one.
+        if j.most() != 0 {
+            j.s.lea(RSI, RBP, (j.most() + 1) * l.frame)
+            j.s.rm(0, true, 0x3b, RSI, RBX, FEND)
+            j.others(CC_A)
+        }
+    }
+    j.s.lea(RSI, R11, (j.regs + 40) * 16)
+    j.s.rm(0, true, 0x3b, RSI, RBX, 0)
+    if j.best { j.others(CC_A) } else {
+        let full = j.s.jcc(CC_A)
+        j.bads.push((full, NONE))
+    }
+    // The number of the first register, and from that the register for the result.
+    j.s.mov(R8, R11)
+    j.s.rm(0, true, 0x2b, R8, RBX, l.regs)
+    j.s.shift(true, 5, R8, 4)
+    j.s.lea(RBP, RBP, l.frame)
+    j.s.put32(RBP, l.ffun, fun)
+    j.s.save(RBP, l.fbase, R8)
+    j.s.mov(REGS, R11)
+    if few != NONE { j.few.push(few) }
+    if j.count != 0 {
+        // sub dword [rip + counter], 1
+        j.s.b(0x83)
+        j.s.b(0x2d)
+        let at = j.s.at()
+        j.s.d(0)
+        j.s.b(1)
+        j.s.aim(at, j.count - j.org - 1)
+        j.often = j.s.jcc(CC_E)
+    }
+    entry
+}
+
+/// How deep functions were put in.
+fn Comper.most(j: Comper) -> u32 {
+    let n: u32 = 0
+    for w in j.within { n = std.num.max(n, w.deep) }
+    n
+}
+
+/// On a condition, at the beginning: this is not for the code made for one object.
+@overflow(wrap)
+fn Comper.others(mut j: Comper, cc: u32) {
+    let no = j.s.jcc(cc)
+    if j.old == 0 { j.bads.push((no, NONE)) } else {
+        let ordinary = Asm { out: [], hit: 0 }
+        called(mut ordinary, j.l)
+        j.far(no, j.old + ordinary.at())
+    }
+}
+
+/// Writes into a frame about to begin that it is an ordinary call. That is so many bytes always, and `new` jumps behind them.
+fn called(mut s: Asm, l: Lay) {
+    s.put8(RBP, l.frame + l.fkind, 0)
+    s.put(RBP, l.frame + l.fnt, V_UNDEF)
+    s.put32(RBP, l.frame + l.fgen, NONE)
+}
+
+/// The rest of it, behind everything else.
+fn Comper.epilogue(mut j: Comper, p: Prog, fun: u32) {
+    let params = p.funs[fun.to_u64()].params
+    for few in std.mem.take(mut j.few) {
+        j.s.land(few)
+        let ends: Vec<u32> = []
+        for k in 0..params {
+            let n = params - 1 - k
+            j.s.imm(false, 7, R9, n)
+            ends.push(j.s.jcc(CC_A))
+            j.s.put(R11, at_reg(1 + n), V_UNDEF)
+            j.s.put(R11, at_val(1 + n), 0)
+        }
+        j.land_all(ends)
+        let back = j.s.jmp()
+        j.s.aim(back, j.entry)
+    }
+}
+
+/// Lets a jump go to a place counted from the beginning of the region.
+@overflow(wrap)
+fn Comper.far(mut j: Comper, pos: u32, to: u32) { j.s.aim(pos, to - j.org) }
+
+@overflow(wrap)
+fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
+    let l = j.l
+    let (a, b, c) = (i.a, i.b, i.c)
+    // What the instruction has learned stands one place further on.
+    let ic = (j.real(ip) + 1) * 16
+    match i.op {
+        .Nop => {}
+        .Mov => {
+            if a == b { return }
+            let t = j.tag(b)
+            if t == V_NUM {
+                let (x, w) = (j.num(b), j.is_whole(b))
+                j.set_num(a, x)
+                j.whole(a, w)
+            } else if t != NONE {
+                let (f, near, one) = (j.family(b), j.near_by == b, j.object_in(b))
+                if one != NONE || t is V_UNDEF | V_NULL | V_HOLE {
+                    j.set_tag(a, t)
+                    if one != NONE { j.s.put(REGS, at_val(a), one) }
+                    j.learn(a, t, NONE)
+                    j.is_object(a, one)
+                } else {
+                    j.s.load(RAX, REGS, at_val(b))
+                    j.set_as(a, t, RAX)
+                }
+                if t == V_OBJ && f != 0 { j.is_family(a, f) }
+                if near { j.near_by = a }
+            } else if j.has_got(b) { j.give(a) } else { j.take(a, REGS, at_reg(b)) }
+        }
+        .Undef | .Null | .Hole | .True | .False => {
+            let (t, v): (u32, u32) = match i.op {
+                .Undef => (V_UNDEF, 0)
+                .Null => (V_NULL, 0)
+                .Hole => (V_HOLE, 0)
+                .True => (V_BOOL, 1)
+                _ => (V_BOOL, 0)
+            }
+            j.set_tag(a, t)
+            if t == V_BOOL { j.s.put(REGS, at_val(a), v) }
+            j.learn(a, t, NONE)
+            if t == V_BOOL { j.is_object(a, v) }
+        }
+        .Num => {
+            let n = p.nums[b.to_u64()]
+            let x = j.constant(n)
+            j.set_num(a, x)
+            j.whole(a, n == n.trunc())
+        }
+        .Int => {
+            let x = j.constant(b.to_f64())
+            j.set_num(a, x)
+            j.whole(a, true)
+        }
+        .Jmp => {
+            j.go(ip, c)
+            j.state = []
+        }
+        .JTrue | .JFalse if j.count_in == a && j.s.hit & 1 == 0 => {
+            j.s.rr(0, false, 0x85, RAX, RAX)
+            j.go_if(if i.op is .JTrue { CC_NE } else { CC_E }, ip, c)
+        }
+        .JTrue | .JFalse if j.tag(a) == V_BOOL && j.object_in(a) == NONE => {
+            j.s.is8(REGS, at_val(a), 0)
+            j.go_if(if i.op is .JTrue { CC_NE } else { CC_E }, ip, c)
+        }
+        .JTrue | .JFalse => {
+            let (yes, no) = j.truth(a)
+            if i.op is .JTrue { j.branch(ip, c, yes, no) } else { j.branch(ip, c, no, yes) }
+        }
+        .JUndef | .JNotUndef | .JNull | .JNotNull if j.tag(a) != NONE => {
+            if (j.tag(a) == (if i.op is .JUndef | .JNotUndef { V_UNDEF } else { V_NULL })) == (i.op is .JUndef | .JNull) { j.go(ip, c) }
+        }
+        .JNullish | .JNotNullish if j.tag(a) != NONE => {
+            if (j.tag(a) <= V_NULL) == (i.op is .JNullish) { j.go(ip, c) }
+        }
+        .JUndef | .JNotUndef | .JNull | .JNotNull => {
+            j.s.is8(REGS, at_reg(a), if i.op is .JUndef | .JNotUndef { V_UNDEF } else { V_NULL })
+            j.go_if(if i.op is .JUndef | .JNull { CC_E } else { CC_NE }, ip, c)
+        }
+        .JNotObj => {
+            if j.object_in(a) == b && j.tag(a) == V_OBJ { return }
+            if j.tag(a) != V_OBJ {
+                j.is_tag(a, V_OBJ)
+                j.go_if(CC_NE, ip, c)
+                j.learn(a, V_OBJ, NONE)
+            }
+            j.s.is32(REGS, at_val(a), b)
+            j.go_if(CC_NE, ip, c)
+            j.is_object(a, b)
+        }
+        .JNotLike => {
+            let k = j.looks[(ip - j.start).to_u64()]
+            if j.tag(a) != V_OBJ {
+                j.is_tag(a, V_OBJ)
+                j.go_if(CC_NE, ip, c)
+                j.learn(a, V_OBJ, NONE)
+            }
+            j.address(a)
+            if k.family == 0 { j.s.is32(RSI, l.shape, k.shape) } else { j.like(k.family) }
+            j.go_if(CC_NE, ip, c)
+            if k.family != 0 { j.is_family(a, k.family) }
+            if k.holder != NONE && k.sure {
+                // What comes next is what was found there, without another look.
+                j.s.is32(RBX, l.epoch, j.epoch)
+                j.go_if(CC_NE, ip, c)
+            }
+        }
+        .Fixed => j.around(a, Around { cell: NONE, set: true, v: .Obj(b) })
+        .JNullish | .JNotNullish => {
+            j.s.is8(REGS, at_reg(a), V_NULL)
+            j.go_if(if i.op is .JNullish { CC_BE } else { CC_A }, ip, c)
+        }
+        .JLt | .JNLt | .JLe | .JNLe if j.notes[(ip - j.start).to_u64()] == IC_ODD && j.tag(a) != V_NUM && j.tag(b) != V_NUM => {
+            j.order(a, b)
+            j.s.imm(false, 7, RAX, 1)
+            j.go_if(match i.op {
+                .JLt => CC_B
+                .JNLt => CC_AE
+                .JLe => CC_BE
+                _ => CC_A
+            }, ip, c)
+        }
+        .JLt | .JNLt | .JLe | .JNLe => {
+            let (x, y) = (j.num(a), j.num(b))
+            j.s.rr(0x66, false, UCOMISD, y, x)
+            j.go_if(match i.op {
+                .JLt => CC_A
+                .JNLt => CC_BE
+                .JLe => CC_AE
+                _ => CC_B
+            }, ip, c)
+        }
+        .JSEq | .JSNe => {
+            let (yes, no) = j.same(p, ip, a, b, false)
+            if i.op is .JSEq { j.branch(ip, c, yes, no) } else { j.branch(ip, c, no, yes) }
+        }
+        .SEq | .SNe | .Eq | .Ne => {
+            let (yes, no) = j.same(p, ip, b, c, i.op is .Eq | .Ne)
+            j.decide(a, yes, no, i.op is .SNe | .Ne)
+        }
+        .Not => {
+            let (yes, no) = j.truth(b)
+            j.decide(a, yes, no, true)
+        }
+        .Lt | .Gt | .Le | .Ge if j.notes[(ip - j.start).to_u64()] == IC_ODD && j.tag(b) != V_NUM && j.tag(c) != V_NUM => {
+            j.order(b, c)
+            j.s.rr(0, false, 0x33, RCX, RCX)
+            if i.op is .Ge { j.s.imm(false, 5, RAX, 1) }
+            j.s.imm(false, 7, RAX, if i.op is .Gt { 2 } else { 1 })
+            j.s.rr(0, false, match i.op {
+                .Lt => 0x0f92
+                .Gt => 0x0f94
+                _ => 0x0f96
+            }, 0, RCX)
+            j.set_as(a, V_BOOL, RCX)
+        }
+        .Lt | .Gt | .Le | .Ge => {
+            let (x, y) = (j.num(b), j.num(c))
+            let (p, q) = if i.op is .Lt | .Le { (y, x) } else { (x, y) }
+            j.s.rr(0, false, 0x33, RCX, RCX)
+            j.s.rr(0x66, false, UCOMISD, p, q)
+            j.s.rr(0, false, if i.op is .Lt | .Gt { 0x0f97 } else { 0x0f93 }, 0, RCX)
+            j.set_as(a, V_BOOL, RCX)
+        }
+        .Add if j.notes[(ip - j.start).to_u64()] == IC_ODD => {
+            j.glue(b, c)
+            j.set_as(a, V_STR, RAX)
+        }
+        .ToStr => {
+            if a != b || j.tag(b) != V_STR {
+                j.said(b)
+                j.set_as(a, V_STR, RAX)
+            }
+        }
+        .Add | .Sub | .Mul | .Div | .AddN | .SubN => {
+            let x = j.num(b)
+            let y = if i.op is .AddN | .SubN { NONE } else { j.num(c) }
+            let w = !(i.op is .Div) && j.is_whole(b) && (if i.op is .AddN | .SubN { p.nums[c.to_u64()] == p.nums[c.to_u64()].trunc() } else { j.is_whole(c) })
+            let r = j.fresh()
+            j.s.rr(0, false, MOVAPS, r, x)
+            let op: u32 = match i.op {
+                .Add | .AddN => 0x0f58
+                .Sub | .SubN => 0x0f5c
+                .Mul => 0x0f59
+                _ => 0x0f5e
+            }
+            if y == NONE { j.pooled(0xf2, op, r, std.f64.to_bits(p.nums[c.to_u64()])) } else { j.s.rr(0xf2, false, op, r, y) }
+            j.set_num(a, r)
+            j.whole(a, w)
+        }
+        .Mod => {
+            // Whole numbers, the first not negative: what is left has the right sign then.
+            let (x, y) = (j.num(b), j.num(c))
+            for (r, n, w) in [(RAX, x, j.is_whole(b)), (RCX, y, j.is_whole(c))] {
+                j.s.rr(0xf2, true, 0x0f2c, r, n)
+                if w { continue }
+                j.s.rr(0, false, XORPS, 0, 0)
+                j.s.rr(0xf2, true, 0x0f2a, 0, r)
+                j.s.rr(0x66, false, UCOMISD, 0, n)
+                j.out_if(CC_NE)
+                j.out_if(CC_P)
+            }
+            // Both below 2^31, the second above zero.
+            for (r, bad) in [(RAX, CC_A), (RCX, CC_A)] {
+                j.s.imm(true, 7, r, 0x7fff_ffff)
+                j.out_if(bad)
+            }
+            j.s.rr(0, false, 0x85, RCX, RCX)
+            j.out_if(CC_E)
+            // Minus zero stays that.
+            j.s.rr(0, false, 0x85, RAX, RAX)
+            j.out_if(CC_E)
+            j.s.rr(0, false, 0x33, RDX, RDX)
+            j.s.rr(0, false, 0xf7, 6, RCX)
+            j.set_int(a, RDX, true)
+        }
+        .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => {
+            j.int(RAX, b)
+            j.int(RCX, c)
+            match i.op {
+                .BitAnd => j.s.rr(0, false, 0x23, RAX, RCX)
+                .BitOr => j.s.rr(0, false, 0x0b, RAX, RCX)
+                .BitXor => j.s.rr(0, false, 0x33, RAX, RCX)
+                .Shl => j.s.rr(0, false, 0xd3, 4, RAX)
+                .Shr => j.s.rr(0, false, 0xd3, 7, RAX)
+                _ => j.s.rr(0, false, 0xd3, 5, RAX)
+            }
+            j.set_int(a, RAX, !(i.op is .UShr))
+        }
+        .BitAndN | .ShrN => {
+            j.int(RAX, b)
+            let n = to_int32(p.nums[c.to_u64()]).to_u32()
+            if i.op is .BitAndN { j.s.imm(false, 4, RAX, n) } else { j.s.shift(false, 7, RAX, n & 31) }
+            j.set_int(a, RAX, true)
+        }
+        .BitNot => {
+            j.int(RAX, b)
+            j.s.rr(0, false, 0xf7, 2, RAX)
+            j.set_int(a, RAX, true)
+        }
+        .Neg => {
+            let x = j.num(b)
+            let w = j.is_whole(b)
+            let y = j.fresh()
+            j.s.rr(0, false, MOVAPS, y, x)
+            j.pooled(0, XORPS, y, 0x8000_0000_0000_0000)
+            j.set_num(a, y)
+            j.whole(a, w)
+        }
+        .Inc | .Dec => {
+            let x = j.num(b)
+            let w = j.is_whole(b)
+            let y = j.fresh()
+            j.s.rr(0, false, MOVAPS, y, x)
+            j.pooled(0xf2, 0x0f58, y, std.f64.to_bits(if i.op is .Inc { 1.0 } else { -1.0 }))
+            j.set_num(a, y)
+            j.whole(a, w)
+        }
+        .Plus if j.notes[(ip - j.start).to_u64()] == IC_ODD && j.tag(b) != V_NUM => j.number_of(a, b)
+        .ToNumeric | .Plus => {
+            let sure = j.tag(b) == V_NUM
+            let x = j.num(b)
+            if a != b {
+                let w = j.is_whole(b)
+                j.set_num(a, x)
+                j.whole(a, w)
+                // The interpreter makes a number of anything, and what that was made of stays what it is.
+                if !sure { j.forget(b) }
+            }
+        }
+        .InstanceOf if j.looks[(ip - j.start).to_u64()].shape != NONE => {
+            let k = j.looks[(ip - j.start).to_u64()]
+            j.need(b, V_OBJ)
+            j.address(b)
+            j.s.is32(RSI, l.shape, k.shape)
+            j.out_if(CC_NE)
+            j.s.is8(REGS, at_reg(c), V_OBJ)
+            j.out_if(CC_NE)
+            j.s.is32(REGS, at_val(c), k.holder)
+            j.out_if(CC_NE)
+            j.s.is32(RBX, l.epoch, j.epoch)
+            j.out_if(CC_NE)
+            let (base, at) = (R13, k.holder * 64)
+            j.s.is32(base, at + l.shape, k.family)
+            j.out_if(CC_NE)
+            if k.slot.to_u64() < NEAR { at += l.near + k.slot * 16 } else if k.slot.to_u64() < INNER {
+                j.to_mid(base, at)
+                base = RDI
+                at = (k.slot - NEAR.to_u32()) * 16
+            } else {
+                j.s.rx(0, true, 0x8b, RDI, base, R15, 0, at + l.far_slots)
+                base = RDI
+                at = (k.slot - INNER.to_u32()) * 16
+            }
+            j.s.is8(base, at, V_OBJ)
+            j.out_if(CC_NE)
+            j.s.is32(base, at + 8, k.to)
+            j.out_if(CC_NE)
+            j.set_tag(a, V_BOOL)
+            j.s.put(REGS, at_val(a), k.grown)
+            j.learn(a, V_BOOL, NONE)
+        }
+        .SelfThis if j.tag(a) != V_UNDEF && j.tag(a) != V_NULL => {
+            if j.tag(a) == V_OBJ { return }
+            j.s.is8(REGS, at_reg(a), V_OBJ)
+            j.out_if(CC_NE)
+            j.learn(a, V_OBJ, NONE)
+        }
+        .CheckHole => {
+            let t = j.tag(a)
+            if t != NONE && t != V_HOLE { return }
+            j.s.is8(REGS, at_reg(a), V_HOLE)
+            j.out_if(CC_E)
+        }
+        .NewCell => {
+            j.free_one(l.free_cells)
+            j.s.mov(RSI, RAX)
+            j.s.shift(true, 4, RSI, 4)
+            j.s.rm(0, true, 0x03, RSI, RBX, l.cells)
+            j.s.load(RCX, REGS, at_reg(a))
+            j.s.load(RDX, REGS, at_val(a))
+            j.s.save(RSI, 0, RCX)
+            j.s.save(RSI, 8, RDX)
+            j.owe(24)
+            j.forget(a)
+            j.set_as(a, V_CELL, RAX)
+        }
+        .FreshCell => {
+            j.need(a, V_CELL)
+            j.free_one(l.free_cells)
+            j.s.load(RDI, RBX, l.cells)
+            j.s.load32(RSI, REGS, at_val(a))
+            j.s.shift(true, 4, RSI, 4)
+            j.s.rr(0, true, 0x03, RSI, RDI)
+            j.s.load(RCX, RSI, 0)
+            j.s.load(RDX, RSI, 8)
+            j.s.mov(RSI, RAX)
+            j.s.shift(true, 4, RSI, 4)
+            j.s.rr(0, true, 0x03, RSI, RDI)
+            j.s.save(RSI, 0, RCX)
+            j.s.save(RSI, 8, RDX)
+            j.owe(24)
+            j.set_as(a, V_CELL, RAX)
+        }
+        .GetCell | .SetCell | .InitCell => {
+            let r = if i.op is .GetCell { b } else { a }
+            j.need(r, V_CELL)
+            j.s.load32(RSI, REGS, at_val(r))
+            j.cell(i)
+        }
+        .GetUp if j.knows(ip, b).cell != NONE || j.knows(ip, b).v is .Obj(_) | .Num(_) => j.around(a, j.knows(ip, b))
+        .SetUp | .InitUp if j.knows(ip, a).cell != NONE => {
+            j.s.set(RSI, j.knows(ip, a).cell)
+            j.cell(i)
+        }
+        .GetUp | .SetUp | .InitUp => {
+            let w = j.ctx[(ip - j.start).to_u64()].to_u64()
+            if w != 0 && j.within[w].me != NONE { j.s.set(RAX, j.within[w].me) } else if w != 0 { j.s.load32(RAX, REGS, at_val(j.within[w].off - 1)) } else { j.s.load32(RAX, RBP, l.fme) }
+            j.object_of(RSI, RAX)
+            j.s.rx(0, true, 0x8b, RSI, RSI, R15, 0, l.elems)
+            let k = if i.op is .GetUp { b } else { a }
+            if i.op is .GetUp {
+                j.s.load(RAX, RSI, at_reg(k))
+                j.s.load(RDX, RSI, at_val(k))
+                j.s.rr(0, false, 0x0fb6, RCX, RAX)
+                j.s.imm(false, 7, RCX, V_CELL)
+                let plain = j.s.jcc(CC_NE)
+                j.s.rr(0, false, 0x8b, RSI, RDX)
+                j.s.shift(true, 4, RSI, 4)
+                j.s.rm(0, true, 0x03, RSI, RBX, l.cells)
+                j.s.load(RAX, RSI, 0)
+                j.s.load(RDX, RSI, 8)
+                j.s.land(plain)
+                j.s.rr(0, false, 0x0fb6, RCX, RAX)
+                j.s.imm(false, 7, RCX, V_HOLE)
+                j.out_if(CC_AE)
+                j.give(a)
+            } else {
+                j.s.is8(RSI, at_reg(k), V_CELL)
+                j.out_if(CC_NE)
+                j.s.load32(RSI, RSI, at_val(k))
+                j.cell(i)
+            }
+        }
+        .Get => j.get(ip, i)
+        .GetSuper if j.looks[(ip - j.start).to_u64()].shape != NONE => {
+            let k = j.looks[(ip - j.start).to_u64()]
+            j.need(b, V_OBJ)
+            j.object(RSI, b)
+            j.s.is32(RSI, l.shape, k.shape)
+            j.out_if(CC_NE)
+            j.s.is32(RBX, l.epoch, j.epoch)
+            j.out_if(CC_NE)
+            j.near_by = NONE
+            j.beyond = NONE
+            j.load_held(k.holder, k.slot)
+            j.give(a)
+        }
+        .Str => {
+            let t = j.texts[(ip - j.start).to_u64()]
+            j.set_tag(a, V_STR)
+            j.s.put(REGS, at_val(a), t)
+            j.learn(a, V_STR, NONE)
+            j.is_object(a, t)
+        }
+        .Big => {
+            j.set_tag(a, V_BIG)
+            j.s.put(REGS, at_val(a), j.texts[(ip - j.start).to_u64()])
+            j.learn(a, V_BIG, NONE)
+        }
+        .Array => {
+            let had = j.old_list(b)
+            j.next_free(b)
+            j.make(P_ARRAY.to_u32(), K_ARRAY)
+            j.owe(SIZE.to_u32() + b * 16)
+            j.s.land(had)
+            j.s.rx(0, true, 0xc7, 0, RSI, R15, 0, l.elems + 8)
+            j.s.d(0)
+            j.set_as(a, V_OBJ, RAX)
+            if b != 0 && b <= 32 { j.filling = (a, 0, b) }
+        }
+        .Closure => j.closure(p, ip, a, b)
+        .Late => {
+            let f = j.makes[(ip - j.start).to_u64()]
+            let at = (c & 0x3fff) * 16
+            if f != NONE && p.funs[f.to_u64()].ups.len() <= 24 && p.funs[f.to_u64()].flags & (FN_ASYNC | FN_GEN) == 0 {
+                // The registers still have what it captures.
+                j.closure(p, ip, a, f)
+                j.s.load32(RAX, REGS, at_val(b))
+                j.object_of(RSI, RAX)
+                j.young(a)
+                j.s.rx(0, true, 0x8b, RSI, RSI, R15, 0, l.elems)
+                j.s.load(RDX, REGS, at_val(a))
+                j.s.put(RSI, at, V_OBJ)
+                j.s.save(RSI, at + 8, RDX)
+                return
+            }
+            j.s.load32(RSI, REGS, at_val(b))
+            j.object_of(RSI, RSI)
+            j.s.rx(0, true, 0x8b, RSI, RSI, R15, 0, l.elems)
+            j.take(a, RSI, at)
+        }
+        .Wake => {
+            if j.tag(a) != NONE { return }
+            j.s.is8(REGS, at_reg(a), V_LATER)
+            j.out_if(CC_E)
+            if j.got == a { j.got = NONE }
+        }
+        .GetLen => {
+            j.tag_of(b)
+            j.s.imm(false, 7, RAX, V_OBJ)
+            let not_obj = j.s.jcc(CC_NE)
+            j.address(b)
+            // Not so where it is a string.
+            j.near_by = NONE
+            let typed = j.looks[(ip - j.start).to_u64()].shape
+            if typed != NONE {
+                j.s.is32(RSI, l.shape, typed)
+                j.out_if(CC_NE)
+                j.s.is32(RBX, l.epoch, j.epoch)
+                j.out_if(CC_NE)
+                let x = j.fresh()
+                j.s.rx(0xf2, false, MOVSD_LOAD, x, RSI, R15, 0, l.num)
+                j.s.land(not_obj)
+                j.s.is8(REGS, at_reg(b), V_OBJ)
+                j.out_if(CC_NE)
+                j.set_num(a, x)
+                j.whole(a, true)
+                return
+            }
+            j.s.is8(RSI, l.kind, K_ARRAY)
+            j.out_if(CC_NE)
+            j.s.rx(0, true, 0x8b, RAX, RSI, R15, 0, l.elems + 8)
+            let over = j.s.jmp()
+            j.s.land(not_obj)
+            j.s.imm(false, 7, RAX, V_STR)
+            j.out_if(CC_NE)
+            j.text_len(b)
+            j.s.land(over)
+            let x = j.fresh()
+            j.s.rr(0, false, XORPS, x, x)
+            j.s.rr(0xf2, true, 0x0f2a, x, RAX)
+            j.set_num(a, x)
+            j.whole(a, true)
+        }
+        .Set | .Def => {
+            let k = j.looks[(ip - j.start).to_u64()]
+            j.need(a, V_OBJ)
+            if j.near_by == a && j.s.hit & 0x40 == 0 { j.s.load32(RAX, REGS, at_val(a)) } else { j.object(RSI, a) }
+            j.beyond = NONE
+            let fresh = j.fresh.0 == a && j.fresh.1 == k.shape && k.shape != NONE
+            // Another name for the same object may be what gets the property.
+            if !fresh && (j.fresh.0 == a || k.shape == NONE || k.to != NONE) { j.fresh = (NONE, NONE, 0) }
+            if k.shape == NONE {
+                j.near_by = NONE
+                return j.set_any(i, ic)
+            }
+            let other = NONE
+            if !j.sees(a, k) {
+                other = j.is_like(k)
+                if j.best && k.sure {
+                    j.bads.push((other, ip))
+                    other = NONE
+                    j.is_family(a, k.family)
+                }
+            }
+            if !fresh { j.young(c) }
+            if k.to == NONE {
+                if k.slot.to_u64() < NEAR { j.put_value(RSI, l.near + k.slot * 16, c) } else if k.slot.to_u64() < INNER {
+                    j.to_mid(RSI, 0)
+                    j.put_value(RDI, (k.slot - NEAR.to_u32()) * 16, c)
+                } else {
+                    j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.far_slots)
+                    j.put_value(RDI, (k.slot - INNER.to_u32()) * 16, c)
+                }
+            } else {
+                if !fresh {
+                    j.still(ip)
+                    j.s.rm(0, false, 0xf6, 0, RSI, l.flags)
+                    j.s.b(F_NO_ADD.to_u32())
+                    j.out_if(CC_NE)
+                }
+                if k.slot.to_u64() < NEAR {
+                    j.put_value(RSI, l.near + k.slot * 16, c)
+                    j.s.put8(RSI, l.count, k.slot + 1)
+                } else if k.slot.to_u64() < INNER {
+                    j.to_mid(RSI, 0)
+                    j.put_value(RDI, (k.slot - NEAR.to_u32()) * 16, c)
+                    j.s.put8(RSI, l.count, k.slot + 1)
+                } else {
+                    j.push(l.far_slots, c)
+                    j.s.put8(RSI, l.count, INNER.to_u32() + 1)
+                    if k.slot.to_u64() == INNER { j.is_odd() }
+                }
+                j.s.put32(RSI, l.shape, k.to)
+                if k.grown != 0 && fresh {
+                    j.s.put32(RSI, l.oa, k.grown)
+                    j.is_family(a, k.grown)
+                } else if k.grown != 0 {
+                    j.s.is8(RSI, l.kind, 1)
+                    let odd = j.s.jcc(CC_NE)
+                    j.s.put32(RSI, l.oa, k.grown)
+                    j.s.land(odd)
+                }
+                if fresh { j.fresh.1 = k.to }
+                j.owe(16)
+            }
+            if other != NONE { j.later.push(Later { ip, i, other, moved: NONE, text: NONE, back: j.s.at() }) }
+            j.is_near(a)
+            j.want[(ip + 1 - j.start).to_u64()] = true
+        }
+        .Make => {
+            let k = j.looks[(ip - j.start).to_u64()]
+            if k.shape == NONE {
+                j.out()
+                return j.forget(a)
+            }
+            j.s.rm(0, true, 0x83, 7, RBX, l.home)
+            j.s.b(0)
+            j.out_if(CC_NE)
+            j.next_free(0)
+            let near = std.num.min(c, INNER.to_u32())
+            if c > near {
+                j.s.rx(0, true, 0x83, 7, RSI, R15, 0, l.far_slots + 16)
+                j.s.b(c - near)
+                let room = j.s.jcc(CC_AE)
+                j.s.set(R8, l.far_slots)
+                j.s.set(R9, c - near)
+                j.stub(GROW)
+                j.out_if(CC_B)
+                j.s.land(room)
+            }
+            j.taken()
+            j.head(if c > near { near + 1 } else { c }, k.to, k.grown)
+            if c > near { j.is_odd() }
+            for n in 0..std.num.min(c, NEAR.to_u32()) { j.put_value(RSI, l.near + n * 16, j.code[(ip + 1 + n - j.start).to_u64()].c) }
+            if c.to_u64() > NEAR {
+                j.to_mid(RSI, 0)
+                for n in NEAR.to_u32()..near { j.put_value(RDI, (n - NEAR.to_u32()) * 16, j.code[(ip + 1 + n - j.start).to_u64()].c) }
+            }
+            if c > near {
+                j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.far_slots)
+                for n in near..c { j.put_value(RDI, (n - near) * 16, j.code[(ip + 1 + n - j.start).to_u64()].c) }
+                j.s.rx(0, true, 0xc7, 0, RSI, R15, 0, l.far_slots + 8)
+                j.s.d(c - near)
+            }
+            j.owe(SIZE.to_u32() + c * 16)
+            j.set_as(a, V_OBJ, RAX)
+        }
+        .GetIdx if j.kind_at(ip) != NONE => {
+            let t = j.kind_at(ip)
+            j.need(b, V_OBJ)
+            j.index(c)
+            let (base, size) = j.view(ip, b, t)
+            let x = j.fresh()
+            if t == 8 { j.s.rx(0xf2, false, 0x0f10, x, base, RCX, size, 0) } else if t == 7 {
+                j.s.rr(0, false, XORPS, x, x)
+                j.s.rx(0xf3, false, 0x0f5a, x, base, RCX, size, 0)
+            } else {
+                match t {
+                    0 => j.s.rx(0, true, 0x0fbe, RAX, base, RCX, size, 0)
+                    1 | 2 => j.s.rx(0, false, 0x0fb6, RAX, base, RCX, size, 0)
+                    3 => j.s.rx(0, true, 0x0fbf, RAX, base, RCX, size, 0)
+                    4 => j.s.rx(0, false, 0x0fb7, RAX, base, RCX, size, 0)
+                    5 => j.s.rx(0, true, 0x63, RAX, base, RCX, size, 0)
+                    _ => j.s.rx(0, false, 0x8b, RAX, base, RCX, size, 0)
+                }
+                j.s.rr(0, false, XORPS, x, x)
+                j.s.rr(0xf2, true, 0x0f2a, x, RAX)
+            }
+            j.set_num(a, x)
+            j.whole(a, t < 7)
+        }
+        .SetIdx if j.kind_at(ip) != NONE && j.kind_at(ip) != 2 => {
+            let t = j.kind_at(ip)
+            j.need(a, V_OBJ)
+            j.index(b)
+            // The value first: getting it may need what the other parts use.
+            let v: Option<f64> = if t < 7 { j.sure(p, ip, c) } else { .None }
+            let x = if v is .None { j.num(c) } else { 0 }
+            let (base, size) = j.view(ip, a, t)
+            if v is .Some(n) {
+                let n = to_int32(n).to_u32()
+                match size {
+                    0 => { j.s.rx(0, false, 0xc6, 0, base, RCX, 0, 0); j.s.b(n) }
+                    1 => { j.s.rx(0x66, false, 0xc7, 0, base, RCX, 1, 0); j.s.b(n); j.s.b(n >> 8) }
+                    _ => { j.s.rx(0, false, 0xc7, 0, base, RCX, 2, 0); j.s.d(n) }
+                }
+            } else if t == 8 { j.s.rx(0xf2, false, 0x0f11, x, base, RCX, size, 0) } else if t == 7 {
+                j.s.rr(0xf2, false, 0x0f5a, 0, x)
+                j.s.rx(0xf3, false, 0x0f11, 0, base, RCX, size, 0)
+            } else {
+                j.s.rr(0xf2, true, 0x0f2c, RAX, x)
+                j.s.imm(true, 7, RAX, 1)
+                j.out_if(0)
+                match size {
+                    // Without a prefix the lowest byte of rax is al.
+                    0 => j.s.rx(0, false, 0x88, RAX, base, RCX, 0, 0)
+                    1 => j.s.rx(0x66, false, 0x89, RAX, base, RCX, 1, 0)
+                    _ => j.s.rx(0, false, 0x89, RAX, base, RCX, 2, 0)
+                }
+            }
+        }
+        .GetIdx | .SetIdx if j.notes[(ip - j.start).to_u64()] == NONE && !j.plain => {
+            // Nobody was here yet: it is better to know what is to be done.
+            let p = j.s.jmp()
+            j.bads.push((p, ip))
+            j.want[(ip + 1 - j.start).to_u64()] = true
+            j.guess(a)
+        }
+        .GetIdx if j.notes[(ip - j.start).to_u64()] == IC_NAME => {
+            j.need(b, V_OBJ)
+            j.name_of(c)
+            j.object(RSI, b)
+            j.s.load32(RCX, RSI, l.shape)
+            j.stub(POLY)
+            j.out_if(CC_NE)
+            j.found_value()
+            j.give(a)
+        }
+        .GetIdx if j.notes[(ip - j.start).to_u64()] == IC_LETTER => {
+            j.need(b, V_STR)
+            j.index(c)
+            j.s.load32(RSI, REGS, at_val(b))
+            j.s.text_of(l, RSI)
+            j.s.load32(RAX, RSI, l.tlen)
+            j.s.rr(0, true, 0x3b, RCX, RAX)
+            j.out_if(CC_AE)
+            j.s.is32(RSI, l.tleft, NONE)
+            j.out_if(CC_NE)
+            j.s.is8(RSI, l.tkind, 0)
+            j.out_if(CC_NE)
+            j.s.letters(l, RSI, RSI)
+            j.s.rx(0, false, 0x0fb6, RAX, RSI, RCX, 0, 0)
+            j.s.load(RDX, RBX, l.chars)
+            j.s.rx(0, false, 0x8b, RAX, RDX, RAX, 2, 0)
+            j.set_as(a, V_STR, RAX)
+        }
+        .SetIdx if j.notes[(ip - j.start).to_u64()] == IC_NAME => {
+            j.need(a, V_OBJ)
+            j.name_of(b)
+            j.s.imm(false, 1, RDX, POLY_SET)
+            j.s.rr(0, false, 0x8b, R9, RDX)
+            j.object(RSI, a)
+            j.s.load32(RCX, RSI, l.shape)
+            j.young(c)
+            j.s.rr(0, false, 0x8b, RDX, R9)
+            j.stub(POLY)
+            j.out_if(CC_NE)
+            j.set_found(c, true)
+        }
+        .DefIdx if j.notes[(ip - j.start).to_u64()] == IC_NAME => {
+            j.need(a, V_OBJ)
+            j.need(b, V_SYM)
+            j.object(RSI, a)
+            j.s.load32(RCX, RSI, l.shape)
+            j.young(c)
+            j.s.load32(RDX, REGS, at_val(b))
+            j.s.imm(false, 1, RDX, POLY_DEF)
+            j.stub(POLY)
+            j.out_if(CC_NE)
+            j.set_found(c, false)
+        }
+        .ToKey => {
+            let t = j.tag(b)
+            if t != V_STR && t != V_NUM && t != V_SYM {
+                j.s.is8(REGS, at_reg(b), V_SYM)
+                let fine = j.s.jcc(CC_E)
+                j.s.is8(REGS, at_reg(b), V_STR)
+                let too = j.s.jcc(CC_E)
+                j.s.is8(REGS, at_reg(b), V_NUM)
+                j.out_if(CC_NE)
+                j.s.land(fine)
+                j.s.land(too)
+            }
+            if a != b { j.take(a, REGS, at_reg(b)) }
+        }
+        .In => {
+            j.need(c, V_OBJ)
+            j.need(b, V_STR)
+            j.name_of(b)
+            j.object(RSI, c)
+            j.s.load32(RCX, RSI, l.shape)
+            j.stub(POLY)
+            j.out_if(CC_NE)
+            j.s.set(RAX, 1)
+            j.s.is32(R10, l.cholder, NONE)
+            let own = j.s.jcc(CC_E)
+            j.s.load32(RCX, R10, l.cepoch)
+            j.s.rm(0, false, 0x3b, RCX, RBX, l.epoch)
+            j.out_if(CC_NE)
+            // What is nowhere is said to be held by an object of its own.
+            j.s.load(RDX, RBX, l.protos)
+            j.s.load32(RDX, RDX, P_NOTHING.to_u32() * 4)
+            j.s.rm(0, false, 0x3b, RDX, R10, l.cholder)
+            // setne al
+            j.s.rr(0, false, 0x0f95, 0, RAX)
+            j.s.land(own)
+            j.set_as(a, V_BOOL, RAX)
+        }
+        .ArgCount if j.ctx[(ip - j.start).to_u64()] == 0 => {
+            j.s.load32(RAX, RBP, l.fargs)
+            j.set_int(a, RAX, true)
+        }
+        .JNotKind => {
+            if j.tag(a) != V_NUM {
+                j.is_tag(a, V_NUM)
+                j.go_if(CC_NE, ip, c)
+            }
+            let x = j.num(a)
+            let k = j.constant(b.to_f64())
+            j.s.rr(0x66, false, UCOMISD, x, k)
+            j.go_if(CC_NE, ip, c)
+        }
+        .Rest if j.ctx[(ip - j.start).to_u64()] == 0 => {
+            // How many arguments there are from the one with number `b` on.
+            j.s.load32(R9, RBP, l.fargs)
+            j.s.imm(true, 5, R9, b)
+            let some = j.s.jcc(CC_AE)
+            j.s.set(R9, 0)
+            j.s.land(some)
+            let had = j.old_list(NONE)
+            j.next_free(0)
+            j.s.rx(0, true, 0x3b, R9, RSI, R15, 0, l.elems + 16)
+            let room = j.s.jcc(CC_BE)
+            j.stub(GROW_FOR)
+            j.out_if(CC_B)
+            j.s.land(room)
+            j.make(P_ARRAY.to_u32(), K_ARRAY)
+            j.s.mov(RCX, R9)
+            j.s.shift(true, 4, RCX, 4)
+            j.s.rm(0, true, 0x01, RCX, RBX, l.debt)
+            j.owe(SIZE.to_u32())
+            j.s.land(had)
+            j.s.rx(0, true, 0x89, R9, RSI, R15, 0, l.elems + 8)
+            j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+            j.s.shift(true, 4, R9, 4)
+            // The first of them may be in the very register that gets the array.
+            j.copy_down(REGS, at_reg(b + 1), RDI, 0, false)
+            j.set_as(a, V_OBJ, RAX)
+        }
+        .Rest => {
+            // The same of a function put in here: there are as many as it was called with.
+            let w = j.within[j.ctx[(ip - j.start).to_u64()].to_u64()]
+            let n = if w.args > i.b { w.args - i.b } else { 0 }
+            let had = j.old_list(n)
+            j.next_free(n)
+            j.make(P_ARRAY.to_u32(), K_ARRAY)
+            j.owe(SIZE.to_u32() + n * 16)
+            j.s.land(had)
+            if n != 0 { j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems) }
+            for k in 0..n { j.put_value(RDI, k * 16, w.off + 1 + i.b + k) }
+            j.s.rx(0, true, 0xc7, 0, RSI, R15, 0, l.elems + 8)
+            j.s.d(n)
+            j.set_as(a, V_OBJ, RAX)
+        }
+        .Keep => {
+            j.need(a, V_OBJ)
+            j.object(RSI, a)
+            j.show()
+        }
+        .Lend => {
+            j.need(a, V_OBJ)
+            let (id, one) = j.nats[(ip + 1 - j.start).to_u64()]
+            let known = one != NONE && nat_of(id & ~FURTHER) is .Function_prototype_apply | .Reflect_apply
+            if known && j.object_in(b) == one { return }
+            let fine = 0u32
+            if known {
+                j.s.is32(REGS, at_val(b), one)
+                fine = j.s.jcc(CC_E)
+            }
+            j.object(RSI, a)
+            j.show()
+            if known { j.s.land(fine) }
+        }
+        .Drop => j.drop_list(a)
+        .Gift => {
+            // Only straight to whoever asked in machine code: others may pass it on.
+            let here = j.ctx[(ip - j.start).to_u64()] != 0
+            let far = 0u32
+            if !here {
+                j.s.rm(0, true, 0x83, 7, RBP, l.fcode)
+                j.s.b(0)
+                far = j.s.jcc(CC_E)
+            }
+            j.s.load32(RAX, REGS, at_val(a))
+            j.s.save32(RBX, l.gift, RAX)
+            if here { j.s.save(RBX, l.gift_to, RBP) } else {
+                j.s.lea(RCX, RBP, 0 - l.frame)
+                j.s.save(RBX, l.gift_to, RCX)
+                j.s.land(far)
+            }
+        }
+        .Ask => j.s.put32(RBX, l.gift, NONE)
+        .Take => {
+            j.s.set(RCX, 0)
+            j.s.load32(RAX, REGS, at_val(b))
+            j.s.rm(0, false, 0x3b, RAX, RBX, l.gift)
+            let other = j.s.jcc(CC_NE)
+            j.s.rm(0, true, 0x3b, RBP, RBX, l.gift_to)
+            let far = j.s.jcc(CC_NE)
+            j.s.is8(REGS, at_reg(b), V_OBJ)
+            let odd = j.s.jcc(CC_NE)
+            j.s.set(RCX, 1)
+            j.s.land(other)
+            j.s.land(far)
+            j.s.land(odd)
+            j.set_as(a, V_BOOL, RCX)
+        }
+        .Leave => {
+            j.need(b, V_BOOL)
+            j.s.is8(REGS, at_val(b), 0)
+            let not = j.s.jcc(CC_E)
+            j.drop_list(a)
+            j.s.land(not)
+        }
+        .PushAll if c == 3 => {
+            j.need(b, V_OBJ)
+            j.object(RSI, b)
+            j.s.is8(RSI, l.kind, K_ARRAY)
+            j.out_if(CC_NE)
+            j.s.load32(RCX, RSI, l.shape)
+            j.known(POLY_ITER, ic, false)
+            j.s.load32(RCX, R10, l.cepoch)
+            j.s.rm(0, false, 0x3b, RCX, RBX, l.epoch)
+            j.out_if(CC_NE)
+            j.s.load(RAX, REGS, at_val(b))
+            j.set_as(a, V_OBJ, RAX)
+        }
+        // All of an array, behind what another has already.
+        .PushAll if c == 0 || c == 2 => {
+            j.need(b, V_OBJ)
+            j.object(RSI, b)
+            j.s.is8(RSI, l.kind, K_ARRAY)
+            j.out_if(CC_NE)
+            j.s.load32(RCX, RSI, l.shape)
+            j.known(POLY_ITER, ic, false)
+            j.s.load32(RCX, R10, l.cepoch)
+            j.s.rm(0, false, 0x3b, RCX, RBX, l.epoch)
+            j.out_if(CC_NE)
+            j.s.mov(R10, RSI)
+            j.need(a, V_OBJ)
+            j.object(RSI, a)
+            j.s.rr(0, true, 0x3b, RSI, R10)
+            j.out_if(CC_E)
+            // Written down as changed, if it is an old one.
+            j.young(b)
+            j.s.rx(0, true, 0x8b, R9, RSI, R15, 0, l.elems + 8)
+            j.s.rx(0, true, 0x03, R9, R10, R15, 0, l.elems + 8)
+            j.s.rx(0, true, 0x3b, R9, RSI, R15, 0, l.elems + 16)
+            let room = j.s.jcc(CC_BE)
+            j.s.set(R8, l.elems)
+            j.stub(GROW)
+            j.out_if(CC_B)
+            j.s.land(room)
+            j.s.mov(R8, R9)
+            j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems + 8)
+            j.s.shift(true, 4, RDI, 4)
+            j.s.rx(0, true, 0x03, RDI, RSI, R15, 0, l.elems)
+            j.s.rx(0, true, 0x8b, R9, R10, R15, 0, l.elems + 8)
+            j.s.shift(true, 4, R9, 4)
+            j.s.rm(0, true, 0x01, R9, RBX, l.debt)
+            j.s.rx(0, true, 0x8b, R10, R10, R15, 0, l.elems)
+            j.copy_down(R10, 0, RDI, 0, true)
+            j.s.rx(0, true, 0x89, R8, RSI, R15, 0, l.elems + 8)
+        }
+        .CallArr if j.begins[(ip - j.start).to_u64()] != NONE => {
+            let w = j.begins[(ip - j.start).to_u64()].to_u64()
+            j.go_in(ip, w, b, p.funs[j.within[w].fun.to_u64()].params, p.funs[j.within[w].fun.to_u64()].params, false)
+            // Every item goes where an argument would be; the first of them is where the list was.
+            j.need(b + 2, V_OBJ)
+            j.object(RSI, b + 2)
+            j.s.is8(RSI, l.kind, K_ARRAY)
+            j.out_if(CC_NE)
+            j.s.rx(0, true, 0x81, 7, RSI, R15, 0, l.elems + 8)
+            j.s.d(c)
+            let other = j.s.jcc(CC_NE)
+            j.bads.push((other, ip))
+            if c != 0 { j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems) }
+            for n in 0..c {
+                j.s.is8(RDI, n * 16, V_HOLE)
+                j.out_if(CC_E)
+            }
+            for n in 0..std.num.max(c, p.funs[j.within[w].fun.to_u64()].params) {
+                if n < c {
+                    j.s.load(RAX, RDI, n * 16)
+                    j.s.load(RDX, RDI, n * 16 + 8)
+                    j.give(b + 2 + n)
+                } else {
+                    j.s.put(REGS, at_reg(b + 2 + n), V_UNDEF)
+                    j.learn(b + 2 + n, V_UNDEF, NONE)
+                }
+            }
+        }
+        .CallArr if !j.plain => {
+            j.lay_out(b, b + 1, b + 2, b + 3)
+            j.call_of(p, ip, a, b + 3, NONE, NONE, NONE, 0)
+        }
+        .Keys => {
+            j.need(b, V_OBJ)
+            j.object(RSI, b)
+            j.s.is8(RSI, l.kind, K_PLAIN)
+            j.out_if(CC_NE)
+            j.s.load32(RCX, RSI, l.shape)
+            j.known(POLY_KEYS, ic, false)
+            j.s.load32(RCX, R10, l.cepoch)
+            j.s.rm(0, false, 0x3b, RCX, RBX, l.epoch)
+            j.out_if(CC_NE)
+            j.s.load32(RAX, R10, l.cslot)
+            j.set_as(a, V_OBJ, RAX)
+        }
+        .StillIn => {
+            // As long as the object has the layout its names were listed for, it has all of them.
+            j.need(b, V_OBJ)
+            j.object(RSI, b)
+            j.s.load32(RCX, RSI, l.shape)
+            j.s.load32(RDI, REGS, at_val(b - 2))
+            j.object_of(RDI, RDI)
+            j.s.rx(0, true, 0x8b, RDI, RDI, R15, 0, l.num)
+            j.s.lea(RCX, RCX, 1)
+            j.s.rr(0, true, 0x3b, RCX, RDI)
+            let same = j.s.jcc(CC_E)
+            j.name_of(a)
+            j.object(RSI, b)
+            j.s.load32(RCX, RSI, l.shape)
+            j.stub(POLY)
+            j.out_if(CC_NE)
+            j.s.is32(R10, l.cholder, NONE)
+            j.out_if(CC_NE)
+            j.s.land(same)
+        }
+        .GetIdx => {
+            j.need(b, V_OBJ)
+            j.index(c)
+            j.object(RSI, b)
+            j.s.is8(RSI, l.kind, K_ARRAY)
+            let other = j.s.jcc(CC_NE)
+            j.s.rx(0, true, 0x3b, RCX, RSI, R15, 0, l.elems + 8)
+            j.out_if(CC_AE)
+            j.s.shift(true, 4, RCX, 4)
+            j.s.rx(0, true, 0x03, RCX, RSI, R15, 0, l.elems)
+            j.s.is8(RCX, 0, V_HOLE)
+            j.out_if(CC_E)
+            j.s.load(RAX, RCX, 0)
+            j.s.load(RDX, RCX, 8)
+            let over = j.s.jmp()
+            j.s.land(other)
+            j.s.is8(RSI, l.kind, l.typed)
+            j.out_if(CC_NE)
+            j.stub(TYPED_GET)
+            j.out_if(CC_B)
+            j.s.set(RAX, V_NUM)
+            // movq rdx, xmm1
+            j.s.rr(0x66, true, 0x0f7e, 1, RDX)
+            j.s.land(over)
+            j.give(a)
+        }
+        .SetIdx => {
+            j.need(a, V_OBJ)
+            j.index(b)
+            j.object(RSI, a)
+            j.s.is8(RSI, l.kind, K_ARRAY)
+            let array = j.s.jcc(CC_E)
+            j.s.is8(RSI, l.kind, l.typed)
+            j.out_if(CC_NE)
+            j.s.is8(REGS, at_reg(c), V_NUM)
+            j.out_if(CC_NE)
+            j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at_val(c))
+            j.stub(TYPED_PUT)
+            j.out_if(CC_B)
+            let done = j.s.jmp()
+            j.s.land(array)
+            j.young(c)
+            j.s.rm(0, false, 0xf6, 0, RSI, l.flags)
+            j.s.b((F_CLOSED | F_FROZEN).to_u32())
+            j.out_if(CC_NE)
+            j.s.rx(0, true, 0x3b, RCX, RSI, R15, 0, l.elems + 8)
+            let inside = j.s.jcc(CC_B)
+            j.out_if(CC_NE)
+            j.s.put32(ICS, ic + l.cslot, IC_GREW)
+            j.push(l.elems, c)
+            j.owe(16)
+            let over = j.s.jmp()
+            j.s.land(inside)
+            j.s.shift(true, 4, RCX, 4)
+            j.s.rx(0, true, 0x03, RCX, RSI, R15, 0, l.elems)
+            j.s.load(RAX, REGS, at_reg(c))
+            j.s.load(RDX, REGS, at_val(c))
+            j.s.save(RCX, 0, RAX)
+            j.s.save(RCX, 8, RDX)
+            j.s.land(over)
+            j.s.land(done)
+        }
+        .Push if j.filling.0 == a && j.filling.1 < j.filling.2 => {
+            j.object(RSI, a)
+            j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+            j.put_value(RDI, j.filling.1 * 16, b)
+            j.filling.1 += 1
+            j.s.rx(0, true, 0xc7, 0, RSI, R15, 0, l.elems + 8)
+            j.s.d(j.filling.1)
+        }
+        .Push => {
+            j.need(a, V_OBJ)
+            j.object(RSI, a)
+            j.young(b)
+            j.push(l.elems, b)
+            j.owe(16)
+        }
+        .GetGlobal if j.looks[(ip - j.start).to_u64()].shape == THE_GLOBAL => {
+            // Undefined in another realm.
+            j.s.set(RDX, j.looks[(ip - j.start).to_u64()].to)
+            j.s.set(RAX, V_OBJ)
+            j.s.rm(0, true, 0x83, 7, RBX, l.home)
+            j.s.b(0)
+            let main = j.s.jcc(CC_E)
+            j.s.set(RAX, V_UNDEF)
+            j.s.land(main)
+            j.give(a)
+        }
+        .GetGlobal => {
+            j.s.load32(RAX, RBX, l.global)
+            j.object_of(RSI, RAX)
+            j.s.load32(RCX, RSI, l.shape)
+            j.s.rm(0, false, 0x3b, RCX, ICS, ic + l.cshape)
+            j.out_if(CC_NE)
+            if j.looks[(ip - j.start).to_u64()].shape != NONE {
+                // One of the machine's own names: those are kept elsewhere.
+                j.s.load32(RAX, ICS, ic + l.cholder)
+                j.s.imm(false, 7, RAX, 0xffff_ffff)
+                let here = j.s.jcc(CC_E)
+                j.object_of(RSI, RAX)
+                j.s.land(here)
+            }
+            j.s.load32(RDI, ICS, ic + l.cslot)
+            j.slot()
+            j.take(a, RDI, 0)
+        }
+        .Object => {
+            j.next_free(0)
+            j.make(P_OBJECT.to_u32(), 1)
+            j.owe(SIZE.to_u32())
+            j.set_as(a, V_OBJ, RAX)
+        }
+        .Resumed => {
+            j.s.load(RAX, REGS, at_val(b))
+            j.s.set64(RCX, 0x4000_0000_0000_0000)
+            j.s.rr(0, true, 0x3b, RAX, RCX)
+            j.go_if(CC_NE, ip, c)
+        }
+        .IterNext if j.notes[(ip - j.start).to_u64()] == IC_GEN && !j.plain => {
+            j.forget(b)
+            j.forget(b + 1)
+            j.s.is8(REGS, at_reg(b), V_OBJ)
+            j.out_if(CC_NE)
+            j.s.is8(REGS, at_reg(b + 1), V_OBJ)
+            j.out_if(CC_NE)
+            j.s.rm(0, true, 0x3b, RBP, RBX, FEND)
+            j.out_if(CC_AE)
+            j.object(RSI, b)
+            j.s.load32(RDX, REGS, at_val(b + 1))
+            let far = j.regs + 2
+            let next = l.frame
+            j.s.lea(R11, REGS, at_reg(far))
+            j.s.mov(R8, R11)
+            j.s.rm(0, true, 0x2b, R8, RBX, l.regs)
+            j.s.shift(true, 5, R8, 4)
+            j.s.lea(RDI, R8, a - far)
+            j.s.save(RBP, next + l.fdst, RDI)
+            j.s.put32(RBP, next + l.fargs, 0)
+            j.s.put(RBP, next + l.fret, j.real(ip) + 1)
+            // lea r10, [rip + back]
+            for x in [0x4cu32, 0x8d, 0x15] { j.s.b(x) }
+            let back = j.s.at()
+            j.s.d(0)
+            j.s.save(RBP, next + l.fcode, R10)
+            j.stub(RESUME)
+            j.out()
+            // Back from there, with a value; the end is the interpreter's.
+            j.s.land(back)
+            j.s.lea(REGS, REGS, 0 - at_reg(far))
+            let left: Vec<Known> = []
+            for s in j.state { if s.reg != a { left.push(Known { reg: s.reg, tag: s.tag, x: NONE, whole: s.whole, id: s.id, family: 0 }) } }
+            j.state = left
+            j.give(a)
+        }
+        // For a loop; others the interpreter has to serve.
+        .Yield if c & 1 == 0 && c <= 60 && j.sync => {
+            let n = c / 2
+            j.s.load(RCX, RBP, l.fcode)
+            j.s.is8(RBP, l.fkind, 2)
+            j.out_if(CC_NE)
+            j.s.load32(RAX, RBP, l.fgen)
+            j.object_of(RSI, RAX)
+            j.s.rx(0, true, 0x81, 7, RSI, R15, 0, l.elems + 16)
+            j.s.d(n + 1)
+            j.out_if(CC_B)
+            j.s.load(RDX, RBX, l.mark)
+            j.s.rx(0, false, 0x80, 7, RDX, RAX, 0, 0)
+            j.s.b(OLD.to_u32())
+            let fine = j.s.jcc(CC_NE)
+            j.stub(TOUCH)
+            j.out_if(CC_B)
+            j.s.land(fine)
+            j.s.rx(0, true, 0xc7, 0, RSI, R15, 0, l.elems + 8)
+            j.s.d(n + 1)
+            j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+            for k in 0..n {
+                j.both(0, REGS, NONE, at_reg(k))
+                j.s.rm(0, false, 0x0f11, 0, RDI, at_reg(k + 1))
+            }
+            j.s.set64(RDX, 0x3ff8_0000_0000_0000)
+            j.s.rx(0, true, 0x89, RDX, RSI, R15, 0, l.num)
+            j.s.put32(RSI, l.oa, j.real(ip) + 1)
+            j.s.put32(RSI, l.ob, 0)
+            let on = j.s.at() - 4
+            j.s.load(RAX, REGS, at_reg(a))
+            j.s.load(RDX, REGS, at_val(a))
+            j.s.rr(0, true, 0x85, RCX, RCX)
+            let slow = j.s.jcc(CC_E)
+            j.far(slow, BACK.to_u32())
+            j.s.lea(RBP, RBP, 0 - l.frame)
+            j.s.rr(0, false, 0xff, 4, RCX)
+            // Here such a loop goes on with it.
+            let here = j.org + j.s.at()
+            j.s.out.put_u32_le(on.to_u64(), here)
+            j.state = []
+            j.set_tag(a, V_UNDEF)
+            j.learn(a, V_UNDEF, NONE)
+            let x = j.constant(0.0)
+            j.set_num(b, x)
+            if j.code[(ip + 1 - j.start).to_u64()].op is .Resumed {
+                j.go(ip, j.code[(ip + 1 - j.start).to_u64()].c)
+                j.state = []
+            }
+        }
+        .PairNext => {
+            // Never so far, or not to be known for sure: then it is as if it was not there.
+            if j.steps[(ip - j.start).to_u64()].0 == NONE || j.plain { j.go(ip, c) } else { j.iter_on(ip, a, b, c, true) }
+        }
+        .IterNext if j.steps[(ip - j.start).to_u64()].0 != NONE && !j.plain => j.iter_on(ip, a, b, c, false)
+        .IterNext => {
+            j.forget(b)
+            j.forget(b + 1)
+            j.s.is8(REGS, at_reg(b), V_OBJ)
+            j.out_if(CC_NE)
+            j.s.is8(REGS, at_reg(b + 1), V_NUM)
+            j.out_if(CC_NE)
+            j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at_val(b + 1))
+            j.s.rr(0xf2, true, 0x0f2c, RCX, 1)
+            j.object(RSI, b)
+            // Arrays with holes or worse are the interpreter's.
+            j.s.rx(0, true, 0x3b, RCX, RSI, R15, 0, l.elems + 8)
+            let more = j.s.jcc(CC_B)
+            j.s.is8(RSI, l.kind, K_ARRAY)
+            j.out_if(CC_NE)
+            j.s.put(REGS, at_reg(b), V_UNDEF)
+            j.go(ip, c)
+            j.s.land(more)
+            j.s.lea(RAX, RCX, 1)
+            j.s.shift(true, 4, RCX, 4)
+            j.s.rx(0, true, 0x03, RCX, RSI, R15, 0, l.elems)
+            j.s.is8(RCX, 0, V_HOLE)
+            j.out_if(CC_E)
+            j.s.rr(0, false, XORPS, 1, 1)
+            j.s.rr(0xf2, true, 0x0f2a, 1, RAX)
+            j.s.rm(0xf2, false, MOVSD_SAVE, 1, REGS, at_val(b + 1))
+            // For the next time this is compiled: the interpreter may never have been here.
+            if j.notes[(ip - j.start).to_u64()] == NONE && !j.plain { j.s.put32(ICS, (j.real(ip) + 1) * 16 + l.cshape, IC_LIST) }
+            j.take(a, RCX, 0)
+        }
+        .Call if j.begins[(ip - j.start).to_u64()] != NONE => {
+            let w = j.begins[(ip - j.start).to_u64()].to_u64()
+            j.go_in(ip, w, b, c, p.funs[j.within[w].fun.to_u64()].params, p.funs[j.within[w].fun.to_u64()].flags & FN_CLASS != 0)
+        }
+        .Call => j.call(p, ip, a, b, c)
+        .New if j.begins[(ip - j.start).to_u64()] != NONE => {
+            let w = j.begins[(ip - j.start).to_u64()].to_u64()
+            j.go_in(ip, w, b, c, p.funs[j.within[w].fun.to_u64()].params, p.funs[j.within[w].fun.to_u64()].flags & FN_CLASS != 0)
+        }
+        .New => j.make_new(p, ip, a, b, c)
+        .Shift if j.supers[(ip + 1 - j.start).to_u64()].obj != NONE => {
+            let n = j.supers[(ip + 1 - j.start).to_u64()].n
+            j.s.is32(RBP, l.fargs, n)
+            j.out_if(CC_NE)
+            let k = n
+            while k != 0 {
+                k -= 1
+                j.s.load(RAX, REGS, at_reg(1 + k))
+                j.s.load(RDX, REGS, at_val(1 + k))
+                j.s.save(REGS, at_reg(3 + k), RAX)
+                j.s.save(REGS, at_val(3 + k), RDX)
+            }
+            j.state = []
+            j.s.load(RAX, RBP, l.fnt)
+            j.s.load(RDX, RBP, l.fnt + 8)
+            j.give(a + 1)
+            j.s.load32(RAX, RBP, l.fme)
+            j.set_as(a, V_OBJ, RAX)
+        }
+        .SuperCall | .SuperAll if j.supers[(ip - j.start).to_u64()].obj != NONE && c <= 20 && !j.plain => {
+            let u = j.supers[(ip - j.start).to_u64()]
+            // The function whose `super` it is still has the parent it had.
+            j.need(b, V_OBJ)
+            j.object(RSI, b)
+            j.s.is32(RSI, l.shape, u.shape)
+            j.out_if(CC_NE)
+            j.need(b + 1, V_OBJ)
+            j.s.is32(REGS, at_val(b + 1), u.nt)
+            j.out_if(CC_NE)
+            if i.op is .SuperAll {
+                j.s.is32(RBP, l.fargs, u.n)
+                j.out_if(CC_NE)
+            }
+            j.construct(p, ip, a, b, u.n, u)
+        }
+        .Callee if j.ctx[(ip - j.start).to_u64()] == 0 => {
+            j.s.load32(RAX, RBP, l.fme)
+            j.set_as(a, V_OBJ, RAX)
+        }
+        .NewTarget if j.ctx[(ip - j.start).to_u64()] == 0 => {
+            j.s.load(RAX, RBP, l.fnt)
+            j.s.load(RDX, RBP, l.fnt + 8)
+            j.give(a)
+        }
+        .BindThis if c == 0 => {
+            j.s.is8(REGS, at_reg(a), V_CELL)
+            let over = j.s.jcc(CC_NE)
+            j.s.load32(RSI, REGS, at_val(a))
+            j.s.mov(RAX, RSI)
+            j.s.shift(true, 4, RAX, 4)
+            j.s.rm(0, true, 0x03, RAX, RBX, l.cells)
+            // Only once.
+            j.s.is8(RAX, 0, V_HOLE)
+            j.out_if(CC_NE)
+            j.cell(Ins { op: .InitCell, a, b, c: 0 })
+            j.s.land(over)
+        }
+        .Typeof => {
+            let (tag, done): (u32, Vec<u32>) = (j.tag(b), [])
+            for (t, k) in [(V_UNDEF, 0u64), (V_BOOL, 1), (V_NUM, 2), (V_STR, 3)] {
+                if tag == t {
+                    j.s.set(RDX, j.kinds[k])
+                    return j.set_as(a, V_STR, RDX)
+                }
+            }
+            if tag != V_OBJ {
+                j.s.load8(RCX, REGS, at_reg(b))
+                for (t, k) in [(V_STR, 3u64), (V_NUM, 2), (V_UNDEF, 0), (V_BOOL, 1)] {
+                    j.s.set(RDX, j.kinds[k])
+                    j.s.imm(false, 7, RCX, t)
+                    done.push(j.s.jcc(CC_E))
+                }
+                j.s.imm(false, 7, RCX, V_OBJ)
+                j.out_if(CC_NE)
+            }
+            j.object(RSI, b)
+            j.s.load8(RCX, RSI, l.kind)
+            j.s.set(RDX, j.kinds[5])
+            for k in [K_FUNC, K_NATIVE, K_BOUND] {
+                j.s.imm(false, 7, RCX, k)
+                done.push(j.s.jcc(CC_E))
+            }
+            j.s.imm(false, 7, RCX, K_PROXY)
+            j.out_if(CC_E)
+            // One kind of object says it is not there.
+            j.s.rm(0, false, 0xf6, 0, RSI, l.flags)
+            j.s.b(F_CTOR.to_u32())
+            j.out_if(CC_NE)
+            j.s.set(RDX, j.kinds[4])
+            for x in done { j.s.land(x) }
+            j.set_as(a, V_STR, RDX)
+        }
+        .RetDerived => {
+            j.s.is8(REGS, at_reg(a), V_OBJ)
+            let given = j.s.jcc(CC_E)
+            j.s.is8(REGS, at_reg(a), V_UNDEF)
+            j.out_if(CC_NE)
+            j.s.is8(REGS, at_reg(b), V_OBJ)
+            j.out_if(CC_NE)
+            j.s.load(RAX, REGS, at_reg(b))
+            j.s.load(RDX, REGS, at_val(b))
+            let both = j.s.jmp()
+            j.s.land(given)
+            j.s.load(RAX, REGS, at_reg(a))
+            j.s.load(RDX, REGS, at_val(a))
+            j.s.land(both)
+            j.ret(true)
+            j.state = []
+        }
+        .IterInit if c != 4 && (c != 0 || j.notes[(ip - j.start).to_u64()] == IC_TABLE) => {
+            j.out()
+            j.forget(a)
+            j.forget(a + 1)
+            j.guess(a)
+            j.guess(a + 1)
+        }
+        .IterInit => {
+            if c == 0 {
+                j.need(b, V_OBJ)
+                j.object(RSI, b)
+                j.s.is8(RSI, l.kind, K_ARRAY)
+                j.out_if(CC_NE)
+                j.s.load32(RCX, RSI, l.shape)
+                j.known(POLY_ITER, ic, false)
+                j.s.load32(RCX, R10, l.cepoch)
+                j.s.rm(0, false, 0x3b, RCX, RBX, l.epoch)
+                j.out_if(CC_NE)
+            }
+            j.take(a, REGS, at_reg(b))
+            if c == 0 { j.learn(a, V_OBJ, NONE) }
+            j.s.put(REGS, at_reg(a + 1), V_NUM)
+            j.s.put(REGS, at_val(a + 1), 0)
+            j.learn(a + 1, V_NUM, NONE)
+        }
+        .IterClose => {
+            j.s.is8(REGS, at_reg(a + 1), V_NUM)
+            let counts = j.s.jcc(CC_E)
+            j.s.is8(REGS, at_reg(a), V_UNDEF)
+            j.out_if(CC_NE)
+            j.s.land(counts)
+            j.s.put(REGS, at_reg(a), V_UNDEF)
+            j.learn(a, V_UNDEF, NONE)
+        }
+        // For the loop that is the end, not a value.
+        .Ret | .RetUndef if j.sync => {
+            j.out()
+            j.state = []
+        }
+        .Ret | .RetUndef if p.funs[fun_of(j, ip)].flags & (FN_ASYNC | FN_GEN) != 0 => {
+            if p.funs[fun_of(j, ip)].flags & FN_GEN != 0 || i.op is .Ret && j.tag(a) == V_OBJ { j.out() } else { j.ret_async(if i.op is .Ret { a } else { NONE }) }
+            j.state = []
+        }
+        .Ret | .RetUndef => {
+            if i.op is .Ret {
+                j.s.load(RAX, REGS, at_reg(a))
+                j.s.load(RDX, REGS, at_val(a))
+            } else { j.s.rr(0, false, 0x33, RAX, RAX) }
+            j.ret(i.op is .Ret)
+            j.state = []
+        }
+        // Functions called have their registers there.
+        .CallArr | .New | .NewArr | .SuperCall | .SuperAll | .SuperArr | .CallEval => {
+            j.out()
+            j.guess_call(a, b)
+        }
+        .AsyncStart if b == 0 => {
+            j.quiet()
+            j.next_free(0)
+            j.s.load(RDI, RBX, l.protos)
+            j.s.load32(RDI, RDI, P_PROMISE.to_u32() * 4)
+            j.s.load(RDX, RBX, l.root)
+            j.s.rx(0, false, 0x8b, RDX, RDX, RDI, 2, 0)
+            j.s.imm(false, 7, RDX, 0xffff_ffff)
+            j.out_if(CC_E)
+            j.taken()
+            j.s.put32(RSI, 0, l.promise | F_BARE.to_u32() << 8)
+            j.s.save32(RSI, 4, RDX)
+            j.s.put(RSI, 8, 0)
+            j.owe(SIZE.to_u32())
+            j.s.save32(RBP, l.fgen, RAX)
+        }
+        // For what is known already, with nothing else to do in the meantime: see `Vm.nothing_else`.
+        .Await => {
+            j.s.load32(RAX, RBP, l.fgen)
+            j.s.rm(0, false, 0x3b, RAX, RBX, PUMP)
+            j.out_if(CC_NE)
+            j.s.load(RAX, RBX, l.job_at)
+            j.s.rm(0, true, 0x3b, RAX, RBX, l.jobs + 8)
+            j.out_if(CC_NE)
+            j.quiet()
+            let t = j.tag(a)
+            if t == NONE || t == V_OBJ {
+                let done: Vec<u32> = []
+                if t == NONE {
+                    j.s.is8(REGS, at_reg(a), V_OBJ)
+                    done.push(j.s.jcc(CC_NE))
+                }
+                j.s.load32(RSI, REGS, at_val(a))
+                j.s.object_of(RSI, RSI)
+                j.stub(KEPT)
+                j.out_if(CC_B)
+                j.s.save(REGS, at_reg(a), RAX)
+                j.s.save(REGS, at_val(a), RDX)
+                j.land_all(done)
+                j.guess_call(a, b)
+            } else { j.guess_call(NONE, b) }
+        }
+        // Only what is in use comes back from the activation: the rest is what others left there.
+        .Yield | .GenStart => {
+            j.out()
+            j.guess_call(a, if i.op is .Yield { c / 2 } else { b })
+        }
+        _ => {
+            j.out()
+            j.guess(a)
+        }
+    }
+}
+
+/// Out if somebody wants to hear of promises.
+fn Comper.quiet(mut j: Comper) {
+    j.s.rm(0, true, 0x83, 7, RBX, QUIET)
+    j.s.b(0)
+    j.out_if(CC_E)
+}
+
+/// The end of an async function that has not waited, with the value in register `a`, if there is one: its promise is kept with that, and
+/// goes back to the caller.
+fn Comper.ret_async(mut j: Comper, a: u32) {
+    let l = j.l
+    j.quiet()
+    j.s.load32(RAX, RBP, l.fgen)
+    j.object_of(RSI, RAX)
+    j.s.is8(RSI, l.kind, l.promise)
+    j.out_if(CC_NE)
+    if a != NONE && j.tag(a) == NONE {
+        j.s.is8(REGS, at_reg(a), V_OBJ)
+        j.out_if(CC_E)
+    }
+    // From here on there is no other way.
+    j.s.load(RCX, RBP, l.fcode)
+    j.s.rr(0, true, 0x85, RCX, RCX)
+    let fine = j.s.jcc(CC_NE)
+    j.s.is8(RBP, l.fkind, 0)
+    j.out_if(CC_NE)
+    j.s.land(fine)
+    if a != NONE {
+        j.young(a)
+        j.s.load(RCX, REGS, at_reg(a))
+        j.s.load(RDX, REGS, at_val(a))
+        j.s.save(RSI, l.near, RCX)
+        j.s.save(RSI, l.near + 8, RDX)
+    } else { j.s.put(RSI, l.near, V_UNDEF) }
+    j.s.put32(RSI, l.oa, 1)
+    j.s.put32(RBP, l.fgen, NONE)
+    j.s.mov(RDX, RAX)
+    j.s.set(RAX, V_OBJ)
+    j.ret(true)
+}
+
+/// Goes back to the caller with the result in rax and, if there is one, rdx.
+@overflow(wrap)
+fn Comper.ret(mut j: Comper, value: bool) {
+    let l = j.l
+    // A caller that is machine code sees to the rest.
+    j.s.load(RCX, RBP, l.fcode)
+    j.s.rr(0, true, 0x85, RCX, RCX)
+    let slow = j.s.jcc(CC_E)
+    j.s.lea(RBP, RBP, 0 - l.frame)
+    j.s.rr(0, false, 0xff, 4, RCX)
+    j.s.land(slow)
+    j.s.is8(RBP, l.fkind, 0)
+    j.out_if(CC_NE)
+    j.s.is32(RBP, l.fgen, NONE)
+    j.out_if(CC_NE)
+    j.s.load(RSI, RBX, l.regs)
+    j.s.load(RDI, RBP, l.fdst)
+    j.s.shift(true, 4, RDI, 4)
+    j.s.rr(0, true, 0x03, RDI, RSI)
+    j.s.save(RDI, 0, RAX)
+    if value { j.s.save(RDI, 8, RDX) }
+    j.s.load(RAX, RBP, l.fret)
+    j.s.lea(RBP, RBP, 0 - l.frame)
+    j.s.load(REGS, RBP, l.fbase)
+    j.s.shift(true, 4, REGS, 4)
+    j.s.rr(0, true, 0x03, REGS, RSI)
+    j.s.load(RCX, RBX, j.l.jat)
+    j.s.rx(0, false, 0x8b, RCX, RCX, RAX, 2, 0)
+    j.s.rr(0, false, 0x85, RCX, RCX)
+    let out = j.s.jcc(CC_E)
+    j.far(out, LEAVE.to_u32())
+    j.jump_to(RCX)
+}
+
+/// Which kind of typed array the interpreter always found at an instruction, or NONE.
+fn Comper.kind_at(j: Comper, ip: u32) -> u32 {
+    let n = j.notes[(ip - j.start).to_u64()]
+    if n >= IC_TYPED && n < IC_TYPED + 9 { n - IC_TYPED } else { NONE }
+}
+
+/// The number a register was given by the instruction just before, if that is a constant.
+fn Comper.sure(j: Comper, p: Prog, ip: u32, r: u32) -> Option<f64> {
+    if ip == j.start || j.label[(ip - j.start).to_u64()] { return .None }
+    let i = j.code[(ip - 1 - j.start).to_u64()]
+    if i.a != r { return .None }
+    if i.op is .Int { .Some(i.b.to_f64()) } else if i.op is .Num { .Some(p.nums[i.b.to_u64()]) } else { .None }
+}
+
+/// The typed array in register `r`, known to be an object, which should be of kind `t`: a machine register with where its numbers
+/// begin, and how far the place in rcx has to be shifted. Out if there is no such place. Uses rax, rdx, rsi, rdi, r8, r10, r11.
+fn Comper.view(mut j: Comper, ip: u32, r: u32, t: u32) -> (u32, u32) {
+    let at = VIEWS + (t * 2 + (r & 1)) * 24
+    j.alone()
+    j.s.load32(RAX, REGS, at_val(r))
+    let again = j.s.at()
+    j.s.rm(0, true, 0x3b, RAX, RBX, at)
+    let miss = j.s.jcc(CC_NE)
+    j.s.rm(0, true, 0x3b, RCX, RBX, at + 16)
+    j.out_if(CC_AE)
+    j.s.load(RDX, RBX, at + 8)
+    j.views.push((miss, again, ip, at, t))
+    (RDX, match t { 0 | 1 | 2 => 0u32, 3 | 4 => 1, 8 => 3, _ => 2 })
+}
+
+/// `%viewAt(view, byte, little, type)` and `%viewPut(view, byte, number, little, type)`, with a type that is said right there. False if
+/// it is none of these.
+@overflow(wrap)
+fn Comper.view_num(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, put: bool) -> bool {
+    let kind = (j.sure(p, ip, if put { b + 6 } else { b + 5 }) ?? return false).to_u32()
+    let (t, buffer) = (kind & 15, kind & 16 != 0)
+    if t > 8 || t == 2 { return false }
+    let size: u32 = match t { 0 | 1 => 1, 3 | 4 => 2, 8 => 8, _ => 4 }
+    let (v, order) = (b + 4, if put { b + 5 } else { b + 4 })
+    j.need(b + 2, V_OBJ)
+    j.index(b + 3)
+    let x = if put { j.num(v) } else { 0 }
+    // Which kind of order it is: known, or found out into rsi.
+    let k = (ip - j.start).to_u64()
+    let known: Option<bool> = if size == 1 { .Some(true) } else if k >= 2 && !j.label[k] && !j.label[k - 1] && j.code[k - 2].a == order {
+        match j.code[k - 2].op { .True => .Some(true), .False | .Undef => .Some(false), _ => .None }
+    } else { .None }
+    j.alone()
+    let at = if buffer { VIEWS + (2 + (b & 1)) * 24 } else { GLANCE + (b & 1) * 24 }
+    j.s.load32(RAX, REGS, at_val(b + 2))
+    let again = j.s.at()
+    j.s.rm(0, true, 0x3b, RAX, RBX, at)
+    let miss = j.s.jcc(CC_NE)
+    // The last place where that many bytes begin; there may be none.
+    j.s.load(RSI, RBX, at + 16)
+    j.s.imm(true, 5, RSI, size)
+    j.out_if(CC_B)
+    j.s.rr(0, true, 0x3b, RCX, RSI)
+    j.out_if(CC_A)
+    j.s.load(RDX, RBX, at + 8)
+    j.views.push((miss, again, ip, at, if buffer { 1 } else { 9 }))
+    if put {
+        if t == 8 { j.s.rr(0x66, true, 0x0f7e, x, RAX) } else if t == 7 {
+            j.s.rr(0xf2, false, 0x0f5a, 0, x)
+            j.s.rr(0x66, false, 0x0f7e, 0, RAX)
+        } else {
+            j.s.rr(0xf2, true, 0x0f2c, RAX, x)
+            j.s.imm(true, 7, RAX, 1)
+            j.out_if(0)
+            if buffer {
+                // A Buffer takes nothing that it can not hold; what is not whole its own function may look at.
+                j.s.rr(0, false, XORPS, 0, 0)
+                j.s.rr(0xf2, true, 0x0f2a, 0, RAX)
+                j.s.rr(0x66, false, UCOMISD, 0, x)
+                j.out_if(CC_NE)
+                j.out_if(CC_P)
+                match t {
+                    0 => j.s.rr(0, true, 0x0fbe, RSI, RAX)
+                    1 => j.s.rr(0, false, 0x0fb6, RSI, RAX)
+                    3 => j.s.rr(0, true, 0x0fbf, RSI, RAX)
+                    4 => j.s.rr(0, false, 0x0fb7, RSI, RAX)
+                    5 => j.s.rr(0, true, 0x63, RSI, RAX)
+                    _ => j.s.rr(0, false, 0x8b, RSI, RAX)
+                }
+                j.s.rr(0, true, 0x3b, RSI, RAX)
+                j.out_if(CC_NE)
+            }
+        }
+    }
+    let as_is = NONE
+    if known is .None {
+        j.s.load(RSI, REGS, at_val(order))
+        j.s.is8(REGS, at_reg(order), V_BOOL)
+        let said = j.s.jcc(CC_E)
+        j.s.is8(REGS, at_reg(order), V_UNDEF)
+        j.out_if(CC_NE)
+        j.s.rr(0, false, 0x33, RSI, RSI)
+        j.s.land(said)
+    }
+    if !put {
+        match size {
+            1 => j.s.rx(0, false, 0x0fb6, RAX, RDX, RCX, 0, 0)
+            2 => j.s.rx(0, false, 0x0fb7, RAX, RDX, RCX, 0, 0)
+            4 => j.s.rx(0, false, 0x8b, RAX, RDX, RCX, 0, 0)
+            _ => j.s.rx(0, true, 0x8b, RAX, RDX, RCX, 0, 0)
+        }
+    }
+    if known is .None {
+        j.s.rr(0, false, 0x85, RSI, RSI)
+        as_is = j.s.jcc(CC_NE)
+    }
+    if !(known is .Some(true)) {
+        // Turned around: rol ax, 8; bswap.
+        if size == 2 { for x in [0x66u32, 0xc1, 0xc0, 8] { j.s.b(x) } } else {
+            if size == 8 { j.s.b(0x48) }
+            j.s.b(0x0f)
+            j.s.b(0xc8)
+        }
+    }
+    if as_is != NONE { j.s.land(as_is) }
+    if put {
+        match size {
+            1 => j.s.rx(0, false, 0x88, RAX, RDX, RCX, 0, 0)
+            2 => j.s.rx(0x66, false, 0x89, RAX, RDX, RCX, 0, 0)
+            4 => j.s.rx(0, false, 0x89, RAX, RDX, RCX, 0, 0)
+            _ => j.s.rx(0, true, 0x89, RAX, RDX, RCX, 0, 0)
+        }
+        j.s.set(RAX, 1)
+        j.set_as(a, V_BOOL, RAX)
+        return true
+    }
+    let y = j.fresh()
+    if t == 8 { j.s.rr(0x66, true, 0x0f6e, y, RAX) } else if t == 7 {
+        j.s.rr(0x66, false, 0x0f6e, 0, RAX)
+        j.s.rr(0, false, XORPS, y, y)
+        j.s.rr(0xf3, false, 0x0f5a, y, 0)
+    } else {
+        match t {
+            0 => j.s.rr(0, true, 0x0fbe, RAX, RAX)
+            3 => j.s.rr(0, true, 0x0fbf, RAX, RAX)
+            5 => j.s.rr(0, true, 0x63, RAX, RAX)
+            _ => {}
+        }
+        j.s.rr(0, false, XORPS, y, y)
+        j.s.rr(0xf2, true, 0x0f2a, y, RAX)
+    }
+    j.set_num(a, y)
+    j.whole(a, t < 7)
+    true
+}
+
+/// Goes to a place of the region that a register has. Uses rdx.
+@overflow(wrap)
+fn Comper.jump_to(mut j: Comper, r: u32) {
+    // lea rdx, [rip - here]
+    for x in [0x48u32, 0x8d, 0x15] { j.s.b(x) }
+    let here = j.s.at() + 4
+    j.s.d(0 - (j.org + here))
+    j.s.rr(0, true, 0x03, RDX, r)
+    j.s.rr(0, false, 0xff, 4, RDX)
+}
+
+/// Runs one of the small functions at the beginning of the region.
+fn Comper.stub(mut j: Comper, at: u64) {
+    let p = j.s.call()
+    j.far(p, at.to_u32())
+}
+
+/// Finds what is known of the layout in ecx and a name: its address goes to r10. Uses rax, rdx.
+fn Comper.known(mut j: Comper, key: u32, ic: u32, keep: bool) {
+    j.s.lea(R10, ICS, ic)
+    j.s.rm(0, false, 0x3b, RCX, R10, j.l.cshape)
+    let yes = j.s.jcc(CC_E)
+    j.s.set(RDX, key)
+    j.stub(POLY)
+    j.out_if(CC_NE)
+    if !keep { return j.s.land(yes) }
+    // The first time it is noted here too, for better code to know.
+    j.s.is32(ICS, ic + j.l.cshape, NONE)
+    let noted = j.s.jcc(CC_NE)
+    j.s.load(RAX, R10, 0)
+    j.s.load(RDX, R10, 8)
+    j.s.save(ICS, ic, RAX)
+    j.s.save(ICS, ic + 8, RDX)
+    j.s.land(noted)
+    j.s.land(yes)
+}
+
+/// The next free object, not yet taken: its number is in rax, its address in rsi. Its list of elements has room for `n`. Uses rcx.
+fn Comper.next_free(mut j: Comper, n: u32) {
+    let l = j.l
+    j.s.load32(RAX, RBX, l.free_at)
+    j.s.rm(0, false, 0x3b, RAX, RBX, l.free_end)
+    let some = j.s.jcc(CC_B)
+    j.stub(NEXT_RUN)
+    j.out_if(CC_B)
+    j.s.land(some)
+    j.object_of(RSI, RAX)
+    if n != 0 {
+        j.s.rx(0, true, 0x81, 7, RSI, R15, 0, l.elems + 16)
+        j.s.d(n)
+        let room = j.s.jcc(CC_AE)
+        j.s.set(R9, n)
+        j.stub(GROW_FOR)
+        j.out_if(CC_B)
+        j.s.land(room)
+    }
+}
+
+/// Takes it. What it was before may still stand there, so all of its head has to be written now.
+fn Comper.taken(mut j: Comper) { j.s.rm(0, true, 0xff, 0, RBX, j.l.free_at) }
+
+/// The head of a plain object. Uses rdx.
+fn Comper.head(mut j: Comper, count: u32, shape: u32, family: u32) {
+    j.s.set64(RDX, 1 | count.to_u64() << 16 | shape.to_u64() << 32)
+    j.s.save(RSI, 0, RDX)
+    j.s.set64(RDX, family.to_u64() | 0xffff_ffff_0000_0000)
+    j.s.save(RSI, 8, RDX)
+}
+
+/// The same with a layout that is in rdx and has no properties.
+fn Comper.bare_head(mut j: Comper, kind: u32) {
+    j.s.put32(RSI, 0, kind)
+    j.s.save32(RSI, 4, RDX)
+    j.s.put32(RSI, 8, 0)
+    j.s.put32(RSI, 12, NONE)
+}
+
+/// Notes that the object at rsi has something in its other half, see `Heap.odd`. Uses rdx.
+fn Comper.is_odd(mut j: Comper) {
+    j.s.mov(RDX, RSI)
+    j.s.rr(0, true, 0x2b, RDX, R13)
+    j.s.shift(true, 5, RDX, 6)
+    j.s.rm(0, true, 0x03, RDX, RBX, j.l.odd)
+    j.s.put8(RDX, 0, 1)
+}
+
+/// Takes it, as an empty one of a kind that has prototype number `proto`. Uses rcx, rdx, rdi.
+fn Comper.make(mut j: Comper, proto: u32, kind: u32) {
+    let l = j.l
+    // The layout of an empty object, if there was one before.
+    j.s.load(RDI, RBX, l.protos)
+    j.s.load32(RDI, RDI, proto * 4)
+    j.s.load(RDX, RBX, l.root)
+    j.s.rx(0, false, 0x8b, RDX, RDX, RDI, 2, 0)
+    j.s.imm(false, 7, RDX, 0xffff_ffff)
+    j.out_if(CC_E)
+    j.taken()
+    j.bare_head(kind)
+    if kind == K_ARRAY { j.listed() }
+}
+
+/// See `Heap.odd`: for the new object with its number in eax. Uses rcx.
+fn Comper.listed(mut j: Comper) {
+    j.s.load(RCX, RBX, j.l.odd)
+    j.s.rx(0, false, 0xc6, 0, RCX, RAX, 0, 0)
+    j.s.b(LISTED.to_u32())
+}
+
+/// Nobody has the array in a register any more. The next that needs one gets it, if it is as new and no collection was since.
+fn Comper.drop_list(mut j: Comper, r: u32) {
+    let l = j.l
+    j.s.is8(REGS, at_reg(r), V_OBJ)
+    let none = j.s.jcc(CC_NE)
+    j.object(RSI, r)
+    j.s.is32(RSI, 0, K_ARRAY)
+    let seen = j.s.jcc(CC_NE)
+    j.s.load(RDX, RBX, l.mark)
+    j.s.rx(0, false, 0x80, 7, RDX, RAX, 0, 0)
+    j.s.b(0)
+    let old = j.s.jcc(CC_NE)
+    j.s.load32(RDX, RBX, l.lists)
+    j.s.save32(RSI, l.ob, RDX)
+    j.s.save32(RBX, l.lists, RAX)
+    j.s.land(none)
+    j.s.land(seen)
+    j.s.land(old)
+}
+
+/// Others may have the array at rsi from now on.
+fn Comper.show(mut j: Comper) {
+    j.s.rm(0, false, 0x80, 1, RSI, j.l.flags)
+    j.s.b(F_SHOWN.to_u32())
+}
+
+/// Takes an array that a rest parameter had before, with room for `n` items, or as many as r9 says. The jump that comes back is
+/// taken when there was one: it is in rax then, and where it is in rsi. Uses rcx, rdx and rdi.
+fn Comper.old_list(mut j: Comper, n: u32) -> u32 {
+    let l = j.l
+    j.s.load32(RAX, RBX, l.lists)
+    j.s.imm(false, 7, RAX, NONE)
+    let none = j.s.jcc(CC_E)
+    j.object_of(RSI, RAX)
+    let small = 0u32
+    if n == NONE { j.s.rx(0, true, 0x3b, R9, RSI, R15, 0, l.elems + 16) } else {
+        j.s.rx(0, true, 0x81, 7, RSI, R15, 0, l.elems + 16)
+        j.s.d(n)
+    }
+    small = j.s.jcc(if n == NONE { CC_A } else { CC_B })
+    // It may have been of another realm.
+    j.s.load(RDI, RBX, l.protos)
+    j.s.load32(RDI, RDI, P_ARRAY.to_u32() * 4)
+    j.s.load(RDX, RBX, l.root)
+    j.s.rx(0, false, 0x8b, RDX, RDX, RDI, 2, 0)
+    j.s.imm(false, 7, RDX, 0xffff_ffff)
+    j.out_if(CC_E)
+    j.s.load32(RCX, RSI, l.ob)
+    j.s.save32(RBX, l.lists, RCX)
+    j.bare_head(K_ARRAY)
+    let had = j.s.jmp()
+    j.s.land(none)
+    j.s.land(small)
+    had
+}
+
+/// A variable from around the only object of this function.
+fn Comper.around(mut j: Comper, r: u32, u: Around) {
+    match u.v {
+        .Obj(o) => {
+            j.set_tag(r, V_OBJ)
+            j.s.put(REGS, at_val(r), o)
+            j.learn(r, V_OBJ, NONE)
+            j.is_object(r, o)
+            return
+        }
+        .Num(n) => {
+            let x = j.constant(n)
+            j.set_num(r, x)
+            return
+        }
+        _ => {}
+    }
+    j.s.load(RSI, RBX, j.l.cells)
+    if !u.set {
+        j.s.is8(RSI, u.cell * 16, V_HOLE)
+        j.out_if(CC_AE)
+    }
+    j.take(r, RSI, u.cell * 16)
+}
+
+fn Comper.closure(mut j: Comper, p: Prog, ip: u32, a: u32, fun: u32) {
+    let l = j.l
+    let f = fun.to_u64()
+    let w = j.ctx[(ip - j.start).to_u64()].to_u64()
+    let n = p.funs[f].ups.len().to_u32()
+    if p.funs[f].flags & (FN_ASYNC | FN_GEN) != 0 || n > 24 || !j.many[(ip - j.start).to_u64()] {
+        j.out()
+        return j.guess(a)
+    }
+    j.next_free(n)
+    j.make(P_FUNCTION.to_u32(), K_FUNC)
+    j.s.put32(RSI, l.oa, fun)
+    // The realm.
+    j.s.load(RDX, RBX, l.home)
+    if n != 0 {
+        j.listed()
+        j.s.rx(0, true, 0x89, RDX, RSI, R15, 0, l.num)
+    } else {
+        // There is 0 already, and most of the time that is what it needs.
+        j.s.rr(0, true, 0x85, RDX, RDX)
+        let main = j.s.jcc(CC_E)
+        j.listed()
+        j.s.rx(0, true, 0x89, RDX, RSI, R15, 0, l.num)
+        j.s.land(main)
+    }
+    if n != 0 {
+        j.s.mov(R8, RAX)
+        j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+        if w == 0 { j.s.load32(RCX, RBP, l.fme) } else if j.within[w].me != NONE { j.s.set(RCX, j.within[w].me) } else { j.s.load32(RCX, REGS, at_val(j.within[w].off - 1)) }
+        j.object_of(RCX, RCX)
+        j.s.rx(0, true, 0x8b, RCX, RCX, R15, 0, l.elems)
+        for k in 0..n {
+            let from = p.funs[f].ups[k.to_u64()]
+            let (base, at) = if from & UP_LOCAL != 0 { (REGS, (from & UP_PLACE) + j.within[w].off) } else { (RCX, from & UP_PLACE) }
+            j.s.load(RAX, base, at_reg(at))
+            j.s.load(RDX, base, at_val(at))
+            j.s.save(RDI, at_reg(k), RAX)
+            j.s.save(RDI, at_val(k), RDX)
+        }
+        j.s.rx(0, true, 0xc7, 0, RSI, R15, 0, l.elems + 8)
+        j.s.d(n)
+        j.s.mov(RAX, R8)
+    }
+    j.owe(SIZE.to_u32() + n * 16)
+    j.set_as(a, V_OBJ, RAX)
+}
+
+/// The cell instructions, with the cell's number in esi.
+fn Comper.cell(mut j: Comper, i: Ins) {
+    let old = !(i.op is .GetCell) && !j.dull(i.b)
+    if old {
+        j.s.load(RAX, RBX, j.l.cell_marks)
+        j.s.rx(0, false, 0x80, 7, RAX, RSI, 0, 0)
+        j.s.b(OLD.to_u32())
+        let fine = j.s.jcc(CC_NE)
+        j.stub(TOUCH_CELL)
+        j.out_if(CC_B)
+        j.s.land(fine)
+    }
+    j.s.shift(true, 4, RSI, 4)
+    j.s.rm(0, true, 0x03, RSI, RBX, j.l.cells)
+    if !(i.op is .InitCell | .InitUp) {
+        j.s.is8(RSI, 0, V_HOLE)
+        j.out_if(CC_AE)
+    }
+    if i.op is .GetCell { return j.take(i.a, RSI, 0) }
+    j.s.load(RAX, REGS, at_reg(i.b))
+    j.s.load(RDX, REGS, at_val(i.b))
+    j.s.save(RSI, 0, RAX)
+    j.s.save(RSI, 8, RDX)
+}
+
+/// What always the same object has in a slot, to rax and rdx. Uses rdi.
+fn Comper.load_held(mut j: Comper, holder: u32, slot: u32) {
+    let l = j.l
+    let (base, at) = (R13, holder * 64)
+    if slot.to_u64() < NEAR { at += l.near + slot * 16 } else if slot.to_u64() < INNER {
+        j.to_mid(base, at)
+        base = RDI
+        at = (slot - NEAR.to_u32()) * 16
+    } else {
+        j.s.rx(0, true, 0x8b, RDI, base, R15, 0, at + l.far_slots)
+        base = RDI
+        at = (slot - INNER.to_u32()) * 16
+    }
+    j.s.load(RDX, base, at + 8)
+    j.s.load(RAX, base, at)
+}
+
+fn Comper.get(mut j: Comper, ip: u32, i: Ins) {
+    let l = j.l
+    let k = j.looks[(ip - j.start).to_u64()]
+    let text = NONE
+    if k.shape == IC_STRING {
+        // Strings have it where they had it before, unless something has changed. The long way around uses rsi and rdi.
+        j.near_by = NONE
+        j.beyond = NONE
+        let other = NONE
+        if j.tag(i.b) != V_STR {
+            j.s.is8(REGS, at_reg(i.b), V_STR)
+            other = j.s.jcc(CC_NE)
+        }
+        if !j.best {
+            j.s.rm(0, true, 0x83, 7, RBX, l.home)
+            j.s.b(0)
+            j.out_if(CC_NE)
+        }
+        j.s.is32(RBX, l.epoch, j.epoch)
+        let moved = j.s.jcc(CC_NE)
+        j.load_held(k.holder, k.slot)
+        j.later.push(Later { ip, i, other, moved, text: IC_STRING, back: j.s.at() })
+        j.want[(ip + 1 - j.start).to_u64()] = true
+        return j.give(i.a)
+    }
+    if k.shape != NONE && k.grown == NONE {
+        // A part of a typed array: its buffer, where in that it begins, how many elements, how many bytes.
+        j.need(i.b, V_OBJ)
+        j.address(i.b)
+        j.near_by = NONE
+        j.s.is32(RSI, l.shape, k.shape)
+        j.out_if(CC_NE)
+        j.s.is32(RBX, l.epoch, j.epoch)
+        j.out_if(CC_NE)
+        if k.to == 1 {
+            // Somebody has seen it now.
+            j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+            j.s.load32(RAX, RDI, 8)
+            j.object_of(RSI, RAX)
+            j.s.rm(0, false, 0x80, 1, RSI, l.flags)
+            j.s.b(F_CLASS.to_u32())
+            j.take(i.a, RDI, 0)
+            return
+        }
+        let x = j.fresh()
+        if k.to == 2 {
+            j.s.load8(RAX, RSI, l.high)
+            j.s.shift(true, 4, RAX, 32)
+            j.s.load32(RCX, RSI, l.ob)
+            j.s.rr(0, true, 0x0b, RAX, RCX)
+            j.s.rr(0, false, XORPS, x, x)
+            j.s.rr(0xf2, true, 0x0f2a, x, RAX)
+        } else {
+            j.s.rx(0xf2, false, MOVSD_LOAD, x, RSI, R15, 0, l.num)
+            if k.to == 4 {
+                // How wide each is, four bits for every type.
+                j.s.load32(RCX, RSI, l.oa)
+                j.s.shift(false, 4, RCX, 2)
+                let widths: u64 = 0
+                for t in 0..12u64 { widths |= T_SIZE[t].to_u64() << (t * 4) }
+                j.s.set64(RAX, widths)
+                j.s.rr(0, true, 0xd3, 5, RAX)
+                j.s.imm(false, 4, RAX, 15)
+                j.s.rr(0, false, XORPS, 0, 0)
+                j.s.rr(0xf2, true, 0x0f2a, 0, RAX)
+                j.s.rr(0xf2, false, 0x0f59, x, 0)
+            }
+        }
+        j.set_num(i.a, x)
+        j.whole(i.a, true)
+        return
+    }
+    // The first that is another gets there by a wrong guess, and nothing has to be asked again of this one.
+    let sure = j.best && k.sure
+    if j.tag(i.b) != V_OBJ {
+        j.is_tag(i.b, V_OBJ)
+        text = j.s.jcc(CC_NE)
+        if sure {
+            j.bads.push((text, ip))
+            text = NONE
+        }
+    }
+    j.address(i.b)
+    if k.shape == NONE {
+        j.get_any(i, (j.real(ip) + 1) * 16, text)
+        return j.give(i.a)
+    }
+    let (other, moved) = (NONE, NONE)
+    if !k.asked && !j.sees(i.b, k) {
+        other = j.is_like(k)
+        if sure {
+            j.bads.push((other, ip))
+            other = NONE
+            j.is_family(i.b, k.family)
+        }
+    }
+    let (base, at) = (RSI, 0u32)
+    if k.holder != NONE {
+        j.s.is32(RBX, l.epoch, j.epoch)
+        moved = j.s.jcc(CC_NE)
+        base = R13
+        at = k.holder * 64
+    }
+    let index = NONE
+    if k.slot.to_u64() < NEAR { at += l.near + k.slot * 16 } else if k.slot.to_u64() < INNER {
+        j.s.load(RDI, RBX, APART)
+        index = RDI
+        at += (k.slot - NEAR.to_u32()) * 16
+    } else {
+        if !(k.holder == NONE && j.beyond == i.b && j.s.hit & 0x80 == 0) {
+            j.s.rx(0, true, 0x8b, RDI, base, R15, 0, at + l.far_slots)
+            j.beyond = NONE
+            if sure {
+                j.beyond = i.b
+                j.s.hit &= 0xffff_ff7f
+            }
+        }
+        base = RDI
+        at = (k.slot - INNER.to_u32()) * 16
+    }
+    j.mem(0, true, 0x8b, RDX, base, index, at + 8)
+    j.mem(0, true, 0x8b, RAX, base, index, at)
+    if other != NONE || moved != NONE || text != NONE { j.later.push(Later { ip, i, other, moved, text, back: j.s.at() }) }
+    j.want[(ip + 1 - j.start).to_u64()] = true
+    j.give(i.a)
+}
+
+/// Whether the object at rsi has the property where the layout noted has it: gives the jump for when it does not. Uses rcx.
+fn Comper.is_like(mut j: Comper, k: Found) -> u32 {
+    if k.family == 0 { j.s.is32(RSI, j.l.shape, k.shape) } else { j.like(k.family) }
+    j.s.jcc(CC_NE)
+}
+
+/// What an instruction does when the layout is not the one it was made for.
+@overflow(wrap)
+fn Comper.long_way(mut j: Comper, x: Later) {
+    if x.text == IC_STRING {
+        // Not a string, or strings have changed.
+        if x.other != NONE { j.s.land(x.other) }
+        j.s.land(x.moved)
+        j.object(RSI, x.i.b)
+        j.s.is8(REGS, at_reg(x.i.b), V_OBJ)
+        let text = j.s.jcc(CC_NE)
+        j.get_any(x.i, (j.real(x.ip) + 1) * 16, text)
+        let on = j.s.jmp()
+        return j.s.aim(on, x.back)
+    }
+    if x.other != NONE { j.s.land(x.other) }
+    if x.moved != NONE { j.s.land(x.moved) }
+    let ic = (j.real(x.ip) + 1) * 16
+    if x.other != NONE && !j.best {
+        // For the next time this is compiled.
+        let at = j.real(x.ip) + 1
+        j.s.load(R10, RBX, j.l.varied)
+        j.s.rm(0, false, 0x81, 1, R10, (at >> 5) * 4)
+        j.s.d(1 << (at & 31))
+        j.s.is32(ICS, ic + j.l.cholder, NONE)
+        let up = j.s.jcc(CC_NE)
+        j.s.put32(ICS, ic + j.l.cepoch, IC_VARIED)
+        j.s.land(up)
+    }
+    if x.i.op is .Get { j.get_any(x.i, ic, x.text) } else { j.set_any(x.i, ic) }
+    // Where it goes on the address may still be taken for granted.
+    j.s.load32(RSI, REGS, at_val(if x.i.op is .Get { x.i.b } else { x.i.a }))
+    j.s.object_of(RSI, RSI)
+    let on = j.s.jmp()
+    j.s.aim(on, x.back)
+}
+
+/// Whatever the object at rsi has under a name, to rax and rdx. `text` is a jump from where it was no object.
+@overflow(wrap)
+fn Comper.get_any(mut j: Comper, i: Ins, ic: u32, text: u32) {
+    let l = j.l
+    j.s.load32(RCX, RSI, l.shape)
+    let look = j.s.at()
+    j.known(i.c, ic, true)
+    j.found_value()
+    if text == NONE { return }
+    let over = j.s.jmp()
+    j.s.land(text)
+    j.s.is8(REGS, at_reg(i.b), V_STR)
+    j.out_if(CC_NE)
+    // What strings have is somewhere else always, and in another realm again elsewhere.
+    j.s.rm(0, true, 0x83, 7, RBX, l.home)
+    j.s.b(0)
+    j.out_if(CC_NE)
+    j.s.set(RCX, IC_STRING)
+    let back = j.s.jmp()
+    j.s.aim(back, look)
+    j.s.land(over)
+}
+
+/// What was found by way of the entry at r10 in the object at rsi, or in another: to rax and rdx.
+fn Comper.found_value(mut j: Comper) {
+    let l = j.l
+    j.s.load32(RAX, R10, l.cholder)
+    j.s.imm(false, 7, RAX, 0xffff_ffff)
+    let own = j.s.jcc(CC_E)
+    j.s.load32(RCX, R10, l.cepoch)
+    j.s.rm(0, false, 0x3b, RCX, RBX, l.epoch)
+    j.out_if(CC_NE)
+    j.object_of(RSI, RAX)
+    j.s.land(own)
+    j.s.load32(RDI, R10, l.cslot)
+    j.slot()
+    j.s.load(RDX, RDI, 8)
+    j.s.load(RAX, RDI, 0)
+}
+
+/// The atom for what is in register `r`, to edx: a string that was looked up before, or a small number. Uses rax and rcx.
+fn Comper.name_of(mut j: Comper, r: u32) {
+    let l = j.l
+    let (over, also) = (NONE, NONE)
+    if j.tag(r) != V_NUM {
+        j.s.is8(REGS, at_reg(r), V_STR)
+        let number = j.s.jcc(CC_NE)
+        j.s.load32(RDX, REGS, at_val(r))
+        j.s.text_of(l, RDX)
+        j.s.load32(RDX, RDX, l.tatom)
+        j.s.imm(false, 7, RDX, NONE)
+        j.out_if(CC_E)
+        over = j.s.jmp()
+        j.s.land(number)
+        // A symbol is its own number.
+        j.s.is8(REGS, at_reg(r), V_SYM)
+        let other = j.s.jcc(CC_NE)
+        j.s.load32(RDX, REGS, at_val(r))
+        also = j.s.jmp()
+        j.s.land(other)
+        j.s.is8(REGS, at_reg(r), V_NUM)
+        j.out_if(CC_NE)
+    }
+    j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at_val(r))
+    j.s.rr(0xf2, true, 0x0f2c, RCX, 1)
+    j.s.rr(0, false, XORPS, 0, 0)
+    j.s.rr(0xf2, true, 0x0f2a, 0, RCX)
+    j.s.rr(0x66, false, UCOMISD, 0, 1)
+    j.out_if(CC_NE)
+    j.out_if(CC_P)
+    j.s.imm(true, 7, RCX, 1024)
+    j.out_if(CC_AE)
+    j.s.load(RDX, RBX, l.int_atoms)
+    j.s.rx(0, false, 0x8b, RDX, RDX, RCX, 2, 0)
+    j.s.imm(false, 7, RDX, NONE)
+    j.out_if(CC_E)
+    if over != NONE {
+        j.s.land(over)
+        j.s.land(also)
+    }
+}
+
+/// Sets a property of the object at rsi, whose number is in rax.
+fn Comper.set_any(mut j: Comper, i: Ins, ic: u32) {
+    let l = j.l
+    let (b, c) = (i.b, i.c)
+    j.s.load32(RCX, RSI, l.shape)
+    j.young(c)
+    j.known(b | if i.op is .Set { POLY_SET } else { POLY_DEF }, ic, true)
+    j.set_found(c, i.op is .Set)
+}
+
+/// Puts register `c` where the entry at r10 says, for the object at rsi: maybe one it has not had yet, always so if not `there`.
+fn Comper.set_found(mut j: Comper, c: u32, there: bool) {
+    let l = j.l
+    j.s.load32(RCX, R10, l.cholder)
+    j.s.imm(false, 7, RCX, 0xffff_ffff)
+    let done = NONE
+    if there {
+        let grow = j.s.jcc(CC_NE)
+        j.s.load32(RDI, R10, l.cslot)
+        j.slot()
+        j.s.load(RAX, REGS, at_reg(c))
+        j.s.load(RDX, REGS, at_val(c))
+        j.s.save(RDI, 0, RAX)
+        j.s.save(RDI, 8, RDX)
+        done = j.s.jmp()
+        j.s.land(grow)
+        j.s.load32(RAX, R10, l.cepoch)
+        j.s.rm(0, false, 0x3b, RAX, RBX, l.epoch)
+        j.out_if(CC_NE)
+    } else { j.out_if(CC_E) }
+    j.s.rm(0, false, 0xf6, 0, RSI, l.flags)
+    j.s.b(F_NO_ADD.to_u32())
+    j.out_if(CC_NE)
+    j.push_slot(c)
+    j.s.save32(RSI, l.shape, RCX)
+    j.s.load32(RAX, R10, l.cslot)
+    j.s.is8(RSI, l.kind, 1)
+    let odd = j.s.jcc(CC_NE)
+    j.s.save32(RSI, l.oa, RAX)
+    j.s.land(odd)
+    j.owe(16)
+    if done != NONE { j.s.land(done) }
+}
+
+/// Stores the value of a register at `base + disp`. Uses rdx and rcx.
+fn Comper.put_value(mut j: Comper, base: u32, disp: u32, r: u32) {
+    for k in j.state {
+        if k.reg != r { continue }
+        j.s.put(base, disp, k.tag)
+        if k.tag == V_UNDEF || k.tag == V_NULL || k.tag == V_HOLE { return }
+        if k.x != NONE { return j.s.rm(0xf2, false, MOVSD_SAVE, k.x, base, disp + 8) }
+        j.s.load(RDX, REGS, at_val(r))
+        return j.s.save(base, disp + 8, RDX)
+    }
+    j.s.load(RCX, REGS, at_reg(r))
+    j.s.load(RDX, REGS, at_val(r))
+    j.s.save(base, disp, RCX)
+    j.s.save(base, disp + 8, RDX)
+}
+
+/// Whether there is room for one frame more; and makes those that should be there before that.
+fn Comper.room(mut j: Comper, ip: u32) {
+    let deep = j.deep(ip)
+    if deep == 0 {
+        j.s.rm(0, true, 0x3b, RBP, RBX, FEND)
+        j.out_if(CC_AE)
+    } else {
+        j.s.lea(RAX, RBP, deep * j.l.frame)
+        j.s.rm(0, true, 0x3b, RAX, RBX, FEND)
+        j.out_if(CC_AE)
+        j.mat(j.ctx[(ip - j.start).to_u64()])
+    }
+}
+
+@overflow(wrap)
+fn Comper.call(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
+    let l = j.l
+    if c > 20 {
+        j.out()
+        j.guess_call(a, b)
+        return
+    }
+    let k = (ip - j.start).to_u64()
+    if j.nats[k].0 != NONE && !j.plain { return j.call_native(p, ip, a, b, c) }
+    if j.bounds[k] != 0 && !j.plain { return j.call_bound(p, ip, a, b, c, j.bounds[k] - 1) }
+    let fun = notes_fun(j.notes[k])
+    j.call_of(p, ip, a, b, c, fun, if j.plain { NONE } else { j.callees[k] }, j.direct[k])
+}
+
+/// Copies values, 16 bytes each and r9 bytes in all, the last first. Uses rcx, rdx, r9. Out at a hole, if there may be some.
+fn Comper.copy_down(mut j: Comper, from: u32, off: u32, to: u32, there: u32, holes: bool) {
+    let again = j.s.at()
+    j.s.imm(true, 5, R9, 16)
+    let over = j.s.jcc(CC_B)
+    j.s.rx(0, true, 0x8b, RCX, from, R9, 0, off)
+    j.s.rx(0, true, 0x8b, RDX, from, R9, 0, off + 8)
+    if holes {
+        j.s.b(0x80)
+        j.s.b(0xf9)
+        j.s.b(V_HOLE)
+        j.out_if(CC_E)
+    }
+    j.s.rx(0, true, 0x89, RCX, to, R9, 0, there)
+    j.s.rx(0, true, 0x89, RDX, to, R9, 0, there + 8)
+    let on = j.s.jmp()
+    j.s.aim(on, again)
+    j.s.land(over)
+}
+
+/// Lays out a call from register `to` on, behind everything in use: the function, `this`, and what the array in register `list` holds.
+/// How many that is goes to r9. The registers they come from stay as they are: the interpreter may have to begin again.
+fn Comper.lay_out(mut j: Comper, f: u32, this: u32, list: u32, to: u32) {
+    let l = j.l
+    j.need(f, V_OBJ)
+    j.need(list, V_OBJ)
+    j.object(RSI, list)
+    j.s.is8(RSI, l.kind, K_ARRAY)
+    j.out_if(CC_NE)
+    j.s.rx(0, true, 0x8b, R9, RSI, R15, 0, l.elems + 8)
+    j.s.imm(true, 7, R9, 1000)
+    j.out_if(CC_A)
+    j.s.shift(true, 4, R9, 4)
+    j.s.rx(0, true, 0x8d, RCX, REGS, R9, 0, at_reg(to + 60))
+    j.s.rm(0, true, 0x3b, RCX, RBX, 0)
+    j.out_if(CC_A)
+    j.s.mov(R8, R9)
+    j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+    j.copy_down(RDI, 0, REGS, at_reg(to + 2), true)
+    j.s.mov(R9, R8)
+    j.s.shift(true, 5, R9, 4)
+    for (x, y) in [(f, to), (this, to + 1)] {
+        j.s.load(RAX, REGS, at_reg(x))
+        j.s.load(RDX, REGS, at_val(x))
+        j.s.save(REGS, at_reg(y), RAX)
+        j.s.save(REGS, at_val(y), RDX)
+        j.forget(y)
+    }
+    j.learn(to, V_OBJ, NONE)
+}
+
+/// Whether the number in register `r` is whole, or a number at all: true or false to register `a`.
+fn Comper.is_int(mut j: Comper, a: u32, r: u32, safe: bool) {
+    let no: Vec<u32> = []
+    if j.tag(r) != V_NUM {
+        j.s.is8(REGS, at_reg(r), V_NUM)
+        no.push(j.s.jcc(CC_NE))
+    }
+    j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at_val(r))
+    j.s.rr(0xf2, true, 0x0f2c, RCX, 1)
+    j.s.imm(true, 7, RCX, 1)
+    j.out_if(0)
+    j.s.rr(0, false, XORPS, 0, 0)
+    j.s.rr(0xf2, true, 0x0f2a, 0, RCX)
+    j.s.rr(0x66, false, UCOMISD, 0, 1)
+    no.push(j.s.jcc(CC_NE))
+    no.push(j.s.jcc(CC_P))
+    if safe {
+        // From one end to the other in one comparison.
+        j.s.set64(RDX, 0x1f_ffff_ffff_ffff)
+        j.s.rr(0, true, 0x03, RCX, RDX)
+        j.s.rr(0, true, 0x03, RDX, RDX)
+        j.s.rr(0, true, 0x3b, RCX, RDX)
+        no.push(j.s.jcc(CC_A))
+    }
+    let yes = j.s.jmp()
+    j.decide(a, [yes], no, false)
+}
+
+/// The call of function `fun`, always as the object `one` and with its code at `direct`, as far as any of that is known. With `c` NONE
+/// the number of arguments is in r9.
+@overflow(wrap)
+fn Comper.call_of(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, fun: u32, one: u32, direct: u32) {
+    let l = j.l
+    j.need(b, V_OBJ)
+    let native = NONE
+    let next = l.frame
+    if one != NONE {
+        // Always the same object so far, whose number nothing else can get.
+        if j.object_in(b) != one {
+            j.s.is32(REGS, at_val(b), one)
+            let other = j.s.jcc(CC_NE)
+            j.bads.push((other, ip))
+        }
+        j.s.rm(0, true, 0x83, 7, RBX, l.home)
+        j.s.b(0)
+        j.out_if(CC_NE)
+    } else {
+        j.object(RSI, b)
+        j.s.is8(RSI, l.kind, K_FUNC)
+        native = j.s.jcc(CC_NE)
+        j.s.rx(0, true, 0x8b, RDX, RSI, R15, 0, l.num)
+        j.s.rm(0, true, 0x3b, RDX, RBX, l.home)
+        j.out_if(CC_NE)
+    }
+    j.s.load(RAX, RBX, l.debt)
+    j.s.rm(0, true, 0x3b, RAX, RBX, l.limit)
+    let fine = j.s.jcc(CC_BE)
+    j.stub(POLL)
+    j.out_if(CC_B)
+    j.s.land(fine)
+    let known = one != NONE && direct != 0
+    if !known {
+        if one != NONE { j.s.set(RDX, fun) } else { j.s.load32(RDX, RSI, l.oa) }
+        j.s.load(RCX, RBX, l.fent)
+        j.s.rx(0, false, 0x8b, RCX, RCX, RDX, 2, 0)
+        j.s.rr(0, false, 0x85, RCX, RCX)
+        j.out_if(CC_E)
+    }
+    j.room(ip)
+    if one != NONE { j.s.put32(RBP, next + l.fme, one) } else {
+        j.s.load32(RAX, REGS, at_val(b))
+        j.s.save32(RBP, next + l.fme, RAX)
+    }
+    j.s.lea(R11, REGS, at_reg(b + 1))
+    j.s.mov(R8, R11)
+    j.s.rm(0, true, 0x2b, R8, RBX, l.regs)
+    j.s.shift(true, 5, R8, 4)
+    j.s.lea(RDI, R8, a - (b + 1))
+    j.s.save(RBP, next + l.fdst, RDI)
+    if c == NONE { j.s.save32(RBP, next + l.fargs, R9) } else { j.s.put32(RBP, next + l.fargs, c) }
+    j.s.put(RBP, next + l.fret, j.real(ip) + 1)
+    // lea r10, [rip + back]
+    for x in [0x4cu32, 0x8d, 0x15] { j.s.b(x) }
+    let back = j.s.at()
+    j.s.d(0)
+    j.s.save(RBP, next + l.fcode, R10)
+    if known {
+        let params = p.funs[fun.to_u64()].params
+        for n in c..params {
+            j.s.put(R11, at_reg(1 + n), V_UNDEF)
+            j.s.put(R11, at_val(1 + n), 0)
+        }
+        let same = direct == 1 && j.best && one == j.within[0].me
+        if same { called(mut j.s, l) }
+        let to = j.s.jmp()
+        if same { j.s.aim(to, j.inner) } else if direct == 1 { j.s.aim(to, j.entry) } else { j.far(to, direct) }
+    } else {
+        if c != NONE { j.s.set(R9, c) }
+        j.jump_to(RCX)
+    }
+    let over = NONE
+    if native != NONE {
+        j.s.land(native)
+        j.s.is8(RSI, l.kind, l.native)
+        j.out_if(CC_NE)
+        j.s.rx(0, true, 0x8b, RDX, RSI, R15, 0, l.num)
+        j.s.rm(0, true, 0x3b, RDX, RBX, l.home)
+        j.out_if(CC_NE)
+        j.s.load32(RDX, RSI, l.oa)
+        j.s.lea(RDI, REGS, at_reg(b))
+        if c != NONE { j.s.set(R9, c) }
+        j.stub(PICK)
+        j.out_if(CC_B)
+        over = j.s.jmp()
+    }
+    // Back from there, with the result in rax and rdx.
+    j.s.land(back)
+    j.s.lea(REGS, REGS, 0 - at_reg(b + 1))
+    j.unmat(ip)
+    if over != NONE { j.s.land(over) }
+    // What was in the registers below the call still is.
+    let left: Vec<Known> = []
+    for s in j.state { if s.reg < b && s.reg != a { left.push(Known { reg: s.reg, tag: s.tag, x: NONE, whole: s.whole, id: s.id, family: 0 }) } }
+    j.state = left
+    j.give(a)
+}
+
+/// After the call of something that stood further on: when the interpreter does the same it moves that to register `b`, and does not put
+/// it back. Whoever comes from there is no worse guess than others.
+fn Comper.moved_up(mut j: Comper, a: u32, b: u32, n: u32) { for r in b..b + n { if r != a { j.forget(r) } } }
+
+/// One step of an iterator of the machine's own, always with the same `next`. The end is the interpreter's.
+@overflow(wrap)
+fn Comper.iter_on(mut j: Comper, ip: u32, a: u32, b: u32, c: u32, apart: bool) {
+    let l = j.l
+    let k = (ip - j.start).to_u64()
+    let (next, what) = j.steps[k]
+    let note = j.notes[k]
+    let end = NONE
+    j.forget(b)
+    j.forget(b + 1)
+    j.s.is8(REGS, at_reg(b), V_OBJ)
+    j.out_if(CC_NE)
+    j.s.is32(REGS, at_val(b + 1), next)
+    j.out_if(CC_NE)
+    j.s.is8(REGS, at_reg(b + 1), V_OBJ)
+    j.out_if(CC_NE)
+    if apart {
+        j.s.is32(RBX, l.epoch, j.epoch)
+        j.out_if(CC_NE)
+    } else if what == 2 {
+        // A pair, empty for now.
+        j.next_free(2)
+        j.make(P_ARRAY.to_u32(), K_ARRAY)
+        j.s.rx(0, true, 0xc7, 0, RSI, R15, 0, l.elems + 8)
+        j.s.d(0)
+        j.s.mov(R11, RAX)
+        j.owe(SIZE.to_u32() + 32)
+    }
+    j.object(RSI, b)
+    j.s.is8(RSI, l.kind, if note == IC_TABLE { l.table_iter } else { l.list_iter })
+    j.out_if(CC_NE)
+    j.s.is32(RSI, l.oa, what)
+    j.out_if(CC_NE)
+    j.s.rx(0, true, 0x83, 7, RSI, R15, 0, l.elems + 8)
+    j.s.b(0)
+    j.out_if(CC_E)
+    j.s.rx(0xf2, false, MOVSD_LOAD, 1, RSI, R15, 0, l.num)
+    j.s.rr(0xf2, true, 0x0f2c, RCX, 1)
+    j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+    j.s.is8(RDI, 0, if note == IC_SIGNS { V_STR } else { V_OBJ })
+    j.out_if(CC_NE)
+    j.s.load32(RDX, RDI, 8)
+    if note == IC_SIGNS {
+        j.s.text_of(l, RDX)
+        j.s.load32(RAX, RDX, l.tlen)
+        j.s.rr(0, true, 0x3b, RCX, RAX)
+        end = j.s.jcc(CC_AE)
+        j.s.is32(RDX, l.tleft, NONE)
+        j.out_if(CC_NE)
+        j.s.is8(RDX, l.tkind, 0)
+        j.out_if(CC_NE)
+        j.s.letters(l, RDX, RDX)
+        j.s.rx(0, false, 0x0fb6, R9, RDX, RCX, 0, 0)
+        j.iter_far(ip, b, c, end, apart)
+        j.s.load(RDX, RBX, l.chars)
+        j.s.rx(0, false, 0x8b, RAX, RDX, R9, 2, 0)
+        j.set_as(a, V_STR, RAX)
+        return
+    }
+    j.object_of(R8, RDX)
+    if note == IC_TABLE {
+        j.s.rx(0, true, 0x8b, R8, R8, R15, 0, l.table)
+        j.s.rr(0, true, 0x85, R8, R8)
+        j.out_if(CC_E)
+        let again = j.s.at()
+        j.s.rm(0, true, 0x3b, RCX, R8, l.tkeys + 8)
+        end = j.s.jcc(CC_AE)
+        j.s.mov(R9, RCX)
+        j.s.shift(true, 4, R9, 4)
+        j.s.mov(R10, R9)
+        j.s.rm(0, true, 0x03, R9, R8, l.tkeys)
+        j.s.is8(R9, 0, V_HOLE)
+        let found = j.s.jcc(CC_NE)
+        j.s.imm(true, 0, RCX, 1)
+        let back = j.s.jmp()
+        j.s.aim(back, again)
+        j.s.land(found)
+        if what != 1 { j.s.rm(0, true, 0x03, R10, R8, l.tvals) }
+        j.iter_far(ip, b, c, end, apart)
+        if what == 1 { return j.take(a, R9, 0) }
+        if what == 0 { return j.take(a, R10, 0) }
+        if apart {
+            j.take(a, R9, 0)
+            return j.take(a + 1, R10, 0)
+        }
+        j.object_of(RDI, R11)
+        j.s.rx(0, true, 0x8b, RCX, RDI, R15, 0, l.elems)
+        for (from, to) in [(R9, 0u32), (R10, 16u32)] {
+            j.both(0, from, NONE, 0)
+            j.s.rm(0, false, 0x0f11, 0, RCX, to)
+        }
+        j.s.rx(0, true, 0xc7, 0, RDI, R15, 0, l.elems + 8)
+        j.s.d(2)
+        j.set_as(a, V_OBJ, R11)
+        return
+    }
+    j.s.is8(R8, l.kind, K_ARRAY)
+    let typed = j.s.jcc(CC_NE)
+    j.s.rx(0, true, 0x3b, RCX, R8, R15, 0, l.elems + 8)
+    end = j.s.jcc(CC_AE)
+    j.s.mov(R9, RCX)
+    j.s.shift(true, 4, R9, 4)
+    j.s.rx(0, true, 0x03, R9, R8, R15, 0, l.elems)
+    if what != 1 {
+        j.s.is8(R9, 0, V_HOLE)
+        j.out_if(CC_E)
+    }
+    if what == 0 {
+        j.s.load(R10, R9, 0)
+        j.s.load(R9, R9, 8)
+        let on = j.s.jmp()
+        j.s.land(typed)
+        j.s.is8(R8, l.kind, l.typed)
+        j.out_if(CC_NE)
+        j.s.mov(R9, RSI)
+        j.s.mov(R10, RCX)
+        j.s.mov(RSI, R8)
+        j.stub(TYPED_GET)
+        j.out_if(CC_B)
+        j.s.mov(RSI, R9)
+        j.s.mov(RCX, R10)
+        // movq r9, xmm1
+        j.s.rr(0x66, true, 0x0f7e, 1, R9)
+        j.s.set(R10, V_NUM)
+        j.s.land(on)
+        j.iter_far(ip, b, c, end, apart)
+        j.s.mov(RAX, R10)
+        j.s.mov(RDX, R9)
+        return j.give(a)
+    }
+    let bad = j.s.jmp()
+    j.s.land(typed)
+    j.out()
+    j.s.land(bad)
+    if what == 1 {
+        j.s.mov(R9, RCX)
+        j.iter_far(ip, b, c, end, apart)
+        j.s.rr(0, false, XORPS, 1, 1)
+        j.s.rr(0xf2, true, 0x0f2a, 1, R9)
+        j.s.set(RAX, V_NUM)
+        j.s.rr(0x66, true, 0x0f7e, 1, RDX)
+        return j.give(a)
+    }
+    if apart {
+        j.s.rr(0, false, XORPS, 0, 0)
+        j.s.rr(0xf2, true, 0x0f2a, 0, RCX)
+        j.iter_far(ip, b, c, end, true)
+        j.s.set(RAX, V_NUM)
+        j.s.rr(0x66, true, 0x0f7e, 0, RDX)
+        j.give(a)
+        return j.take(a + 1, R9, 0)
+    }
+    j.object_of(RDI, R11)
+    j.s.rx(0, true, 0x8b, R10, RDI, R15, 0, l.elems)
+    j.s.rr(0, false, XORPS, 0, 0)
+    j.s.rr(0xf2, true, 0x0f2a, 0, RCX)
+    j.s.put(R10, 0, V_NUM)
+    j.s.rm(0xf2, false, MOVSD_SAVE, 0, R10, 8)
+    j.both(0, R9, NONE, 0)
+    j.s.rm(0, false, 0x0f11, 0, R10, 16)
+    j.s.rx(0, true, 0xc7, 0, RDI, R15, 0, l.elems + 8)
+    j.s.d(2)
+    j.iter_far(ip, b, c, end, apart)
+    j.set_as(a, V_OBJ, R11)
+}
+
+/// The iterator at rsi has given what is at place rcx; from `end` on it has come to its end, which is for good.
+fn Comper.iter_far(mut j: Comper, ip: u32, b: u32, c: u32, end: u32, apart: bool) {
+    let on = j.s.jmp()
+    j.s.land(end)
+    if !apart {
+        j.s.rx(0, true, 0xc7, 0, RSI, R15, 0, j.l.elems + 8)
+        j.s.d(0)
+        j.s.put(REGS, at_reg(b), V_UNDEF)
+    }
+    j.go(ip, c)
+    j.s.land(on)
+    j.s.imm(true, 0, RCX, 1)
+    j.s.rr(0, false, XORPS, 1, 1)
+    j.s.rr(0xf2, true, 0x0f2a, 1, RCX)
+    j.s.rx(0xf2, false, MOVSD_SAVE, 1, RSI, R15, 0, j.l.num)
+}
+
+/// The call of a function that `bind` made, always the same one so far: what it stands for is laid out behind everything in use.
+@overflow(wrap)
+fn Comper.call_bound(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, more: u32) {
+    let (l, to) = (j.l, b + 2 + c)
+    let one = j.callees[(ip - j.start).to_u64()]
+    j.need(b, V_OBJ)
+    if j.object_in(b) != one {
+        j.s.is32(REGS, at_val(b), one)
+        let other = j.s.jcc(CC_NE)
+        j.bads.push((other, ip))
+    }
+    j.object(RSI, b)
+    j.s.lea(RCX, REGS, at_reg(to + 60))
+    j.s.rm(0, true, 0x3b, RCX, RBX, 0)
+    j.out_if(CC_A)
+    j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+    for n in 0..2 + more {
+        j.s.load(RAX, RDI, n * 16)
+        j.s.load(RDX, RDI, n * 16 + 8)
+        j.s.save(REGS, at_reg(to + n), RAX)
+        j.s.save(REGS, at_val(to + n), RDX)
+        j.forget(to + n)
+    }
+    for n in 0..c {
+        j.s.load(RAX, REGS, at_reg(b + 2 + n))
+        j.s.load(RDX, REGS, at_val(b + 2 + n))
+        j.s.save(REGS, at_reg(to + 2 + more + n), RAX)
+        j.s.save(REGS, at_val(to + 2 + more + n), RDX)
+        j.forget(to + 2 + more + n)
+    }
+    j.learn(to, V_OBJ, NONE)
+    j.call_of(p, ip, a, to, c + more, NONE, NONE, 0)
+    j.moved_up(a, b, 2 + c + more)
+}
+
+/// The call of a function that is no program's, always the same one so far.
+@overflow(wrap)
+fn Comper.call_native(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
+    let l = j.l
+    let (id, one) = j.nats[(ip - j.start).to_u64()]
+    let further = id & FURTHER != 0
+    id = id & ~FURTHER
+    let what = nat_of(id)
+    j.need(b, V_OBJ)
+    if j.object_in(b) != one {
+        j.s.is32(REGS, at_val(b), one)
+        let other = j.s.jcc(CC_NE)
+        j.bads.push((other, ip))
+    }
+    if !j.best {
+        j.s.rm(0, true, 0x83, 7, RBX, l.home)
+        j.s.b(0)
+        j.out_if(CC_NE)
+    }
+    let (b, c) = if further { (b + 1, c - 1) } else { (b, c) }
+    // What is called is what `call` was got from, with the first argument for its `this`: they stand right behind it.
+    if c >= 1 && what is .Function_prototype_call {
+        j.call_of(p, ip, a, b + 1, c - 1, NONE, NONE, 0)
+        return j.moved_up(a, b, 1)
+    }
+    if c == 2 && what is .Function_prototype_apply && j.grew[(ip - j.start).to_u64()] {
+        j.s.lea(RDI, REGS, at_reg(b))
+        j.stub(MOST)
+        j.out_if(CC_B)
+        return j.give(a)
+    }
+    if c >= 2 && what is .Function_prototype_apply {
+        j.lay_out(b + 1, b + 2, b + 3, b + 4)
+        j.call_of(p, ip, a, b + 4, NONE, NONE, NONE, 0)
+        return j.moved_up(a, b, 4)
+    }
+    if c == 3 && what is .Reflect_apply {
+        j.lay_out(b + 2, b + 3, b + 4, b + 5)
+        j.call_of(p, ip, a, b + 5, NONE, NONE, NONE, 0)
+        return j.moved_up(a, b, 5)
+    }
+    if c >= 1 && what is .Boolean {
+        let (yes, no) = j.truth(b + 2)
+        return j.decide(a, yes, no, false)
+    }
+    if c >= 1 && what is .X_obj {
+        // An object is one already.
+        j.need(b + 2, V_OBJ)
+        let one = j.object_in(b + 2)
+        if one != NONE { j.s.set(RAX, one) } else { j.s.load(RAX, REGS, at_val(b + 2)) }
+        return j.set_as(a, V_OBJ, RAX)
+    }
+    if c >= 1 && what is .X_fast && j.lists {
+        // One without properties, as `[]` makes it; and its prototype has no items either.
+        j.need(b + 2, V_OBJ)
+        j.near_by = NONE
+        j.object(RSI, b + 2)
+        j.s.is8(RSI, l.kind, K_ARRAY)
+        j.out_if(CC_NE)
+        j.s.rm(0, false, 0xf6, 0, RSI, l.flags)
+        j.s.b((F_CLOSED | F_FROZEN).to_u32())
+        j.out_if(CC_NE)
+        j.s.is32(RBX, l.epoch, j.epoch)
+        j.out_if(CC_NE)
+        j.s.load(RAX, RBX, l.protos)
+        j.s.load32(RAX, RAX, P_ARRAY.to_u32() * 4)
+        j.s.load(RDX, RBX, l.root)
+        j.s.rx(0, false, 0x8b, RDX, RDX, RAX, 2, 0)
+        j.s.rm(0, false, 0x3b, RDX, RSI, l.shape)
+        j.out_if(CC_NE)
+        j.object_of(RSI, RAX)
+        j.s.rx(0, true, 0x83, 7, RSI, R15, 0, l.elems + 8)
+        j.s.b(0)
+        j.out_if(CC_NE)
+        j.s.set(RAX, 1)
+        return j.set_as(a, V_BOOL, RAX)
+    }
+    if c >= 1 && what is .X_typedTag {
+        // Undefined for whatever is none.
+        j.s.rr(0, false, 0x33, RAX, RAX)
+        j.s.rr(0, false, 0x33, RDX, RDX)
+        let other = NONE
+        if j.tag(b + 2) != V_OBJ {
+            j.s.is8(REGS, at_reg(b + 2), V_OBJ)
+            other = j.s.jcc(CC_NE)
+        }
+        j.s.load32(RSI, REGS, at_val(b + 2))
+        j.object_of(RSI, RSI)
+        j.s.is8(RSI, l.kind, l.typed)
+        let none = j.s.jcc(CC_NE)
+        j.s.load32(RCX, RSI, l.oa)
+        j.s.set64(RDX, j.tags)
+        j.s.rx(0, false, 0x8b, RDX, RDX, RCX, 2, 0)
+        j.s.set(RAX, V_STR)
+        j.s.land(none)
+        if other != NONE { j.s.land(other) }
+        return j.give(a)
+    }
+    if c >= 1 && what is .X_tableSize {
+        // How many a Map or a Set has.
+        j.need(b + 2, V_OBJ)
+        j.object(RSI, b + 2)
+        j.s.is8(RSI, l.kind, l.map)
+        let map = j.s.jcc(CC_E)
+        j.s.is8(RSI, l.kind, l.set)
+        j.out_if(CC_NE)
+        j.s.land(map)
+        j.s.rx(0, true, 0x8b, RSI, RSI, R15, 0, l.table)
+        j.s.rr(0, true, 0x85, RSI, RSI)
+        j.out_if(CC_E)
+        j.s.load32(RAX, RSI, l.tsize)
+        return j.set_int(a, RAX, true)
+    }
+    if c >= 1 && what is .Number_isInteger { return j.is_int(a, b + 2, false) }
+    if c >= 1 && what is .Number_isSafeInteger { return j.is_int(a, b + 2, true) }
+    if c >= 1 && what is .Number_isFinite | .G_isFinite {
+        // Only of a finite one the difference from itself is a number.
+        let x = j.num(b + 2)
+        j.s.rr(0, false, MOVAPS, 0, x)
+        j.s.rr(0xf2, false, 0x0f5c, 0, x)
+        j.s.rr(0, false, 0x33, RAX, RAX)
+        j.s.rr(0x66, false, UCOMISD, 0, 0)
+        // setnp al
+        j.s.rr(0, false, 0x0f9b, 0, RAX)
+        return j.set_as(a, V_BOOL, RAX)
+    }
+    if c >= 1 && what is .Number_isNaN | .G_isNaN {
+        let x = j.num(b + 2)
+        j.s.rr(0, false, 0x33, RAX, RAX)
+        j.s.rr(0x66, false, UCOMISD, x, x)
+        // setp al
+        j.s.rr(0, false, 0x0f9a, 0, RAX)
+        return j.set_as(a, V_BOOL, RAX)
+    }
+    if c >= 1 && what is .Math_sqrt | .Math_abs {
+        let x = j.num(b + 2)
+        let y = j.fresh()
+        if what is .Math_sqrt { j.s.rr(0xf2, false, 0x0f51, y, x) } else {
+            j.s.rr(0, false, MOVAPS, y, x)
+            // Without its sign: shifted out and back.
+            j.s.rr(0x66, true, 0x0f7e, y, RAX)
+            j.s.shift(true, 4, RAX, 1)
+            j.s.shift(true, 5, RAX, 1)
+            j.s.rr(0x66, true, 0x0f6e, y, RAX)
+        }
+        return j.set_num(a, y)
+    }
+    if c >= 1 && what is .Math_floor | .Math_ceil | .Math_trunc {
+        // Of what is no number to begin with there may come none.
+        let sure = j.tag(b + 2) == V_NUM
+        let x = j.num(b + 2)
+        j.s.rr(0xf2, true, 0x0f2c, RAX, x)
+        // Too large, or not a number.
+        j.s.imm(true, 7, RAX, 1)
+        j.out_if(0)
+        if !(what is .Math_trunc) {
+            j.s.rr(0, false, XORPS, 0, 0)
+            j.s.rr(0xf2, true, 0x0f2a, 0, RAX)
+            if what is .Math_floor { j.s.rr(0x66, false, UCOMISD, 0, x) } else { j.s.rr(0x66, false, UCOMISD, x, 0) }
+            let there = j.s.jcc(CC_BE)
+            j.s.imm(true, if what is .Math_ceil { 0 } else { 5 }, RAX, 1)
+            j.s.land(there)
+        }
+        // Zero, of which there are two.
+        j.s.rr(0, true, 0x85, RAX, RAX)
+        let fine = j.s.jcc(CC_NE)
+        j.s.rr(0x66, true, 0x0f7e, x, RCX)
+        j.s.rr(0, true, 0x85, RCX, RCX)
+        j.out_if(8)
+        j.s.land(fine)
+        let y = j.fresh()
+        j.s.rr(0, false, XORPS, y, y)
+        j.s.rr(0xf2, true, 0x0f2a, y, RAX)
+        j.set_num(a, y)
+        return j.whole(a, sure)
+    }
+    if c == 4 && what is .X_viewAt && j.view_num(p, ip, a, b, false) { return }
+    if c == 5 && what is .X_viewPut && j.view_num(p, ip, a, b, true) { return }
+    if c == 2 && what is .Math_imul {
+        j.int(RAX, b + 2)
+        j.int(RCX, b + 3)
+        j.s.rr(0, false, 0x0faf, RAX, RCX)
+        return j.set_int(a, RAX, true)
+    }
+    if c >= 1 && what is .String_prototype_charCodeAt | .String_prototype_codePointAt {
+        j.need(b + 1, V_STR)
+        j.index(b + 2)
+        j.s.load32(RSI, REGS, at_val(b + 1))
+        j.s.text_of(l, RSI)
+        j.s.load32(RAX, RSI, l.tlen)
+        j.s.rr(0, true, 0x3b, RCX, RAX)
+        j.out_if(CC_AE)
+        // One made of two is put together first.
+        j.s.is32(RSI, l.tleft, NONE)
+        j.out_if(CC_NE)
+        j.s.is8(RSI, l.tkind, 0)
+        let wide = j.s.jcc(CC_NE)
+        j.s.letters(l, RSI, RSI)
+        j.s.rx(0, false, 0x0fb6, RAX, RSI, RCX, 0, 0)
+        let over = j.s.jmp()
+        j.s.land(wide)
+        j.s.load(RSI, RSI, l.twide)
+        j.s.rx(0, false, 0x0fb7, RAX, RSI, RCX, 1, 0)
+        if what is .String_prototype_codePointAt {
+            // Half of a pair, perhaps.
+            j.s.rr(0, false, 0x8b, RCX, RAX)
+            j.s.imm(false, 4, RCX, 0xfc00)
+            j.s.imm(false, 7, RCX, 0xd800)
+            j.out_if(CC_E)
+        }
+        j.s.land(over)
+        j.set_int(a, RAX, true)
+        return
+    }
+    if c >= 1 && what is .String_prototype_charAt | .String_prototype_at {
+        j.need(b + 1, V_STR)
+        j.index(b + 2)
+        j.s.load32(RSI, REGS, at_val(b + 1))
+        j.s.text_of(l, RSI)
+        j.s.load32(RAX, RSI, l.tlen)
+        if what is .String_prototype_at {
+            // From the end.
+            j.s.rr(0, true, 0x85, RCX, RCX)
+            let first = j.s.jcc(9)
+            j.s.rr(0, true, 0x03, RCX, RAX)
+            j.s.land(first)
+        }
+        j.s.rr(0, true, 0x3b, RCX, RAX)
+        j.out_if(CC_AE)
+        j.s.is32(RSI, l.tleft, NONE)
+        j.out_if(CC_NE)
+        j.s.is8(RSI, l.tkind, 0)
+        j.out_if(CC_NE)
+        j.s.letters(l, RSI, RSI)
+        j.s.rx(0, false, 0x0fb6, RAX, RSI, RCX, 0, 0)
+        j.s.load(RDX, RBX, l.chars)
+        j.s.rx(0, false, 0x8b, RAX, RDX, RAX, 2, 0)
+        return j.set_as(a, V_STR, RAX)
+    }
+    if c == 1 && what is .String_fromCharCode {
+        j.index(b + 2)
+        j.s.imm(true, 7, RCX, 128)
+        j.out_if(CC_AE)
+        j.s.load(RDX, RBX, l.chars)
+        j.s.rx(0, false, 0x8b, RAX, RDX, RCX, 2, 0)
+        return j.set_as(a, V_STR, RAX)
+    }
+    if c >= 1 && what is .Math_clz32 {
+        // The highest bit of twice as much and one, which is never nothing.
+        j.int(RAX, b + 2)
+        j.s.rr(0, false, 0x8b, RAX, RAX)
+        j.s.rx(0, true, 0x8d, RAX, RAX, RAX, 0, 1)
+        j.s.rr(0, true, 0x0fbd, RAX, RAX)
+        j.s.set(RCX, 32)
+        j.s.rr(0, false, 0x2b, RCX, RAX)
+        return j.set_int(a, RCX, true)
+    }
+    if c >= 1 && what is .Number {
+        // Of a number it is the same one.
+        if j.tag(b + 2) != V_NUM { return j.number_of(a, b + 2) }
+        let x = j.num(b + 2)
+        let y = j.fresh()
+        j.s.rr(0, false, MOVAPS, y, x)
+        return j.set_num(a, y)
+    }
+    if c >= 1 && what is .String {
+        // Of a string it is the same one.
+        if j.tag(b + 2) != V_STR {
+            j.s.is8(REGS, at_reg(b + 2), V_STR)
+            j.out_if(CC_NE)
+        }
+        j.s.load32(RAX, REGS, at_val(b + 2))
+        j.set_as(a, V_STR, RAX)
+        return
+    }
+    if what is .Array_isArray && c >= 1 {
+        j.need(b + 2, V_OBJ)
+        j.object(RSI, b + 2)
+        j.s.is8(RSI, l.kind, K_PROXY)
+        j.out_if(CC_E)
+        j.s.rr(0, false, 0x33, RCX, RCX)
+        j.s.rr(0, false, 0x33, RDX, RDX)
+        j.s.is8(RSI, l.kind, K_ARRAY)
+        j.s.rr(0, false, 0x0f94, 0, RCX)
+        j.s.is8(RSI, l.kind, K_SLOW)
+        j.s.rr(0, false, 0x0f94, 0, RDX)
+        j.s.rr(0, false, 0x0b, RCX, RDX)
+        j.set_as(a, V_BOOL, RCX)
+        return
+    }
+    if what is .Array_prototype_pop {
+        j.need(b + 1, V_OBJ)
+        j.object(RSI, b + 1)
+        j.s.is8(RSI, l.kind, K_ARRAY)
+        j.out_if(CC_NE)
+        j.s.rm(0, false, 0xf6, 0, RSI, l.flags)
+        j.s.b((F_CLOSED | F_FROZEN).to_u32())
+        j.out_if(CC_NE)
+        j.s.rx(0, true, 0x8b, RCX, RSI, R15, 0, l.elems + 8)
+        j.s.imm(true, 5, RCX, 1)
+        j.out_if(CC_B)
+        j.s.mov(RDI, RCX)
+        j.s.shift(true, 4, RDI, 4)
+        j.s.rx(0, true, 0x03, RDI, RSI, R15, 0, l.elems)
+        j.s.is8(RDI, 0, V_HOLE)
+        j.out_if(CC_E)
+        j.s.load(RAX, RDI, 0)
+        j.s.load(RDX, RDI, 8)
+        j.s.rx(0, true, 0x89, RCX, RSI, R15, 0, l.elems + 8)
+        return j.give(a)
+    }
+    if !(what is .Array_prototype_push | .Map_prototype_get | .Map_prototype_has | .Set_prototype_has | .WeakMap_prototype_get | .String_prototype_startsWith | .String_prototype_endsWith | .String_prototype_slice | .String_prototype_substring | .String_prototype_trim | .String_prototype_trimStart | .String_prototype_trimEnd | .String_prototype_toUpperCase | .String_prototype_toLowerCase | .String_prototype_indexOf | .String_prototype_includes | .Math_floor | .Math_ceil | .Math_trunc | .Math_round | .Math_abs | .Math_sqrt | .Math_min | .Math_max) && text_place(what) == 0 {
+        // Nothing is gained by asking.
+        j.out()
+        j.guess_call(a, b)
+        return
+    }
+    j.s.set(RDX, id)
+    j.s.lea(RDI, REGS, at_reg(b))
+    j.s.set(R9, c)
+    j.stub(if text_place(what) != 0 { text_place(what) } else { NATIVE })
+    j.out_if(CC_B)
+    j.give(a)
+}
+
+/// `new` of what always was the same function: makes the object and calls it.
+@overflow(wrap)
+fn Comper.make_new(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
+    let l = j.l
+    let k = (ip - j.start).to_u64()
+    let (one, look, up) = (j.callees[k], j.looks[k], j.supers[k])
+    if one == NONE || look.shape == NONE && up.obj == NONE || c > 20 || j.plain || p.funs[notes_fun(j.notes[k]).to_u64()].params > 30 {
+        j.out()
+        j.guess(a)
+        return
+    }
+    j.need(b, V_OBJ)
+    if j.object_in(b) != one {
+        j.s.is32(REGS, at_val(b), one)
+        j.out_if(CC_NE)
+    }
+    j.construct(p, ip, a, b, c, if up.obj != NONE { up } else { Super { n: c, fun: notes_fun(j.notes[k]), obj: one, nt: one, shape: NONE, look } })
+}
+
+/// The rest of it, and of `super`: makes the object, if this function is the one to, and calls the function.
+@overflow(wrap)
+fn Comper.construct(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, u: Super) {
+    let l = j.l
+    let k = (ip - j.start).to_u64()
+    let (one, fun, look) = (u.obj, u.fun, u.look)
+    let next = l.frame
+    j.s.rm(0, true, 0x83, 7, RBX, l.home)
+    j.s.b(0)
+    j.out_if(CC_NE)
+    if look.shape != NONE {
+        // The prototype is still the one it was.
+        j.s.set(RAX, u.nt)
+        j.object_of(RSI, RAX)
+        j.s.is32(RSI, l.shape, look.shape)
+        j.out_if(CC_NE)
+        j.s.set(RDI, look.slot)
+        j.slot()
+        j.s.is8(RDI, 0, V_OBJ)
+        j.out_if(CC_NE)
+        j.s.is32(RDI, 8, look.to)
+        j.out_if(CC_NE)
+    }
+    j.s.load(RAX, RBX, l.debt)
+    j.s.rm(0, true, 0x3b, RAX, RBX, l.limit)
+    let fine = j.s.jcc(CC_BE)
+    j.stub(POLL)
+    j.out_if(CC_B)
+    j.s.land(fine)
+    j.s.load(RCX, RBX, l.fent2)
+    j.s.load32(R9, RCX, fun * 4)
+    j.s.rr(0, false, 0x85, R9, R9)
+    j.out_if(CC_E)
+    let deep = j.deep(ip)
+    if deep == 0 { j.room(ip) } else {
+        j.s.lea(RAX, RBP, deep * l.frame)
+        j.s.rm(0, true, 0x3b, RAX, RBX, FEND)
+        j.out_if(CC_AE)
+    }
+    if look.shape != NONE {
+        j.next_free(0)
+        j.s.load(RDX, RBX, l.root)
+        j.s.load32(RDX, RDX, look.to * 4)
+        j.s.imm(false, 7, RDX, 0xffff_ffff)
+        j.out_if(CC_E)
+        // Nothing is in the way any more.
+        j.taken()
+        j.bare_head(K_PLAIN)
+        j.owe(SIZE.to_u32())
+        j.s.put(REGS, at_reg(b + 1), V_OBJ)
+        j.s.save(REGS, at_val(b + 1), RAX)
+    } else {
+        j.s.put(REGS, at_reg(b + 1), V_UNDEF)
+        j.s.put(REGS, at_val(b + 1), 0)
+    }
+    if deep != 0 { j.mat(j.ctx[k]) }
+    j.s.put32(RBP, next + l.fme, one)
+    j.s.put8(RBP, next + l.fkind, 1)
+    j.s.put(RBP, next + l.fnt, V_OBJ)
+    j.s.put(RBP, next + l.fnt + 8, u.nt)
+    j.s.put32(RBP, next + l.fgen, NONE)
+    j.s.lea(R11, REGS, at_reg(b + 1))
+    j.s.mov(R8, R11)
+    j.s.rm(0, true, 0x2b, R8, RBX, l.regs)
+    j.s.shift(true, 5, R8, 4)
+    j.s.lea(RDI, R8, a - (b + 1))
+    j.s.save(RBP, next + l.fdst, RDI)
+    j.s.put32(RBP, next + l.fargs, c)
+    j.s.put(RBP, next + l.fret, j.real(ip) + 1)
+    // lea r10, [rip + back]
+    for x in [0x4cu32, 0x8d, 0x15] { j.s.b(x) }
+    let back = j.s.at()
+    j.s.d(0)
+    j.s.save(RBP, next + l.fcode, R10)
+    for n in c..p.funs[fun.to_u64()].params {
+        j.s.put(R11, at_reg(1 + n), V_UNDEF)
+        j.s.put(R11, at_val(1 + n), 0)
+    }
+    let ordinary = Asm { out: [], hit: 0 }
+    called(mut ordinary, l)
+    j.s.lea(RCX, R9, ordinary.at())
+    j.jump_to(RCX)
+    // Back from there: the object, unless the function gave another.
+    j.s.land(back)
+    j.s.lea(REGS, REGS, 0 - at_reg(b + 1))
+    j.unmat(ip)
+    j.s.b(0x3c)
+    j.s.b(V_OBJ)
+    let other = j.s.jcc(CC_E)
+    j.s.load(RAX, REGS, at_reg(b + 1))
+    j.s.load(RDX, REGS, at_val(b + 1))
+    j.s.land(other)
+    let left: Vec<Known> = []
+    for s in j.state { if s.reg < b && s.reg != a { left.push(Known { reg: s.reg, tag: s.tag, x: NONE, whole: s.whole, id: s.id, family: 0 }) } }
+    j.state = left
+    j.give(a)
+    j.learn(a, V_OBJ, NONE)
+}
+
+/// The function a call's note names, or NONE.
+fn notes_fun(n: u32) -> u32 { if n >= IC_CALL && n < IC_ODD { n - IC_CALL } else { NONE } }

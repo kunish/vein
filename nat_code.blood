@@ -1,0 +1,795 @@
+/// Compiling while running, realms, and calls into C.
+namespace vein
+
+/// Compiles a source on its own and returns its number, or throws a SyntaxError.
+/// `where` is what stack traces show, with the first line's offsets.
+pub fn Vm.add_source(mut vm: Vm, mut p: Prog, src: str, path: str, asked: How, line: u32, col: u32) -> u32 fails { Thrown } {
+    let how = asked.clone()
+    if vm.plain {
+        how.plain = true
+        how.natives = vm.natives
+        if vm.strict && !how.trusted { how.strict = true }
+    }
+    let atoms = std.mem.replace(mut vm.h.atoms, Atoms.empty())
+    let done = try {
+        let t = parse(std.bytes.of_str(src), how, move atoms, mut vm.h.atoms)?
+        compile(mut p, mut vm.h.atoms, move t, path, src.clone(), how)?
+    }
+    match move done {
+        .Ok(f) => {
+            while vm.ic.len() < p.code.len() + 1 { vm.ic.push(Cache { shape: NONE, slot: 0, holder: NONE, epoch: 0 }) }
+            while vm.modules.len() <= f.to_u64() { vm.modules.push(Module.new()) }
+            vm.modules[f.to_u64()].fresh = true
+            p.files[f.to_u64()].shown = if path.starts_with("eval at ") { source_url(src) ?? path.clone() } else { path.clone() }
+            p.files[f.to_u64()].line = line
+            p.files[f.to_u64()].col = col
+            f
+        }
+        .Err(SyntaxFault { msg, pos }) => {
+            let e = vm.new_error(mut p, vm.protos[P_SYNTAX_ERROR], msg)
+            let (l, _) = locate(src, pos)
+            let rest = pointer(src, pos)
+            let arrow = vm.s("$path:${(l.to_u64() + line.to_u64()) & 0xffffffff}${rest[rest.find("\n") ?? 0..]}")
+            vm.h.put(e, vm.h.atoms.intern("%arrow"), arrow, 0)
+            fail vm.throw(.Obj(e))
+        }
+    }
+}
+
+/// Code from a string is shown to whoever keeps source maps.
+fn Vm.tell_source(mut vm: Vm, mut p: Prog, text: str) needs { Host } fails { Thrown } {
+    let tell = vm.helper(mut p, "evaluated")
+    if vm.callable(tell) { let _ = vm.call(mut p, tell, .Undef, [vm.s(text)])? }
+}
+
+/// What `eval` called by name at `site` runs: a function made of the source, with the variables there for its captures.
+@inline(never)
+fn Vm.eval_here(mut vm: Vm, mut p: Prog, site: u64, src: Value, base: u64) -> Value needs { Host } fails { Thrown } {
+    let text = vm.to_text(mut p, src)?
+    let path = vm.eval_place(mut p)
+    let how = How { goal: .Eval, trusted: false, params: [], site: .Some(p.sites[site].clone()), look: false, plain: false, natives: false, strict: false, open: false }
+    let (host, caller) = vm.eval_host(p)
+    vm.tell_source(mut p, text)?
+    let f = vm.add_source(mut p, text, path, how, 0, 0)?
+    vm.modules[f.to_u64()].host = host
+    p.files[f.to_u64()].caller = caller
+    vm.debug_new(mut p, f)?
+    vm.modules[f.to_u64()].fresh = false
+    vm.closure(mut p, p.files[f.to_u64()].fun, base)
+}
+
+/// `%compile(source, name, params or undefined, line, column, trusted)`: a function that runs the source. Without
+/// `params` it is a script; with them the source is the inside of a function.
+fn n_X_compile(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let src = vm.to_text(mut p, vm.arg(a, 0))?
+    let path = if vm.arg(a, 1) is .Undef { vm.eval_place(mut p) } else { vm.to_text(mut p, vm.arg(a, 1))? }
+    // Whatever is trusted may use the machine's own functions; only trusted code can ask for that.
+    let how = How { goal: .Script, trusted: vm.truthy(vm.arg(a, 5)), params: [], site: .None, look: false, plain: false, natives: false, strict: false, open: false }
+    if vm.arg(a, 2) is .Obj(l) {
+        how.goal = .Body
+        for v in vm.list_of(mut p, l)? { how.params.push(vm.to_key(mut p, v)?) }
+    } else if vm.arg(a, 2) is .Null { how.goal = .Eval }
+    let line = vm.to_num(mut p, vm.arg(a, 3))?.to_i32()
+    let col = vm.to_num(mut p, vm.arg(a, 4))?.to_i32()
+    let (host, caller) = if vm.arg(a, 1) is .Undef { vm.eval_host(p) } else { (Value.Undef, "") }
+    if vm.arg(a, 1) is .Undef { vm.tell_source(mut p, src)? }
+    let f = vm.add_source(mut p, src, path, how, line.to_u32(), col.to_u32())?
+    vm.modules[f.to_u64()].host = host
+    p.files[f.to_u64()].caller = caller
+    vm.debug_new(mut p, f)?
+    vm.modules[f.to_u64()].fresh = false
+    vm.file_function(p, f)
+}
+
+/// `%module(url, source, line, column)`: compiles a module, to be linked later. Gives its number.
+fn n_X_module(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let url = vm.to_text(mut p, vm.arg(a, 0))?
+    let src = vm.to_text(mut p, vm.arg(a, 1))?
+    let line = vm.to_num(mut p, vm.arg(a, 2))?.to_i32()
+    let col = vm.to_num(mut p, vm.arg(a, 3))?.to_i32()
+    let f = vm.add_source(mut p, src, url, How.module(false), line.to_u32(), col.to_u32())?
+    vm.modules[f.to_u64()].held = true
+    vm.debug_new(mut p, f)?
+    .Num(f.to_f64())
+}
+
+/// `%moduleKeep(module)`: an object that keeps the module as long as it is there. Until this is called it stays anyway.
+fn n_X_moduleKeep(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let o = vm.h.obj(.Unit, NONE)
+    vm.h.objs[o.to_u64()].a = f.to_u32()
+    vm.modules[f].fresh = false
+    vm.tidy = true
+    .Obj(o)
+}
+
+/// `%moduleOf(names)`: a module without code; its exports are set from outside.
+fn n_X_moduleOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let url = vm.to_text(mut p, vm.arg(a, 0))?
+    let names: Vec<u32> = []
+    if vm.arg(a, 1) is .Obj(l) { for v in vm.list_of(mut p, l)? { names.push(vm.to_key(mut p, v)?) } }
+    let exports: Vec<Export> = []
+    for n in names { exports.push(Export { name: n, local: n, spec: 0, pos: 0 }) }
+    let f = p.files.len()
+    p.files.push(File { path: url.clone(), src: "", fun: 0, first: 0, how: How.module(false), imports: [], exports, stars: [], requests: [], caller: "", links: names, has_await: false, shown: url, line: 0, col: 0, attrs: [] })
+    while vm.modules.len() <= f { vm.modules.push(Module.new()) }
+    vm.modules[f].held = true
+    vm.modules[f].fresh = true
+    .Num(f.to_f64())
+}
+
+/// `[[specifier, [key, value, ...], line, column], ...]`
+fn n_X_moduleRequests(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let out: Vec<Value> = []
+    for i in 0..p.files[f].requests.len() {
+        let spec = p.files[f].requests[i]
+        let (at, list) = p.files[f].attrs[i].clone()
+        let kv: Vec<Value> = []
+        for (k, v) in list {
+            kv.push(vm.atom_value(k))
+            kv.push(vm.atom_value(v))
+        }
+        let (line, col) = vm.place(mut p, f, at)
+        let name = vm.s(asked_for(vm.h.atoms.names[spec.to_u64()]))
+        out.push(vm.array([name, vm.array(kv), .Num(line.to_f64()), .Num(col.to_f64())]))
+    }
+    vm.array(out)
+}
+
+/// `%moduleLink(module, [modules])`: what each request stands for, in order.
+fn n_X_moduleLink(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let to: Vec<(u32, u32)> = []
+    if vm.arg(a, 1) is .Obj(l) {
+        let list = vm.list_of(mut p, l)?
+        for i in 0..std.num.min(list.len(), p.files[f].requests.len()) { to.push((p.files[f].requests[i], vm.to_num(mut p, list[i])?.to_u32())) }
+    }
+    vm.modules[f].targets = to
+    .Undef
+}
+
+/// `%moduleReady([modules])`: gives them their variables and joins them.
+fn n_X_moduleReady(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let list: Vec<u64> = []
+    if vm.arg(a, 0) is .Obj(l) { for v in vm.list_of(mut p, l)? { list.push(vm.to_num(mut p, v)?.to_u64()) } }
+    for f in list { vm.modules[f].held = false }
+    let done = try { vm.join_modules(mut p)? }
+    if done is .Err(Broken { msg }) {
+        for f in list {
+            vm.modules[f].held = true
+            vm.modules[f].state = 0
+            vm.modules[f].cells = []
+            vm.modules[f].ns = NONE
+        }
+        let why = std.mem.take(mut vm.fault)
+        let e = vm.new_error(mut p, vm.protos[P_SYNTAX_ERROR], why)
+        let text = vm.s(msg[..msg.find("\nSyntaxError: ") ?? msg.len()])
+        vm.h.put(e, vm.h.atoms.intern("%arrow"), text, 0)
+        fail vm.throw(.Obj(e))
+    }
+    .Undef
+}
+
+/// `%moduleRun(module)` runs its own code only; gives a promise when it awaits at its top.
+fn n_X_moduleRun(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    vm.run_module(mut p, f)?
+}
+
+/// `%modulePrepare(module)`: makes what it declares, without running it.
+fn n_X_modulePrepare(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    vm.prepare_module(mut p, f)?
+    .Undef
+}
+
+fn n_X_moduleSpace(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    .Obj(vm.namespace_of(mut p, f))
+}
+
+/// `%moduleSet(module, name, value)`
+fn n_X_moduleSet(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let k = vm.to_key(mut p, vm.arg(a, 1))?
+    for i in 0..p.files[f].links.len() {
+        if p.files[f].links[i] == k && i < vm.modules[f].cells.len() {
+            vm.h.set_cell(vm.modules[f].cells[i], vm.arg(a, 2))
+            return .Bool(true)
+        }
+    }
+    .Bool(false)
+}
+
+fn n_X_moduleAwaits(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    .Bool(p.files[f].has_await)
+}
+
+/// `%hostOf(file or function, value?)`: what `import()` in that file hands to its hook.
+fn n_X_hostOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = match vm.arg(a, 0) {
+        .Obj(o) => if vm.h.objs[o.to_u64()].kind is .Func { p.funs[vm.h.objs[o.to_u64()].a.to_u64()].file.to_u64() } else { return .Undef }
+        v => vm.to_num(mut p, v)?.to_u64()
+    }
+    if a.n > 1 { vm.modules[f].host = vm.arg(a, 1) }
+    vm.modules[f].host
+}
+
+/// `%hook(which, function)`
+fn n_X_hook(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let f = vm.arg(a, 1)
+    match vm.to_text(mut p, vm.arg(a, 0))? {
+        "import" => vm.hooks.import = f
+        "meta" => vm.hooks.meta = f
+        "stack" => vm.hooks.stack = f
+        "promise" => vm.hooks.promise = f
+        _ => {}
+    }
+    .Undef
+}
+
+/// `[kind, promise, value, frame, ...]` of what happened to promises since the last time.
+fn n_X_promiseEvents(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.events.len() == 0 { return .Undef }
+    let list: Vec<Value> = []
+    for (k, q, f) in std.mem.take(mut vm.events) { for v in [Value.Num(k.to_f64()), .Obj(q), vm.outcome(q), f] { list.push(v) } }
+    vm.array(list)
+}
+
+/// Runs what promises have queued.
+fn n_X_drain(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Num(r) {
+        // A realm with a queue of its own: only that one, which is made if need be.
+        let was = vm.queue
+        if r.to_u32() == was { return .Undef }
+        vm.use_queue(r.to_u32())
+        let done = try vm.drain(mut p)
+        vm.use_queue(was)
+        done?
+        return .Undef
+    }
+    vm.drain(mut p)?
+    .Undef
+}
+
+/// The function that is a file's whole code.
+fn Vm.file_function(mut vm: Vm, p: Prog, f: u32) -> Value {
+    let me = vm.h.obj(.Func, vm.protos[P_FUNCTION])
+    vm.h.objs[me.to_u64()].a = p.files[f.to_u64()].fun
+    vm.h.rest[me.to_u64()].num = vm.home
+    vm.count_one(p, p.files[f.to_u64()].fun, me)
+    .Obj(me)
+}
+
+/// `%realm()`: a new realm's number.
+fn n_X_realm(mut vm: Vm, mut p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    let home = vm.realm
+    let n = vm.realms.len().to_u32()
+    vm.realms.push(Realm { protos: [], global: 0, hidden: 0, lex: 0, matched: .Undef, spans: [] })
+    vm.enter_realm(n)
+    vm.make_protos()
+    vm.setup()
+    // The prelude is the first file; each realm runs it with variables of its own.
+    let cells: Vec<Value> = []
+    for _ in 0..p.files[0].links.len() { cells.push(.Cell(vm.h.cell(.Hole))) }
+    let f = vm.file_function(p, 0)
+    if f is .Obj(o) { vm.h.touch(o.to_u64()); vm.h.rest[o.to_u64()].elems = cells }
+    let r = try {
+        if vm.call(mut p, f, .Undef, [])? is .Obj(g) {
+            vm.pins.push(.Obj(g))
+            let _ = vm.unpark(mut p, g)?
+            let _ = vm.pins.pop() ?? .Undef
+        }
+    }
+    vm.enter_realm(home)
+    r?
+    .Num(n.to_f64())
+}
+
+/// `%inRealm(realm, f, ...arguments)` calls a function with another realm as the current one.
+fn n_X_inRealm(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let home = vm.realm
+    let to = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    let args: Vec<Value> = []
+    for k in 2..std.num.max(a.n, 2) { args.push(vm.arg(a, k)) }
+    vm.enter_realm(to)
+    let r = try vm.native_here(mut p, vm.arg(a, 1), args)
+    vm.enter_realm(home)
+    r?
+}
+
+/// Calls a native without going back to the realm it was made in.
+fn Vm.native_here(mut vm: Vm, mut p: Prog, f: Value, args: Vec<Value>) -> Value needs { Host } fails { Thrown } {
+    let o = if f is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Native { o } else { return vm.call(mut p, f, .Undef, args)? }
+    let at = vm.top(mut p) + 1
+    vm.grow(mut p, at + args.len() + 8)?
+    for i in 0..args.len() { vm.regs[at + 2 + i] = args[i] }
+    let keep = vm.floor
+    vm.floor = std.num.max(vm.floor, at + args.len() + 2)
+    let r = try native(mut vm, mut p, nat_of(vm.h.objs[o.to_u64()].a), o, Args { this: .Undef, at: at + 2, n: args.len().to_u32(), nt: .Undef })
+    vm.floor = keep
+    r?
+}
+
+/// `%realmOf(f)`, `%realmGlobal(realm, new global?)`.
+fn n_X_realmOf(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Num(if vm.arg(a, 0) is .Obj(o) { vm.realm_of(o).to_f64() } else { vm.home }) }
+
+fn n_X_realmGlobal(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let i = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    let home = vm.realm
+    vm.enter_realm(i)
+    if vm.arg(a, 1) is .Obj(o) { vm.global = o }
+    let g = vm.global
+    vm.enter_realm(home)
+    .Obj(g)
+}
+
+// C. Numbers and bigints go as they are, buffers as their address, text as its bytes with a zero at the end.
+
+fn n_X_sym(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let lib = if vm.arg(a, 0) is .Undef { "" } else { vm.to_text(mut p, vm.arg(a, 0))? }
+    let name = vm.to_text(mut p, vm.arg(a, 1))?
+    .Num(Host.symbol(lib, name).to_f64())
+}
+
+fn Vm.c_word(mut vm: Vm, mut p: Prog, v: Value, mut texts: Vec<Vec<u8>>) -> u64 needs { Host } fails { Thrown } {
+    match v {
+        .Num(x) => x.to_i64().to_u64()
+        .Bool(b) => if b { 1 } else { 0 }
+        .Big(b) => vm.h.bigs[b.to_u64()].to_u64()
+        .Str(s) => {
+            vm.h.flat(s)
+            let t: Vec<u8> = Vec.with_capacity(vm.h.str_len(s).to_u64() + 1)
+            if vm.h.texts[s.to_u64()].is_wide { t.push_str(vm.h.text(s)) } else { t.push_str(vm.h.texts[s.to_u64()].ascii) }
+            t.push(0)
+            texts.push(move t)
+            Host.address(texts[texts.len() - 1])
+        }
+        .Obj(o) => {
+            let i = o.to_u64()
+            match vm.h.objs[i].kind {
+                .Typed => vm.h.base(vm.buffer_of(o)) + vm.h.start(i)
+                .View => {
+                    let (k, from, _) = vm.bytes_of(mut p, v)?
+                    vm.h.base(k) + from
+                }
+                .Buffer => vm.h.base(vm.h.objs[i].a.to_u64())
+                _ => fail vm.type_error(mut p, "Can not hand this to C")
+            }
+        }
+        _ => 0
+    }
+}
+
+/// `%cc(address, ...)`: calls, and gives the result as a signed 64-bit number. `%errno` tells how it went.
+fn n_X_cc(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let at = if vm.arg(a, 0) is .Num(x) && x > 0.0 { if x.to_u64() <= vm.syms.len() { vm.sym_at(x.to_u64() - 1) } else { x.to_u64() } } else { fail vm.type_error(mut p, "No such C function") }
+    let texts: Vec<Vec<u8>> = []
+    let words: Vec<u64> = Vec.with_capacity(12)
+    for k in 1..a.n { words.push(vm.c_word(mut p, vm.arg(a, k), mut texts)?) }
+    let (r, e) = Host.ccall(at, words)
+    vm.errno = e
+    // The texts have to live until C is done with them.
+    texts.clear()
+    // Most of C answers with a 32-bit int, whose upper half says nothing.
+    .Num(if r >> 32 == 0 && r & 0x80000000 != 0 { r.to_f64() - 4294967296.0 } else { r.to_i64().to_f64() })
+}
+
+/// `%cross(state, cell, base, top, function, arguments)` calls a C function that may call back, on the stack that ends at `top`;
+/// `%cross(state, cell, base, 0, answer)` goes on after such a call. Gives the result, or what C asks: the number of the function,
+/// six words, where the others are, and a float. See `node/boot/ffi.js`.
+fn n_X_cross(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let at = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let cell = vm.to_num(mut p, vm.arg(a, 1))?.to_u64()
+    let base = vm.to_num(mut p, vm.arg(a, 2))?.to_u64()
+    let top = vm.to_num(mut p, vm.arg(a, 3))?.to_u64()
+    let texts: Vec<Vec<u8>> = []
+    let word = vm.c_word(mut p, vm.arg(a, 4), mut texts)?
+    if top != 0 {
+        Host.poke(at + 40, 8, word)
+        for k in 0..12u64 {
+            let v = if vm.arg(a, 5) is .Obj(l) && k < vm.h.rest[l.to_u64()].elems.len() { vm.h.rest[l.to_u64()].elems[k] } else { Value.Undef }
+            let w = vm.c_word(mut p, v, mut texts)?
+            Host.poke(at + 48 + k * 8, 8, w)
+        }
+        for k in 0..6u64 { Host.poke(top - 72 + k * 8, 8, 0) }
+        Host.poke(top - 24, 8, base + 0x32)
+        Host.poke(at + 8, 8, top - 72)
+        Host.poke(at + 24, 8, 0)
+    } else { Host.poke(at + 24, 8, word) }
+    Host.poke(cell, 8, at)
+    let (r, e) = Host.ccall(base + 8, [])
+    vm.errno = e
+    if r == 0 {
+        let x = Host.peek(at + 32, 8)
+        return .Num(if x >> 32 == 0 && x & 0x80000000 != 0 { x.to_f64() - 4294967296.0 } else { x.to_i64().to_f64() })
+    }
+    let l: Vec<Value> = [.Num(Host.peek(at + 16, 4).to_f64())]
+    for k in 0..7u64 { l.push(.Num(Host.peek(at + 144 + k * 8, 8).to_i64().to_f64())) }
+    l.push(.Num(std.f64.from_bits(Host.peek(at + 224, 8))))
+    vm.array(move l)
+}
+
+/// `%inToken(source, position)`: whether what stands there is part of a token, not of a comment.
+fn n_X_inToken(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let src = vm.to_text(mut p, vm.arg(a, 0))?
+    let at = vm.to_num(mut p, vm.arg(a, 1))?.to_u32()
+    let (all, _) = tokenize(std.bytes.of_str(src), mut vm.h.atoms)
+    let inside = false
+    for t in all.toks { if t.pos <= at && at < t.end { inside = true } }
+    .Bool(inside)
+}
+
+fn n_X_errno(vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } { .Num(vm.errno.to_f64()) }
+
+/// The address of a buffer's bytes, for writing into C structures. Good until JavaScript runs on.
+fn n_X_addr(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let texts: Vec<Vec<u8>> = []
+    .Num(vm.c_word(mut p, vm.arg(a, 0), mut texts)?.to_f64())
+}
+
+// Things Node's library wants to know that JavaScript does not tell.
+
+/// `%private(name)`: a symbol no listing of keys shows.
+fn n_X_private(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let name = vm.to_text(mut p, vm.arg(a, 0))?
+    .Sym(vm.h.atoms.unique(name, .Own))
+}
+
+/// The number of the line at `pos`, the line, and carets under what stands there.
+pub fn pointer(src: str, pos: u32) -> str {
+    let (l, c) = locate(src, pos)
+    let from = std.num.min(pos.to_u64(), src.len())
+    while from > 0 && src.byte(from - 1) != '\n' { from -= 1 }
+    let to = std.num.min(pos.to_u64(), src.len())
+    while to < src.len() && src.byte(to) != '\n' { to += 1 }
+    let at = pos.to_u64()
+    // A name is underlined whole, the end of the file not at all.
+    let wide: u64 = if at >= src.len() { 0 } else { 1 }
+    while wide != 0 && at + wide < to && name_byte(src.byte(at)) && name_byte(src.byte(at + wide)) { wide += 1 }
+    "$l\n${src[from..to]}\n${std.text.repeat(" ", (c - 1).to_u64())}${std.text.repeat("^", wide)}\n"
+}
+
+fn name_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '$' || b >= 0x80 }
+
+/// Where the last error came from: `[file, line, column, text of the line]`.
+fn n_X_thrown(mut vm: Vm, mut p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    let (f, pos) = vm.threw
+    vm.pointed(mut p, f, pos)
+}
+
+/// `%funAt(site)`: line and column where the function of a call site begins.
+fn n_X_funAt(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let x = if vm.arg(a, 0) is .Num(x) { x } else { return .Undef }
+    let f = (x / 4294967296.0).to_u64()
+    if f >= p.funs.len() { return .Undef }
+    let (file, pos) = (p.funs[f].file.to_u64(), p.funs[f].pos)
+    // Only the word `function` marks a place.
+    if p.funs[f].flags & (FN_ARROW | FN_METHOD) != 0 { return vm.array([.Num(0.0), .Num(0.0)]) }
+    let (line, col) = vm.spot(mut p, file, pos)
+    vm.array([.Num(line.to_f64()), .Num(col.to_f64())])
+}
+
+/// The same for where an error was made.
+fn n_X_whereOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    // The place itself, as `%sites` gives it with each call.
+    if vm.arg(a, 0) is .Num(n) {
+        let fun = (n / 4294967296.0).floor()
+        return vm.pointed(mut p, p.funs[fun.to_u64()].file, (n - fun * 4294967296.0).to_u32())
+    }
+    let k = vm.h.atoms.intern("%where")
+    if vm.arg(a, 0) is .Obj(o) {
+        let at = vm.h.find(o, k)
+        if at != NONE && vm.h.slot(o.to_u64(), (at & 0xffffff).to_u64()) is .Num(n) {
+            let fun = (n / 4294967296.0).floor()
+            return vm.pointed(mut p, p.funs[fun.to_u64()].file, (n - fun * 4294967296.0).to_u32())
+        }
+    }
+    .Undef
+}
+
+fn Vm.pointed(mut vm: Vm, mut p: Prog, f: u32, pos: u32) -> Value {
+    if f == NONE { return .Undef }
+    let file = f.to_u64()
+    let (line, col) = vm.spot(mut p, file, pos)
+    let src = p.files[file].src
+    let from = std.num.min(pos.to_u64(), src.len())
+    while from > 0 && src.byte(from - 1) != '\n' { from -= 1 }
+    let to = std.num.min(pos.to_u64(), src.len())
+    while to < src.len() && src.byte(to) != '\n' { to += 1 }
+    let text = src[from..to].clone()
+    vm.array([vm.s(p.files[file].shown), .Num(line.to_f64()), .Num(col.to_f64()), vm.s(text)])
+}
+
+fn n_X_exiting(vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } { .Bool(vm.exit is .Some(_)) }
+
+fn n_X_bufferBytes(vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    let n: u64 = 0
+    // The elements of a small typed array count as part of the object.
+    for b in vm.h.buffers { if b.len() > 64 { n += b.len() } }
+    .Num(n.to_f64())
+}
+
+fn n_X_weakList(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let out: Vec<Value> = []
+    if vm.arg(a, 0) is .Obj(m) {
+        if vm.arg(a, 1) is .Bool(true) { vm.h.objs[m.to_u64()].flags |= F_LAST }
+        let pairs = vm.h.objs[m.to_u64()].kind is .WeakMap
+        let t = vm.h.take_table(m)
+        for k in 0..t.keys.len() {
+            if t.keys[k] is .Hole { continue }
+            out.push(t.keys[k])
+            if pairs { out.push(t.vals[k]) }
+        }
+        vm.h.give_table(m, move t)
+    }
+    vm.array(out)
+}
+
+fn n_X_unbox(vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Boxed { vm.h.rest[o.to_u64()].elems[0] } else { .Undef } }
+
+// Buffers beyond what typed arrays need.
+
+fn n_X_viewInit(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (at, n) = (vm.to_num(mut p, vm.arg(a, 2))?.to_u64(), vm.to_num(mut p, vm.arg(a, 3))?)
+    if vm.arg(a, 0) is .Obj(o) {
+        let i = o.to_u64()
+        vm.h.turn(i, .View)
+        vm.h.touch(i)
+        vm.h.rest[i].elems = [vm.arg(a, 1)]
+        vm.h.start_at(i, at)
+        vm.h.rest[i].num = n
+        vm.stretchy(o)
+    }
+    .Undef
+}
+
+fn n_X_viewParts(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .View {
+        let i = o.to_u64()
+        // Whether its buffer has become too small for what it asked for.
+        let gone = false
+        if vm.h.rest[i].elems.len() > 2 && vm.h.rest[i].elems[0] is .Obj(b) && vm.h.rest[i].elems[1] is .Num(n) && vm.h.rest[i].elems[2] is .Num(at) {
+            gone = at + std.f64.max(n, 0.0) > vm.h.extent(vm.h.objs[b.to_u64()].a.to_u64()).to_f64()
+        }
+        return vm.array([vm.h.rest[i].elems[0], .Num(vm.h.start(i).to_f64()), .Num(vm.h.rest[i].num), .Bool(gone)])
+    }
+    .Undef
+}
+
+/// 0 for an ordinary buffer, 1 for shared memory, 2 when its bytes were moved elsewhere.
+fn n_X_bufferMode(vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Buffer { .Num(vm.h.objs[o.to_u64()].b.to_f64()) } else { .Undef } }
+
+fn n_X_isShared(vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Bool(vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Buffer && vm.h.objs[o.to_u64()].b == 1) }
+
+/// Takes a buffer's bytes away. Every view of it shrinks to nothing.
+fn n_X_detach(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Buffer {
+        let k = vm.h.objs[o.to_u64()].a.to_u64()
+        vm.h.buffers[k] = []
+        if vm.h.far[k] != 0 {
+            vm.h.lost.push(vm.h.far[k])
+            vm.h.far[k] = 0
+        }
+        vm.h.objs[o.to_u64()].b = 2
+        for i in 0..vm.h.objs.len() {
+            if vm.h.objs[i].kind is .Typed | .View && vm.h.rest[i].elems.len() != 0 && vm.h.rest[i].elems[0] == Value.Obj(o) {
+                vm.h.rest[i].num = 0.0
+                vm.h.start_at(i, 0)
+            }
+        }
+    }
+    .Undef
+}
+
+fn n_X_sharedNew(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let n = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    let proto = if vm.arg(a, 1) is .Obj(q) { q } else { vm.protos[P_BUFFER] }
+    let max = vm.arg(a, 2)
+    let most = if max is .Num(m) { m } else { n.to_f64() }
+    let alloc = Host.symbol("", "calloc")
+    if alloc == 0 {
+        let o = vm.new_buffer(proto, Vec.filled<u8>(n, 0))
+        vm.h.objs[o.to_u64()].b = 1
+        return .Obj(o)
+    }
+    let (at, _) = Host.ccall(alloc, [1, most.to_u64() + FAR_HEAD])
+    if at == 0 { fail vm.range_error(mut p, "Array buffer allocation failed") }
+    Host.poke(at, 8, n)
+    Host.poke(at + 8, 8, 1)
+    let o = vm.far_buffer(proto, at)
+    if max is .Num(_) { vm.h.rest[o.to_u64()].num = most + 1.0 }
+    .Obj(o)
+}
+
+fn n_X_sleep(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    Host.sleep(vm.to_num(mut p, vm.arg(a, 0))?)
+    .Undef
+}
+
+/// `%hiddenHook(name)`: a function an embedder keeps with `%setHidden`.
+fn n_X_hiddenHook(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let k = vm.to_key(mut p, vm.arg(a, 0))?
+    vm.quiet_get(.Obj(vm.hidden), k)
+}
+
+fn n_X_setHidden(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let k = vm.to_key(mut p, vm.arg(a, 0))?
+    vm.h.put(vm.hidden, k, vm.arg(a, 1), P_ALL)
+    if vm.arg(a, 1) is .Obj(o) && vm.h.atoms.names[k.to_u64()] == "regexProto" { vm.own_regex = o }
+    .Undef
+}
+
+/// `%sites(error or null)`: the calls noted in an error's unread `stack`, or those running now.
+fn n_X_sites(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o: u32 = NONE
+    if vm.arg(a, 0) is .Obj(e) { o = e } else {
+        o = vm.plain()
+        vm.set_stack(mut p, o, ALL_CALLS)
+    }
+    let at = vm.h.find(o, A_STACK)
+    if at == NONE { return .Undef }
+    if vm.h.slot(o.to_u64(), (at & 0xffffff).to_u64()) is .Cell(c) { return vm.site_list(mut p, c) }
+    .Undef
+}
+
+fn n_X_promiseHooks(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.tracing = false
+    for i in 0..4 {
+        vm.trace_promises[i] = vm.arg(a, i.to_u32())
+        if vm.trace_promises[i] is .Obj(_) { vm.tracing = true }
+    }
+    vm.jit.quiet = if vm.tracing || vm.queues.len() != 0 { 0 } else { 1 }
+    .Undef
+}
+
+/// `%deadline(milliseconds, signal?)` limits what runs from here on; a negative number lifts it.
+fn n_X_deadline(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let ms = vm.to_num(mut p, vm.arg(a, 0))?
+    if ms < 0.0 {
+        if vm.worker != 0 || vm.dbg.poll || vm.bell != 0 {
+            vm.due = Due { on: true, at: 0, signal: false, depth: 0, hit: 0, limit: vm.due.limit, spins: 0 }
+            return .Undef
+        }
+        if vm.due.on { vm.h.limit = vm.due.limit }
+        vm.due = Due { on: false, at: 0, signal: false, depth: 0, hit: 0, limit: 0, spins: 0 }
+        return .Undef
+    }
+    if !vm.due.on { vm.due.limit = vm.h.limit }
+    vm.due = Due { on: true, at: if ms > 0.0 { Host.clock() + (ms * 1000000.0).to_u64() } else { 0 }, signal: vm.truthy(vm.arg(a, 1)), depth: vm.frames.len(), hit: 0, limit: vm.due.limit, spins: 0 }
+    vm.h.limit = 0
+    vm.h.debt = std.num.max(vm.h.debt, 1)
+    .Undef
+}
+
+/// `%expired(number?)`: whether the limit was reached, or how.
+fn n_X_expired(vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { if vm.truthy(vm.arg(a, 0)) { .Num(vm.due.hit.to_f64()) } else { .Bool(vm.due.hit == 1 || vm.due.hit == 2) } }
+
+fn n_X_isPromise(vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Bool(vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Promise) }
+
+/// What a syntax error points at.
+fn n_X_arrow(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let k = vm.h.atoms.intern("%arrow")
+    if vm.arg(a, 0) is .Obj(o) {
+        let at = vm.h.find(o, k)
+        if at != NONE { return vm.h.slot(o.to_u64(), (at & 0xffffff).to_u64()) }
+    }
+    .Undef
+}
+
+/// `%collections()`: how often the collector has run.
+fn n_X_clean(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.clean = true
+    vm.jit_off()
+    .Undef
+}
+
+fn n_X_watchText(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let n = vm.to_num(mut p, vm.arg(a, 1))?.to_u64()
+    if vm.arg(a, 0) is .Str(s) { vm.h.watched.push((s, n)) }
+    .Undef
+}
+
+/// The numbers of the strings that were watched and are gone since this was last asked.
+fn n_X_endedTexts(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    let ended = std.mem.take(mut vm.h.ended)
+    let l: Vec<Value> = []
+    for n in ended { l.push(.Num(n.to_f64())) }
+    vm.array(move l)
+}
+
+fn n_X_collections(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Bool(true) {
+        let (at, took) = vm.last_gc
+        return vm.array([.Num(if at < vm.start { 0.0 } else { (at - vm.start).to_f64() / 1000000.0 }), .Num(took.to_f64() / 1000000.0)])
+    }
+    .Num(vm.h.collections.to_f64())
+}
+
+/// `%heapOf(prototype)`: the current realm's objects that inherit from it.
+fn n_X_heapOf(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let out: Vec<Value> = []
+    let want = if vm.arg(a, 0) is .Obj(o) { o } else { return vm.array([]) }
+    vm.h.tidy()
+    for i in 0..vm.h.objs.len() {
+        if vm.h.objs[i].kind is .Free { continue }
+        let o = vm.h.proto(i.to_u32())
+        for _ in 0..1000 {
+            if o == NONE { break }
+            if o == want {
+                out.push(.Obj(i.to_u32()))
+                break
+            }
+            o = vm.h.proto(o)
+        }
+    }
+    vm.array(out)
+}
+
+/// `%lazy(object, key)`: whoever looks at this accessor finds the value it stands for.
+fn n_X_lazy(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let key = vm.to_key(mut p, vm.arg(a, 1))?
+    if vm.arg(a, 0) is .Obj(o) && vm.own(mut p, o, key)? is .Pair(q, _) { vm.h.objs[q.to_u64()].a = 1 }
+    .Undef
+}
+
+/// `%madeBy(prototype, constructor)`: names the type of what inherits from it in stack traces.
+fn n_X_madeBy(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let key = vm.h.atoms.intern("%made by")
+    if vm.arg(a, 0) is .Obj(o) { vm.h.put(o, key, vm.arg(a, 1), P_HIDDEN) }
+    .Undef
+}
+
+/// `%refused(only the sandbox has it)`: a context's global object says why it is about to refuse an assignment.
+fn n_X_refused(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.redefines = vm.truthy(vm.arg(a, 0))
+    .Undef
+}
+
+/// `%offsetOf(name)`: the first line of the file last compiled under this name, and how many columns that line is moved.
+fn n_X_offsetOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let name = vm.to_text(mut p, vm.arg(a, 0))?
+    let i = p.files.len()
+    while i != 0 {
+        i -= 1
+        if p.files[i].shown != name { continue }
+        if p.files[i].col == 0 { return .Undef }
+        return vm.array([.Num(p.files[i].line.to_f64() + 1.0), .Num(p.files[i].col.to_i32().to_f64())])
+    }
+    .Undef
+}
+
+/// The name code gives itself in its last `//# sourceURL=` comment.
+fn source_url(src: str) -> Option<str> {
+    let at = src.rfind("//# sourceURL=") ?? return .None
+    let from = at + 14
+    let to = from
+    while to < src.len() && src.byte(to) > 32 && src.byte(to) != '"' && src.byte(to) != '\'' { to += 1 }
+    if to == from { .None } else { .Some(src[from..to].clone()) }
+}
+
+/// `%strictAll()`: from now on all code is strict that nobody vouches for.
+fn n_X_strictAll(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.strict = true
+    .Undef
+}
+
+/// `%oneOf(function, name, index, promise)`: the function settles one of the promises that `Promise.all` and its like wait for.
+fn n_X_oneOf(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(f) {
+        let row = vm.array([vm.arg(a, 1), vm.arg(a, 2), vm.arg(a, 3)])
+        if vm.one_of == NONE { vm.one_of = vm.h.atoms.intern("%one of") }
+        let k = vm.one_of
+        vm.h.put(f, k, row, P_HIDDEN)
+    }
+    .Undef
+}
+
+/// `%resolver(function)`: this is one of those that settle a promise from outside.
+fn n_X_resolver(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(f) { vm.resolver_funs = [vm.resolver_funs[1], vm.h.objs[f.to_u64()].a] }
+    if vm.arg(a, 1) is .Obj(c) && vm.realm == 0 { vm.note_promise(c) }
+    .Undef
+}

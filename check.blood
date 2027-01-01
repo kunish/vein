@@ -1,0 +1,188 @@
+/// Mistakes that need a view of a whole scope: names declared twice, exports of nothing, and regular expressions.
+namespace vein
+
+/// What a name in a scope is.
+const D_VAR: u32 = 1
+const D_LEX: u32 = 2
+/// A plain catch parameter: a `var` may repeat it.
+const D_CATCH: u32 = 3
+const D_FUN: u32 = 4
+const D_CLASS: u32 = 5
+const D_ENUM: u32 = 6
+const D_SPACE: u32 = 7
+/// A parameter, or a function at the top of another: like `var`, but reported when a `let` repeats it.
+const D_PARAM: u32 = 8
+
+/// `blocks` are the functions declared in blocks: name, which, and the blocks around the one it is in.
+struct Scopes { names: Map<u64, u32>, open: Vec<u32>, next: u32, blocks: Vec<(u32, u32, Vec<u32>)>, wide: Vec<(u32, u32, u32)> }
+
+/// Also finds the functions in blocks of sloppy code that are to be seen in all of the function around: that function, the name, and which.
+pub fn Parser.check_scopes(p: Parser) -> Vec<(u32, u32, u32)> fails { SyntaxFault } {
+    let s = Scopes { names: Map.with_capacity(256), open: [], next: 0, blocks: [], wide: [] }
+    for f in 0..p.tree.funs.len() {
+        let fun = p.tree.funs[f]
+        if fun.body == 0 { continue }
+        s.open.clear()
+        s.enter()
+        if fun.kind is .FieldInit {
+            let l = p.tree.node(fun.body).a
+            for i in 0..p.tree.len(l) {
+                let x = p.tree.node(p.tree.item(l, i))
+                if !(x.k is .StaticBlock) { continue }
+                s.enter()
+                p.scope_list(mut s, p.tree.node(x.a).a, true)?
+                s.open.clear()
+                s.enter()
+            }
+            continue
+        }
+        if f == 0 { for x in p.tree.imports { p.declare(mut s, x.local, D_LEX, x.pos)? } }
+        let names: Vec<(u32, u32)> = []
+        for q in fun.params { p.tree.names_in(q, mut names) }
+        for (a, pos) in names { p.declare(mut s, a, D_PARAM, pos)? }
+        if fun.expr_body { continue }
+        p.scope_list(mut s, p.tree.node(fun.body).a, f != 0 || p.goal is .Script | .Eval)?
+        if s.blocks.len() != 0 { s.widen(f.to_u32(), if fun.sloppy { names } else { [] }, fun.sloppy) }
+        if f == 0 {
+            for e in p.tree.exports {
+                if e.spec != 0 || e.local == A_EXPR || p.tree.types.contains(e.local) || s.has(e.local) { continue }
+                return p.error("Export '${p.atoms.names[e.local.to_u64()]}' is not defined in module", e.pos)?
+            }
+        }
+    }
+    s.wide
+}
+
+/// Of functions declared in blocks, those that could as well be a `var`: nothing of the name is declared in between that a `var` could not pass.
+fn Scopes.widen(mut s: Scopes, fun: u32, params: Vec<(u32, u32)>, sloppy: bool) {
+    for (atom, f, around) in std.mem.take(mut s.blocks) {
+        let fine = sloppy
+        for (a, _) in params { if a == atom { fine = false } }
+        for k in 0..around.len() {
+            let old = s.names.lookup(around[k].to_u64() << 32 | atom.to_u64()) ?? D_VAR
+            if !(old == D_VAR || old == D_CATCH || k != 0 && old == D_FUN || k == 0 && old == D_PARAM) { fine = false }
+        }
+        if fine { s.wide.push((fun, atom, f)) }
+    }
+}
+
+fn Scopes.enter(mut s: Scopes) {
+    s.next += 1
+    s.open.push(s.next)
+}
+
+fn Scopes.leave(mut s: Scopes) { let _ = s.open.pop() ?? 0 }
+
+fn Scopes.has(s: Scopes, atom: u32) -> bool { s.names.lookup(s.open[0].to_u64() << 32 | atom.to_u64()) is .Some(_) }
+
+fn Parser.declare(p: Parser, mut s: Scopes, atom: u32, kind: u32, pos: u32) fails { SyntaxFault } {
+    let i = s.open.len()
+    while i != 0 {
+        i -= 1
+        let key = s.open[i].to_u64() << 32 | atom.to_u64()
+        if s.names.lookup(key) is .Some(old) {
+            let fine = match kind {
+                D_VAR => old == D_VAR || old == D_CATCH || old == D_PARAM
+                D_PARAM => old == D_VAR || old == D_PARAM || old == D_SPACE || old == D_ENUM
+                // A namespace adds to a function, a class, an enum or another namespace of the same name.
+                D_SPACE => old == D_FUN || old == D_CLASS || old == D_ENUM || old == D_SPACE || old == D_PARAM
+                D_ENUM => old == D_ENUM || old == D_SPACE
+                D_FUN => old == D_SPACE || old == D_FUN && !p.strict
+                D_CLASS => old == D_SPACE
+                _ => false
+            }
+            if !fine { return p.error("Identifier '${p.atoms.names[atom.to_u64()]}' has already been declared", pos)? }
+        } else {
+            s.names.insert(key, kind)
+        }
+        // A `var` passes through every block on its way out to the function.
+        if kind != D_VAR { return }
+    }
+}
+
+fn Parser.scope_list(p: Parser, mut s: Scopes, l: u32, top: bool) fails { SyntaxFault } { for i in 0..p.tree.len(l) { p.scope(mut s, p.tree.item(l, i), top)? } }
+
+/// Declares what a statement declares. `top` is the outermost level of a function, where functions act like `var`.
+fn Parser.scope(p: Parser, mut s: Scopes, n: u32, top: bool) fails { SyntaxFault } {
+    if n == 0 { return }
+    let x = p.tree.node(n)
+    match x.k {
+        .Var => for i in 0..p.tree.len(x.b) {
+            let names: Vec<(u32, u32)> = []
+            p.tree.names_in(p.tree.node(p.tree.item(x.b, i)).a, mut names)
+            for (a, pos) in names {
+                if a == A_LET && x.a != 0 { return p.error("let is disallowed as a lexically bound name", pos)? }
+                p.declare(mut s, a, if x.a == 0 { D_VAR } else { D_LEX }, pos)?
+            }
+        }
+        .FuncDecl => {
+            let f = x.a.to_u64()
+            if p.tree.funs[f].body != 0 { p.declare(mut s, p.tree.funs[f].name, if top { D_PARAM } else { D_FUN }, x.pos)? }
+            if !top && p.tree.funs[f].body != 0 && !p.tree.funs[f].is_async && !p.tree.funs[f].is_gen {
+                let around = s.open.clone()
+                let _ = around.pop() ?? 0
+                s.blocks.push((p.tree.funs[f].name, x.a, around))
+            }
+        }
+        .ClassDecl => p.declare(mut s, p.tree.classes[x.a.to_u64()].name, D_CLASS, x.pos)?
+        .Enum => p.declare(mut s, x.a, D_ENUM, x.pos)?
+        .Namespace => p.declare(mut s, x.a, D_SPACE, x.pos)?
+        .NsExport => p.scope(mut s, x.b, top)?
+        .Block => {
+            s.enter()
+            p.scope_list(mut s, x.a, false)?
+            s.leave()
+        }
+        .If => {
+            p.scope(mut s, x.b, false)?
+            p.scope(mut s, x.c, false)?
+        }
+        .For => {
+            s.enter()
+            if x.a != 0 && p.tree.node(x.a).k is .Var { p.scope(mut s, x.a, false)? }
+            p.scope(mut s, x.d, false)?
+            s.leave()
+        }
+        .ForIn | .ForOf => {
+            s.enter()
+            if p.tree.node(x.a).k is .Var { p.scope(mut s, x.a, false)? }
+            p.scope(mut s, x.c, false)?
+            s.leave()
+        }
+        .While | .Label | .With => p.scope(mut s, x.b, false)?
+        .Do => p.scope(mut s, x.a, false)?
+        .Try => {
+            p.scope(mut s, x.a, false)?
+            if x.c != 0 {
+                s.enter()
+                if x.b != 0 {
+                    let names: Vec<(u32, u32)> = []
+                    p.tree.names_in(x.b, mut names)
+                    let kind = if p.tree.node(x.b).k is .Ident { D_CATCH } else { D_LEX }
+                    for (a, pos) in names { p.declare(mut s, a, kind, pos)? }
+                }
+                // The block shares its names with the parameter.
+                p.scope_list(mut s, p.tree.node(x.c).a, false)?
+                s.leave()
+            }
+            p.scope(mut s, x.d, false)?
+        }
+        .Switch => {
+            s.enter()
+            for i in 0..p.tree.len(x.b) { p.scope_list(mut s, p.tree.node(p.tree.item(x.b, i)).b, false)? }
+            s.leave()
+        }
+        _ => {}
+    }
+}
+
+pub fn Parser.check_regexes(p: Parser) fails { SyntaxFault } {
+    if p.regex_at.len() == 0 { return }
+    let u = Unicode.new()
+    for (a, b, pos) in p.regex_at {
+        let flags = p.atoms.names[b.to_u64()].clone()
+        let bits = regex_flags(flags) ?? return p.error("Invalid regular expression flags", pos)?
+        let text = p.atoms.names[a.to_u64()].clone()
+        let _ = try { compile_regex(mut u, units_of(text), bits)? } catch { BadRegex { msg } => return p.error("Invalid regular expression: /$text/$flags: $msg", pos)? }
+    }
+}

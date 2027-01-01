@@ -1,0 +1,614 @@
+/// Mark and sweep over the heap's tables. Runs only between instructions, when every live value is in a
+/// register, a frame, a queue or another object.
+namespace vein
+
+/// `files` and `realms` are those that code or a handle was found to belong to, for the machine to follow.
+///
+/// Objects are found one by one: a full collection goes on with the last, a small one with the first of them, and has a list of all in the end.
+pub struct Marker { objs: Vec<u32>, at: u64, texts: Vec<u32>, cells: Vec<u32>, weak: Vec<u32>, pub files: Vec<u32>, pub realms: Vec<u32> }
+
+pub fn Marker.new() -> Marker { Marker { objs: [], at: 0, texts: [], cells: [], weak: [], files: [], realms: [] } }
+
+pub fn Heap.mark(mut h: Heap, mut m: Marker, v: Value) {
+    match v {
+        .Obj(o) => {
+            let was = h.obj_marks[o.to_u64()]
+            if was < AGED {
+                h.obj_marks[o.to_u64()] = was + h.up
+                m.objs.push(o)
+                if was + h.up == AGED { h.saw = true }
+            } else if was == AGED { h.saw = true }
+        }
+        .Str(s) => h.mark_text(mut m, s)
+        .Cell(c) => {
+            if h.cell_marks[c.to_u64()] == 0 {
+                h.cell_marks[c.to_u64()] = OLD
+                h.tally += 24
+                m.cells.push(c)
+            }
+        }
+        .Big(b) => h.big_marks[b.to_u64()] = true
+        .Sym(a) => if a.to_u64() < h.sym_marks.len() { h.sym_marks[a.to_u64()] = true }
+        .Later(x) => h.mark(mut m, .Obj((x & 0xffff_ffff).to_u32()))
+        _ => {}
+    }
+}
+
+priv fn Heap.mark_text(mut h: Heap, mut m: Marker, s: u32) {
+    // A register that was not cleared can still name a string that is gone. A mark on its place would be there already when machine code
+    // makes the next string in it, and a small collection would not look at what that one is made of.
+    if !h.text_marks[s.to_u64()] && h.text_kinds[s.to_u64()] != 0 {
+        h.text_marks[s.to_u64()] = true
+        h.tally += h.text_size(s.to_u64())
+        if h.texts[s.to_u64()].left != NONE { m.texts.push(s) }
+    }
+}
+
+/// Follows the objects marked so far. Most are small and look like the one before.
+priv fn Heap.trace_objs(mut h: Heap, mut m: Marker) {
+    let (last, found, aged) = (NONE, 0u64, 0u64)
+    let (up, young) = (h.up, h.up != OLD)
+    while m.at < m.objs.len() {
+        let o = if young { m.objs[m.at] } else { m.objs.pop() ?? NONE }
+        if young { m.at += 1 }
+        let i = o.to_u64()
+        let (kind, n, shape) = (h.objs[i].kind, h.objs[i].count.to_u64(), h.objs[i].shape)
+        if !(kind is .Plain) || n > INNER {
+            h.saw = false
+            let before = h.tally
+            h.trace_obj(mut m, o)
+            if young { if h.obj_marks[i] == AGED { aged += h.tally - before } else if h.saw { h.look_later(o) } }
+            continue
+        }
+        found += SIZE + n * 16
+        h.saw = false
+        if shape != last {
+            last = shape
+            let proto = h.shapes[shape.to_u64()].proto
+            if proto != NONE { h.mark(mut m, .Obj(proto)) }
+        }
+        for k in 0..n {
+            match if k < NEAR { h.objs[i].near[k] } else { h.mid[i].v[k - NEAR] } {
+                .Obj(x) => {
+                    let was = h.obj_marks[x.to_u64()]
+                    if was < AGED {
+                        h.obj_marks[x.to_u64()] = was + up
+                        m.objs.push(x)
+                        if was + up == AGED { h.saw = true }
+                    } else if was == AGED { h.saw = true }
+                }
+                .Undef | .Null | .Num(_) | .Bool(_) => {}
+                v => h.mark(mut m, v)
+            }
+        }
+        if young { if h.obj_marks[i] == AGED { aged += SIZE + n * 16 } else if h.saw { h.look_later(o) } }
+    }
+    h.tally += found
+    h.aged_size += aged
+}
+
+/// Notes an old object that refers to one that is not: the next collection has to look at it again.
+priv fn Heap.look_later(mut h: Heap, o: u32) {
+    if o.to_u64() < h.base || h.obj_marks[o.to_u64()] != OLD { return }
+    h.obj_marks[o.to_u64()] = TOUCHED
+    h.grey_objs.push(o)
+}
+
+/// Follows everything marked so far to the end.
+pub fn Heap.trace(mut h: Heap, mut m: Marker) {
+    loop {
+        h.trace_objs(mut m)
+        let c = m.cells.pop() ?? NONE
+        if c != NONE {
+            h.saw = false
+            h.mark(mut m, h.cells[c.to_u64()])
+            if h.saw && c.to_u64() >= h.base_cells {
+                h.cell_marks[c.to_u64()] = TOUCHED
+                h.grey_cells.push(c)
+            }
+            continue
+        }
+        let t = m.texts.pop() ?? NONE
+        if t == NONE { return }
+        h.mark_text(mut m, h.texts[t.to_u64()].left)
+        h.mark_text(mut m, h.texts[t.to_u64()].right)
+    }
+}
+
+@inline
+priv fn Heap.text_size(h: Heap, i: u64) -> u64 { 96 + h.texts[i].ascii.len() + h.texts[i].wide.len() * 2 }
+
+/// Whether the other half of an object has nothing.
+@inline
+priv fn Heap.simple(h: Heap, i: u64) -> bool { h.objs[i].kind is .Plain && h.objs[i].count.to_u64() <= INNER }
+
+priv fn Heap.obj_size(h: Heap, i: u64) -> u64 {
+    if h.simple(i) { return SIZE + h.objs[i].count.to_u64() * 16 }
+    if h.objs[i].kind is .Promise && h.objs[i].flags & F_BARE != 0 { return SIZE + 16 }
+    (if h.objs[i].kind is .Buffer { h.buffers[h.objs[i].a.to_u64()].len() } else { 0 }) + SIZE + (h.slot_len(i) + h.rest[i].elems.len()) * 16
+}
+
+priv fn Heap.trace_obj(mut h: Heap, mut m: Marker, o: u32) {
+    let i = o.to_u64()
+    if h.objs[i].kind is .Free { return }
+    h.tally += h.obj_size(i)
+    let proto = h.proto(o)
+    if proto != NONE { h.mark(mut m, .Obj(proto)) }
+    for k in 0..std.num.min(h.objs[i].count.to_u64(), INNER) { h.mark(mut m, h.slot(i, k)) }
+    if h.simple(i) { return }
+    if h.objs[i].kind is .Promise && h.objs[i].flags & F_BARE != 0 {
+        for k in 0..h.bare_len(i) { h.mark(mut m, h.objs[i].near[k]) }
+        return
+    }
+    if h.rest[i].elems.cap() > 64 || h.rest[i].far.cap() > 64 { h.heavier.push(o) }
+    for k in 0..h.rest[i].far.len() { h.mark(mut m, h.rest[i].far[k]) }
+    for k in 0..h.rest[i].elems.len() { h.mark(mut m, h.rest[i].elems[k]) }
+    if (h.objs[i].kind is .Func || h.objs[i].kind is .Gen && h.objs[i].flags & F_DERIVED != 0) && h.objs[i].b != NONE { h.mark(mut m, .Obj(h.objs[i].b)) }
+    if h.objs[i].kind is .Func | .Native { h.mark_realm(mut m, h.rest[i].num.to_u32()) }
+    if h.objs[i].kind is .Func { h.mark_file(mut m, h.unit_of[h.objs[i].a.to_u64()]) }
+    if h.objs[i].kind is .Unit { h.mark_file(mut m, h.objs[i].a) }
+    if h.objs[i].kind is .WeakMap | .WeakSet {
+        m.weak.push(o)
+        return
+    }
+    if h.rest[i].table is .Some(_) {
+        let t = h.take_table(o)
+        for k in t.keys { h.mark(mut m, k) }
+        for v in t.vals { h.mark(mut m, v) }
+        h.give_table(o, move t)
+    }
+}
+
+pub fn Heap.mark_file(mut h: Heap, mut m: Marker, f: u32) {
+    let i = f.to_u64()
+    if i < h.live_units.len() && !h.live_units[i] {
+        h.live_units[i] = true
+        m.files.push(f)
+    }
+}
+
+pub fn Heap.mark_realm(mut h: Heap, mut m: Marker, r: u32) {
+    let i = r.to_u64()
+    if i < h.live_realms.len() && !h.live_realms[i] {
+        h.live_realms[i] = true
+        m.realms.push(r)
+    }
+}
+
+/// Whether something other than a weak table still holds a value that could be collected.
+priv fn Heap.held(h: Heap, v: Value) -> bool {
+    match v {
+        .Obj(o) => h.obj_marks[o.to_u64()] >= AGED
+        .Sym(a) => a.to_u64() >= h.sym_marks.len() || h.sym_marks[a.to_u64()]
+        _ => true
+    }
+}
+
+/// Values in weak tables live as long as their keys do. Marks those, and says whether that found anything new.
+pub fn Heap.trace_weak(mut h: Heap, mut m: Marker) -> bool {
+    let i: u64 = 0
+    while i < m.weak.len() {
+        let o = m.weak[i]
+        i += 1
+        if !(h.objs[o.to_u64()].kind is .WeakMap) { continue }
+        let t = h.take_table(o)
+        for k in 0..t.keys.len() { if !(t.keys[k] is .Hole) && h.held(t.keys[k]) { h.mark(mut m, t.vals[k]) } }
+        h.give_table(o, move t)
+    }
+    if m.objs.len() - m.at + m.cells.len() + m.texts.len() != 0 { return true }
+    // A symbol that keys a weak table may be left as nothing but the name of a property. That is only looked for if need be.
+    let found = false
+    for o in m.weak {
+        if h.weak_symbols(o) {
+            found = true
+            break
+        }
+    }
+    found && h.mark_names()
+}
+
+/// Whether a weak table has a symbol for a key that nothing was found to hold.
+priv fn Heap.weak_symbols(mut h: Heap, o: u32) -> bool {
+    let t = h.take_table(o)
+    let found = false
+    for k in t.keys { if k is .Sym(_) && !h.held(k) { found = true } }
+    h.give_table(o, move t)
+    found
+}
+
+/// Marks the symbols that live objects have properties for. Gives whether that is news.
+priv fn Heap.mark_names(mut h: Heap) -> bool {
+    let news = false
+    let seen = Vec.filled<bool>(h.shapes.len(), false)
+    for i in 0..h.objs.len() {
+        if h.obj_marks[i] < AGED { continue }
+        let keys: Vec<u32> = []
+        if h.objs[i].flags & F_MORE != 0 && h.dicts[i] is .Some(d) { for (k, _) in d.view().keys { keys.push(k) } } else {
+            let at = h.objs[i].shape
+            while at != NONE && !seen[at.to_u64()] {
+                seen[at.to_u64()] = true
+                keys.push(h.shapes[at.to_u64()].key)
+                at = h.shapes[at.to_u64()].parent
+            }
+        }
+        for k in keys {
+            if k.to_u64() < h.sym_marks.len() && !h.sym_marks[k.to_u64()] {
+                h.sym_marks[k.to_u64()] = true
+                if h.atoms.kinds[k.to_u64()] is .Symbol { news = true }
+            }
+        }
+    }
+    news
+}
+
+/// Registries for finalization that nothing refers to, though things they are to tell of are left: they stay until that is done, as
+/// whoever drops both at once expects to hear. One that holds on to such a thing itself would stay for good: `last_heard` finds those.
+/// Gives where each one is, with what was gone before.
+pub fn Heap.last_call(mut h: Heap, mut m: Marker) -> Vec<(u32, u64, Vec<Value>)> {
+    let out: Vec<(u32, u64, Vec<Value>)> = []
+    for i in 0..m.weak.len() {
+        let o = m.weak[i]
+        if h.objs[o.to_u64()].flags & F_LAST == 0 || !(h.objs[o.to_u64()].kind is .WeakMap) { continue }
+        let t = h.take_table(o)
+        for k in 0..t.keys.len() {
+            if t.keys[k] is .Hole || h.held(t.keys[k]) { continue }
+            let cells = if t.vals[k] is .Obj(c) { h.rest[c.to_u64()].elems.clone() } else { continue }
+            if cells.len() == 0 { continue }
+            let gone: Vec<Value> = []
+            for e in cells {
+                let w = if e is .Obj(c) && h.rest[c.to_u64()].elems.len() != 0 && h.rest[c.to_u64()].elems[0] is .Obj(w) { w } else { continue }
+                let only = h.take_table(w)
+                for v in only.keys { if !(v is .Hole) && !h.held(v) { gone.push(v) } }
+                h.give_table(w, move only)
+            }
+            out.push((o, k, gone))
+        }
+        h.give_table(o, move t)
+    }
+    for (o, k, _) in out {
+        let v = if h.rest[o.to_u64()].table is .Some(b) { b.view().keys[k] } else { continue }
+        h.mark(mut m, v)
+    }
+    out
+}
+
+/// Those that brought back what was gone are not kept another time.
+pub fn Heap.last_heard(mut h: Heap, asked: Vec<(u32, u64, Vec<Value>)>) {
+    for (o, k, gone) in asked {
+        let back = false
+        for v in gone { if h.held(v) { back = true } }
+        if !back { continue }
+        let t = h.take_table(o)
+        t.vals[k] = .Undef
+        h.give_table(o, move t)
+    }
+}
+
+/// Entries whose keys are gone go too.
+pub fn Heap.drop_weak(mut h: Heap, m: Marker) {
+    for o in m.weak {
+        let t = h.take_table(o)
+        for k in 0..t.keys.len() {
+            if t.keys[k] is .Hole || h.held(t.keys[k]) { continue }
+            t.keys[k] = .Hole
+            t.vals[k] = .Undef
+            t.size -= 1
+        }
+        h.pack(mut t, o)
+        let fresh = false
+        for v in t.keys { if v is .Obj(x) && h.obj_marks[x.to_u64()] == AGED { fresh = true } }
+        for v in t.vals { if v is .Obj(x) && h.obj_marks[x.to_u64()] == AGED { fresh = true } }
+        h.give_table(o, move t)
+        if fresh { h.look_later(o) }
+    }
+}
+
+/// From now on what there is stays, see `base`. Right after a full collection.
+pub fn Heap.settle_base(mut h: Heap) {
+    h.base = h.objs.len()
+    h.base_cells = h.cells.len()
+    h.base_texts = h.texts.len()
+    h.base_bigs = h.bigs.len()
+    h.base_live = h.live
+    h.free_at = 0
+    h.free_end = 0
+    h.lists = NONE
+    h.gift = NONE
+    h.gift_to = 0
+    h.runs = []
+    h.free_cells = []
+    h.free_texts = []
+    h.free_bigs = []
+    h.obj_at = h.base
+    h.cell_at = h.base_cells
+    h.passed = 0
+}
+
+/// Nothing is taken to stay any more. Only before a full collection.
+pub fn Heap.forget_base(mut h: Heap) {
+    h.base = 0
+    h.base_cells = 0
+    h.base_texts = 0
+    h.base_bigs = 0
+    h.base_live = 0
+    h.known = []
+    h.known_cells = []
+}
+
+/// Whether what the program began with may still be left alone.
+pub fn Heap.base_will_do(h: Heap) -> bool { h.base != 0 && h.passed < 200000000 }
+
+/// Notes what was changed among the things that stay.
+priv fn Heap.learn_known(mut h: Heap) {
+    let (objs, cells): (Vec<u32>, Vec<u32>) = ([], [])
+    for o in std.mem.take(mut h.grey_objs) {
+        if o.to_u64() >= h.base { objs.push(o) } else if h.obj_marks[o.to_u64()] == TOUCHED {
+            h.known.push(o)
+            h.base_live -= std.num.min(h.base_live, h.obj_size(o.to_u64()))
+        }
+    }
+    for c in std.mem.take(mut h.grey_cells) { if c.to_u64() >= h.base_cells { cells.push(c) } else if h.cell_marks[c.to_u64()] == TOUCHED { h.known_cells.push(c) } }
+    h.grey_objs = move objs
+    h.grey_cells = move cells
+}
+
+/// Marks those anew, for what they refer to now.
+priv fn Heap.mark_known(mut h: Heap, mut m: Marker) {
+    for o in h.known { h.obj_marks[o.to_u64()] = OLD - h.up }
+    for o in h.known { h.mark(mut m, .Obj(o)) }
+    for c in h.known_cells {
+        h.cell_marks[c.to_u64()] = OLD
+        h.mark(mut m, h.cells[c.to_u64()])
+    }
+}
+
+@inline(never)
+priv fn wipe(mut l: Vec<u8>, from: u64) { for i in from..l.len() { l[i] = if l[i] == GONE { GONE } else { 0 } } }
+
+/// Takes back all marks, for a full collection.
+pub fn Heap.unmark(mut h: Heap, mut m: Marker) {
+    h.up = OLD
+    h.aged = []
+    h.aged_size = 0
+    if h.base != 0 { h.learn_known() }
+    h.grey_objs = []
+    h.grey_cells = []
+    h.tally = h.base_live
+    if h.base != 0 {
+        // By itself such a list is gone through many at a time.
+        let marks = std.mem.take(mut h.obj_marks)
+        wipe(mut marks, h.base)
+        h.obj_marks = move marks
+        for i in h.base_texts..h.text_marks.len() { h.text_marks[i] = false }
+        for i in h.base_cells..h.cell_marks.len() { h.cell_marks[i] = 0 }
+        for i in h.base_bigs..h.big_marks.len() { h.big_marks[i] = false }
+        h.mark_known(mut m)
+        return
+    }
+    let marks = std.mem.take(mut h.obj_marks)
+    wipe(mut marks, 0)
+    h.obj_marks = move marks
+    h.text_marks = Vec.filled(h.texts.len(), false)
+    for i in 0..h.cell_marks.len() { h.cell_marks[i] = 0 }
+    for i in 0..h.big_marks.len() { h.big_marks[i] = false }
+}
+
+/// Marks what was changed since the last collection: the start of a small one.
+pub fn Heap.mark_grey(mut h: Heap, mut m: Marker) {
+    // With much alive most of what is new stays, and to look at all of it twice costs more than what could be freed by it.
+    h.up = if h.live < SMALL { AGED } else { OLD }
+    h.tally = h.live - std.num.min(h.live, h.aged_size)
+    h.aged_size = 0
+    // These have to be found once more.
+    for o in h.aged { if h.obj_marks[o.to_u64()] == AGED { h.obj_marks[o.to_u64()] = OLD - h.up } }
+    if h.base != 0 {
+        h.learn_known()
+        for o in h.known { h.tally -= std.num.min(h.tally, h.obj_size(o.to_u64())) }
+        h.mark_known(mut m)
+    }
+    for o in std.mem.take(mut h.grey_objs) {
+        if h.obj_marks[o.to_u64()] != TOUCHED { continue }
+        h.obj_marks[o.to_u64()] = OLD - h.up
+        h.tally -= std.num.min(h.tally, h.obj_size(o.to_u64()))
+        h.mark(mut m, .Obj(o))
+    }
+    for c in std.mem.take(mut h.grey_cells) {
+        if h.cell_marks[c.to_u64()] != TOUCHED { continue }
+        h.cell_marks[c.to_u64()] = 0
+        h.tally -= std.num.min(h.tally, 24)
+        h.mark(mut m, .Cell(c))
+    }
+}
+
+/// Whether an object has more than the lists that `trace_obj` looks at.
+@inline
+priv fn Heap.solid(h: Heap, i: u64) -> bool { h.objs[i].flags & F_KEPT != 0 || h.objs[i].kind is .Buffer | .Map | .Set | .WeakMap | .WeakSet || h.objs[i].flags & F_MORE != 0 }
+
+/// Frees a string that was not marked.
+@inline
+priv fn Heap.sweep_text(mut h: Heap, i: u64) {
+    if h.text_marks[i] { return }
+    if h.text_kinds[i] != 0 {
+        h.text_kinds[i] = 0
+        h.texts[i] = Text { ascii: "", wide: [], is_wide: false, left: NONE, right: NONE, len: 0, atom: NONE, gap_too: false, gap: 0, gaps: 0 }
+        h.free_texts.push(i.to_u32())
+    }
+}
+
+/// Clears away an object that is to go at once.
+priv fn Heap.sweep_obj(mut h: Heap, i: u64) {
+    if h.objs[i].kind is .Free { return }
+    if h.objs[i].kind is .Buffer {
+        let b = h.objs[i].a.to_u64()
+        h.buffers[b] = []
+        if h.far[b] != 0 {
+            h.lost.push(h.far[b])
+            h.far[b] = 0
+        }
+        h.free_buffers.push(h.objs[i].a)
+    }
+    if h.objs[i].flags & F_KEPT != 0 { h.obj_marks[i] = GONE }
+    h.clear(i)
+}
+
+/// Frees whatever was not marked: of all there is, or of what is younger than the last collection. The marks stay.
+pub fn Heap.sweep(mut h: Heap, mut m: Marker, full: bool) {
+    let low = h.obj_low
+    for o in std.mem.take(mut h.aged) {
+        if h.obj_marks[o.to_u64()] >= AGED { continue }
+        h.obj_marks[o.to_u64()] = 0
+        low = std.num.min(low, o.to_u64())
+    }
+    if !full { for o in std.mem.take(mut m.objs) { if h.obj_marks[o.to_u64()] == AGED { h.aged.push(o) } } }
+    let named = std.mem.take(mut h.named)
+    for a in if full { h.atom_text } else { named } {
+        if a != NONE && !h.text_marks[a.to_u64()] {
+            h.text_marks[a.to_u64()] = true
+            h.tally += h.text_size(a.to_u64())
+        }
+    }
+    let watched = std.mem.take(mut h.watched)
+    for (s, n) in watched { if h.text_marks[s.to_u64()] { h.watched.push((s, n)) } else { h.ended.push(n) } }
+    let (texts, bigs) = (std.mem.take(mut h.young_texts), std.mem.take(mut h.young_bigs))
+    if full {
+        h.free_bigs.clear()
+        for i in h.base_texts..h.texts.len() { if !h.text_marks[i] { h.sweep_text(i) } }
+        for i in h.base_bigs..h.bigs.len() { if !h.big_marks[i] { h.free_bigs.push(i.to_u32()) } }
+    } else {
+        for id in texts {
+            let i = id.to_u64()
+            if h.text_marks[i] { continue }
+            if h.text_kinds[i] == 1 {
+                // The place need not even be looked at.
+                h.text_kinds[i] = 0
+                h.free_texts.push(id)
+            } else { h.sweep_text(i) }
+        }
+        for i in bigs { if !h.big_marks[i.to_u64()] { h.free_bigs.push(i) } }
+    }
+    if full { h.heavy.append_copy(std.mem.take(mut h.heavy_old)) }
+    for o in std.mem.take(mut h.heavy) {
+        let mark = h.obj_marks[o.to_u64()]
+        if mark == 0 { h.sweep_obj(o.to_u64()) } else if mark == AGED { h.heavy.push(o) } else if !full || h.solid(o.to_u64()) { h.heavy_old.push(o) }
+    }
+    for o in std.mem.take(mut h.heavier) { if h.obj_marks[o.to_u64()] == AGED { h.heavy.push(o) } else { h.heavy_old.push(o) } }
+    let going: Vec<u32> = []
+    for o in h.iters { if h.obj_marks[o.to_u64()] != 0 && h.objs[o.to_u64()].kind is .MapIter { going.push(o) } }
+    // Few objects for so much memory: some of it is in them, and should not have to wait until the place is wanted.
+    if h.debt / (h.obj_at + 1) > 512 { for i in (if full || low == ALL { h.base } else { low })..h.obj_at { if h.obj_marks[i] == 0 { h.clear(i) } } }
+    h.free_at = 0
+    h.free_end = 0
+    h.lists = NONE
+    h.gift = NONE
+    h.gift_to = 0
+    h.runs.clear()
+    h.free_cells.clear()
+    if full {
+        h.obj_at = h.base
+        h.cell_at = h.base_cells
+    } else {
+        h.obj_at = std.num.min(h.obj_at, low)
+        h.cell_at = std.num.min(h.cell_at, h.cell_low)
+    }
+    texts.truncate(0)
+    h.young_texts = move texts
+    h.obj_low = ALL
+    h.cell_low = ALL
+    for o in h.known { h.obj_marks[o.to_u64()] = TOUCHED }
+    for c in h.known_cells { h.cell_marks[c.to_u64()] = TOUCHED }
+    h.passed += h.debt
+    let live = h.tally
+    let (old, was) = (live - std.num.min(live, h.aged_size), h.old_live)
+    h.old_live = old
+    h.iters = move going
+    h.collections += 1
+    h.churn = if full { 0 } else { h.churn + h.debt }
+    if full { if h.wary != 0 { h.wary -= 1 } } else if live < SMALL && old > was + h.debt / 8 {
+        // What it kept will mostly be dead soon, but now counts as old.
+        h.burnt = std.num.min(h.burnt * 2 + 2, 64)
+        h.wary = h.burnt
+    } else if h.burnt != 0 && old <= was + h.debt / 64 { h.burnt -= 1 }
+    if h.pace < LEAST { h.pace = YOUNG }
+    if h.debt >= LEAST / 2 {
+        // What dies at once is best made again and again in the same few places; to look at what lives costs more.
+        // Once is not enough: a program that is starting keeps much of what it makes, and memory once used stays taken.
+        h.crowded = if h.aged_size > h.debt / 16 { std.num.min(h.crowded + 1, CROWDED) } else { 0 }
+        if h.crowded == CROWDED { h.pace = std.num.min(h.pace * 2, YOUNG * 4) } else if (h.crowded != 0 || live > LEAST / 4) && h.pace < YOUNG { h.pace = YOUNG } else if h.aged_size < h.debt / 64 && (h.pace > YOUNG || live < LEAST / 4) {
+            h.pace = std.num.max(h.pace / 2, LEAST)
+        }
+    }
+    h.debt = 0
+    h.live = live
+    if full { h.settled = live }
+    h.limit = if live < SMALL { std.num.max(h.pace, std.num.min(std.num.min(live, h.settled), h.pace * 3)) } else { std.num.max(NURSERY, std.num.min(live / 2, NURSERY * 8)) }
+}
+
+/// After how many collections like that there is more time between them.
+const CROWDED: u32 = 3
+
+/// How much is allocated between two collections.
+const YOUNG: u64 = 8000000
+
+/// The same while next to nothing of it lives on: then all of it has room in the processor's second cache.
+const LEAST: u64 = 2000000
+
+/// The same in a large heap, where only what is new is looked at.
+const NURSERY: u64 = 4000000
+
+/// With less than this alive a full look costs about as much as a small one, and it finds more: registers that were not cleared
+/// can keep things until they count as old.
+const SMALL: u64 = 32000000
+
+/// Less than this is looked through at once.
+const TINY: u64 = 2000000
+
+/// Whether a small collection will do. Not in a tiny heap, nor when much more has become old than there was, or when lists that are old may have grown.
+pub fn Heap.small_will_do(h: Heap) -> bool {
+    h.collections != 0 && h.wary == 0 && h.settled >= TINY && h.live < h.settled + std.num.max(h.settled, YOUNG) && h.churn < std.num.max(h.settled * 16, 1600000000)
+}
+
+/// Frees the layouts that no marked object has. Gives which are in use, or nothing when it was not worth the look.
+pub fn Heap.prune_shapes(mut h: Heap) -> Vec<bool> {
+    if h.shapes.len() - h.free_shapes.len() < h.kept_shapes + std.num.max(4000, h.kept_shapes / 4) { return [] }
+    h.ways = Map.new()
+    let used = Vec.filled<bool>(h.shapes.len(), false)
+    used[0] = true
+    used[ODD_SHAPE.to_u64()] = true
+    for s in h.pinned {
+        let at = s
+        while at != NONE && !used[at.to_u64()] {
+            used[at.to_u64()] = true
+            at = h.shapes[at.to_u64()].parent
+        }
+    }
+    for i in 0..h.objs.len() {
+        if h.obj_marks[i] == 0 { continue }
+        // The names of a loop over objects of a layout, see `for_in`.
+        let listed = if h.objs[i].kind is .Array && h.rest[i].num.to_bits() != 0 && h.rest[i].num.to_bits() <= h.shapes.len() { h.rest[i].num.to_bits().to_u32() - 1 } else { NONE }
+        for s in [h.objs[i].shape, h.roots[i], listed] {
+            let at = s
+            while at != NONE && !used[at.to_u64()] {
+                used[at.to_u64()] = true
+                at = h.shapes[at.to_u64()].parent
+            }
+        }
+    }
+    h.free_shapes = []
+    let kept: u64 = 0
+    for i in 0..used.len() {
+        if !used[i] {
+            h.shapes[i] = new_shape(NONE)
+            h.free_shapes.push(i.to_u32())
+            continue
+        }
+        kept += 1
+        let gone = false
+        for (_, _, to) in h.shapes[i].next { if !used[to.to_u64()] { gone = true } }
+        if !gone { continue }
+        let next: Vec<(u32, u8, u32)> = []
+        for (k, f, to) in h.shapes[i].next { if used[to.to_u64()] { next.push((k, f, to)) } }
+        h.shapes[i].next = move next
+    }
+    h.kept_shapes = kept
+    used
+}

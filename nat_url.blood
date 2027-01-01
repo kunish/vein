@@ -1,0 +1,87 @@
+/// Addresses as most are: nothing in them has to change, so there is only to find where the parts are.
+namespace vein
+
+/// The parts of an address: up to where each goes, and what the port is.
+@derive(Copy)
+struct UrlParts { name: u64, host: u64, port: u32, path: u64, query: u32, hash: u32, kind: u32, bare: bool }
+
+/// None for whatever is not plainly right as it is.
+fn url_parts(b: str) -> Option<UrlParts> {
+    let (name, port, kind): (u64, u32, u32) = match b {
+        _ if b.starts_with("https://") => (6, 443, 2)
+        _ if b.starts_with("http://") => (5, 80, 0)
+        _ if b.starts_with("wss://") => (4, 443, 5)
+        _ if b.starts_with("ws://") => (3, 80, 3)
+        _ if b.starts_with("ftp://") => (4, 21, 4)
+        _ => return .None
+    }
+    let (n, i) = (b.len(), name + 2)
+    let (from, label) = (i, i)
+    while i < n {
+        let c = b.byte(i)
+        if c == '.' {
+            if label == i { return .None }
+            label = i + 1
+        } else if c == '-' {
+            // Names in other letters begin with xn--.
+            if i + 1 < n && b.byte(i + 1) == '-' { return .None }
+        } else if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { break }
+        i += 1
+    }
+    // A name that ends in a number is four numbers.
+    if i == from || i == label || b.byte(label) >= '0' && b.byte(label) <= '9' { return .None }
+    let u = UrlParts { name, host: i, port: NONE, path: i, query: NONE, hash: NONE, kind, bare: false }
+    if i < n && b.byte(i) == ':' {
+        let (at, v) = (i + 1, 0u32)
+        i = at
+        while i < n && b.byte(i) >= '0' && b.byte(i) <= '9' && i < at + 5 {
+            v = v * 10 + (b.byte(i) - '0').to_u32()
+            i += 1
+        }
+        if i == at || b.byte(at) == '0' || v > 65535 || v == port { return .None }
+        u.port = v
+        u.path = i
+    }
+    if i == n {
+        u.bare = true
+        return .Some(u)
+    }
+    if b.byte(i) != '/' { return .None }
+    // What stands for itself differs from part to part.
+    let part = 0u32
+    while i < n {
+        let c = b.byte(i)
+        if c <= 0x20 || c >= 0x7f || c == '"' || c == '<' || c == '>' { return .None }
+        if part == 0 {
+            if c == '/' && i + 1 < n && b.byte(i + 1) == '.' || c == '\\' || c == '`' || c == '{' || c == '}' { return .None }
+            // Dots may be written so.
+            if c == '%' && i + 1 < n && b.byte(i + 1) == '2' { return .None }
+        } else if part == 1 && c == '\'' || part == 2 && c == '`' { return .None }
+        if part == 0 && c == '?' {
+            part = 1
+            u.query = i.to_u32()
+        } else if part != 2 && c == '#' {
+            part = 2
+            u.hash = i.to_u32()
+        }
+        i += 1
+    }
+    .Some(u)
+}
+
+/// `%easyUrl(text, places)`: the address `text` is, when it is one that stays as it is, or undefined. `places` gets where its parts are.
+fn n_X_easyUrl(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let s = if vm.arg(a, 0) is .Str(s) { s } else { return .Undef }
+    if vm.h.str_len(s) > 4096 { return .Undef }
+    vm.h.flat(s)
+    if vm.h.texts[s.to_u64()].is_wide { return .Undef }
+    let u = url_parts(vm.h.texts[s.to_u64()].ascii) ?? return .Undef
+    if vm.arg(a, 1) is .Obj(o) {
+        let start = u.name.to_f64() + 2.0
+        let list = [u.name.to_f64(), start, start, u.host.to_f64(), u.port.to_f64(), u.path.to_f64(), u.query.to_f64(), u.hash.to_f64(), u.kind.to_f64()]
+        for k in 0..list.len() { vm.typed_set(mut p, o, k, .Num(list[k]))? }
+    }
+    if !u.bare { return .Str(s) }
+    let slash = vm.h.str("/")
+    .Str(vm.concat(mut p, s, slash)?)
+}

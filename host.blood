@@ -1,0 +1,54 @@
+/// The outside world as the runtime sees it, so the same machine runs on a system or in a page.
+namespace vein
+
+pub struct HostError { pub code: str, pub msg: str }
+
+@derive(Copy)
+pub struct Info { pub dir: bool, pub link: bool, pub size: f64, pub mtime: f64 }
+
+pub service Host {
+    fn write(err: bool, bytes: [u8]);
+    /// Milliseconds since 1970, and nanoseconds from some fixed point.
+    fn wall() -> f64;
+    fn clock() -> u64;
+    /// Minutes east of UTC at a time.
+    fn zone(ms: f64) -> f64;
+    fn sleep(ms: f64);
+    fn real(path: str) -> str fails { HostError };
+    fn read(path: str) -> Vec<u8> fails { HostError };
+    fn save(path: str, bytes: [u8], more: bool) fails { HostError };
+    fn stat(path: str) -> Info fails { HostError };
+    /// Names in a directory, and whether each is one itself.
+    fn list(path: str) -> Vec<(str, bool)> fails { HostError };
+    fn mkdir(path: str, parents: bool) fails { HostError };
+    fn remove(path: str, all: bool) fails { HostError };
+    fn rename(from: str, to: str) fails { HostError };
+    fn cwd() -> str;
+    fn env() -> Vec<(str, str)>;
+    fn pid() -> u32;
+    /// The address of a C function, 0 when there is none. Without a library, one already loaded is searched.
+    fn symbol(lib: str, name: str) -> u64;
+    /// Calls the C function at an address with whole numbers and addresses. Also gives `errno`.
+    fn ccall(at: u64, a: [u64]) -> (u64, i32);
+    fn address(b: [u8]) -> u64;
+    /// Memory by its address: 1, 2, 4 or 8 bytes as one access when they are aligned, and runs of bytes.
+    fn peek(at: u64, size: u32) -> u64;
+    fn poke(at: u64, size: u32, v: u64);
+    fn fetch(at: u64, n: u64) -> Vec<u8>;
+    /// Copies from one place to another, which may overlap.
+    fn shift(to: u64, from: u64, n: u64);
+    fn put(at: u64, b: [u8]);
+    /// The C function a new thread starts with, 0 where there are none.
+    fn entry() -> u64;
+    /// Puts WebAssembly instructions where they stay, and runs such: see `wasm_run`.
+    fn code(ins: Vec<WIns>) -> u64;
+    fn wasm(state: u64) -> u32;
+    /// Runs machine code, which knows the whole machine by where this part of it is.
+    fn jit(at: u64, mut j: Jit, x: u64) -> u64;
+    /// The same, which gets to know where the program is, too.
+    fn go(at: u64, mut j: Jit, x: u64, mut m: Mark) -> u64;
+    /// Where that part of the machine is.
+    fn place(mut j: Jit) -> u64;
+    /// The program's own malloc, free, realloc, calloc and posix_memalign, see `image.blood`; none where there is no image.
+    fn allocators() -> Vec<u64>;
+}

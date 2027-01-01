@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>vein 演练场</title>
+<meta name="claude:search" content="A playground for vein, a TypeScript runtime written in Blood and compiled to WebAssembly. Type TypeScript on the left, press Run, and read the program's output on the right; eight examples cover types, the event loop, generators, regex and errors. White editor beside a deep oxblood output pane, in Chinese, with test and speed results below. Similar to the TypeScript Playground or a REPL.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1b0a0e);--ink:light-dark(#241014,#f6e6e6);--soft:light-dark(#76585d,#c4a2a6);--line:light-dark(#ead9da,#46202a);--red:light-dark(#b3122a,#ff7384);--deep:#4a0b18;--on:#ffeceb;--key:light-dark(#a01026,#ff8593);--str:light-dark(#0b6259,#7ed6c4);--num:light-dark(#8a4b00,#ffc27a);--com:light-dark(#80686b,#a98287);--mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 "Hanken Grotesk","PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;overflow-x:clip}
+header,.band{padding-inline:max(3vw,16px)}
+header{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;padding-block:14px}
+h1{font-size:34px;line-height:1.05;margin:0;font-weight:700}
+header p{margin:0;color:var(--soft);flex:1 1 260px}
+button,select{font:inherit;font-weight:500;min-height:44px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink);padding:0 14px;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+#run{background:var(--deep);border-color:var(--deep);color:var(--on);padding:0 22px}
+:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+.desk{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);height:max(460px,72vh);border-top:1px solid var(--line)}
+.edit{position:relative;overflow:hidden}
+.edit pre,.edit textarea{position:absolute;inset:0;margin:0;padding:18px max(3vw,16px);font:15px/1.6 var(--mono);white-space:pre;tab-size:2;border:0;overflow:auto}
+.edit pre{overflow:hidden;pointer-events:none}
+.edit textarea{width:100%;height:100%;resize:none;background:transparent;color:transparent;caret-color:var(--ink);font-size:16px}
+.edit pre{font-size:16px}.edit textarea:focus-visible{outline-offset:-3px}
+.edit b{font-weight:400;color:var(--key)}.edit i{font-style:normal;color:var(--str)}.edit u{text-decoration:none;color:var(--num)}.edit s{text-decoration:none;color:var(--com)}
+.out{background:var(--deep);color:var(--on);display:flex;flex-direction:column}
+#out{flex:1;margin:0;padding:18px 20px;overflow:auto;font:15px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+#out .err{color:#ffb3a6}#out .note{color:#d99da3}
+#state{padding:10px 20px;border-top:1px solid #702233;font-size:14px;color:#f3c3c4;font-variant-numeric:tabular-nums}
+h2{font-size:26px;line-height:1.2;margin:0 0 6px}
+.band{padding-block:clamp(32px,5vw,60px)}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:40px clamp(28px,5vw,72px);max-width:1240px;margin-inline:auto}
+.two p{margin:0 0 18px;color:var(--soft);max-width:60ch}
+.bar{display:grid;grid-template-columns:7.5em minmax(0,1fr) 6.5em;gap:12px;align-items:center;margin-block:9px;font-variant-numeric:tabular-nums}
+.bar span:last-child{text-align:end;font-weight:500}
+.bar div{height:16px;background:var(--line)}.bar div div{background:var(--red)}
+.bar.dim div div{background:var(--soft)}
+.gaps{background:light-dark(#f8e7e6,#2b1017)}
+.gaps ul{margin:0;padding-inline-start:1.2em}.gaps li{margin-block:6px}
+code{font:.92em var(--mono);overflow-wrap:anywhere}
+@media(max-width:640px){.desk{grid-template-columns:minmax(0,1fr);height:auto}.edit{height:52vh}.out{min-height:38vh}header p{flex-basis:100%}}
+</style>
+</head>
+<body>
+<header>
+<h1>vein</h1>
+<p>用 Blood 写的 TypeScript 运行时，整个跑在这个页面里</p>
+<select id="pick" aria-label="示例"></select>
+<button id="run" disabled>运行</button>
+<button id="stop" disabled>停止</button>
+</header>
+<main>
+<section class="desk">
+<div class="edit"><pre id="paint" aria-hidden="true"></pre><textarea id="code" aria-label="TypeScript 代码" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea></div>
+<div class="out"><pre id="out" aria-live="polite"></pre><div id="state">正在加载运行时</div></div>
+</section>
+<section class="band"><div class="two">
+<div><h2>和标准比</h2><p>test262 中实际运行的 37,995 条用例的通过率。另有 1 万条没有运行：依赖宽松模式或 <code>eval</code> 的，以及还没实现的特性，其中 <code>Temporal</code> 占近一半。</p><div id="spec"></div></div>
+<div><h2>和 Node 比</h2><p>原生版本跑完七个小程序的总耗时，各取三次最快，含启动。这些程序很短，vein 省下的多半是启动时间，而且它的编译参数就是照着它们调的。换成另外 46 个程序、不算启动，它的耗时居中是 Node 的 1.4 倍左右。这个网页里的版本只解释执行，会更慢。</p><div id="speed"></div></div>
+</div></section>
+<section class="band gaps"><div class="two">
+<div><h2>还不支持</h2><ul><li>宽松模式、<code>eval</code>、<code>new Function</code></li><li>装饰器、<code>export =</code>、<code>import x = require()</code></li><li><code>fetch</code>、<code>http</code>、<code>node:crypto</code>、<code>Temporal</code>、<code>SharedArrayBuffer</code></li><li>只去掉类型，不做类型检查</li></ul></div>
+<div><h2>在这个页面里</h2><ul><li>时钟是虚拟的：定时器按正确顺序触发，但不会真的等待</li><li>文件系统在内存里，每次运行都是全新的</li><li>Ctrl 或 ⌘ 加回车运行；按 Esc 后 Tab 可以离开编辑区</li></ul></div>
+</div></section>
+</main>
+<script>
+{
+const $ = (id) => document.getElementById(id), code = $('code'), paint = $('paint'), out = $('out'), state = $('state')
+const SAMPLES = {
+'类型、枚举与类': `interface Shape { area(): number }
+
+enum Unit { cm = 'cm', m = 'm' }
+
+class Circle implements Shape {
+  constructor(readonly r: number, private unit = Unit.cm) {}
+  area(): number { return Math.PI * this.r ** 2 }
+  get label() { return \`半径 \${this.r}\${this.unit}\` }
+}
+
+const largest = <T extends Shape>(all: T[]): T =>
+  all.reduce((a, b) => (a.area() > b.area() ? a : b))
+
+const circles = [1, 3, 2].map((r) => new Circle(r))
+console.log(largest(circles).label, largest(circles).area().toFixed(3))
+console.log({ circles, units: new Map(Object.entries(Unit)) })
+`,
+'事件循环': `const wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms))
+
+setTimeout(() => console.log('4. 定时器'), 0)
+queueMicrotask(() => console.log('2. 微任务'))
+process.nextTick(() => console.log('3. nextTick'))
+console.log('1. 同步代码')
+
+await wait(10)
+const start = Date.now()
+const sizes = await Promise.all([300, 100, 200].map(async (ms) => {
+  await wait(ms)
+  console.log('  等完', ms)
+  return ms
+}))
+console.log('5. 全部完成', sizes, Date.now() - start, 'ms')
+`,
+'生成器与迭代': `function* primes() {
+  const seen: number[] = []
+  for (let n = 2; ; n++) {
+    if (seen.some((p) => n % p === 0)) continue
+    seen.push(n)
+    yield n
+  }
+}
+
+console.log([...primes().filter((p) => p % 4 === 1).take(10)])
+
+const byLength = Object.groupBy(['红', '黄色', '蓝', '深绿色'], (w) => w.length)
+console.log(byLength)
+`,
+'正则与 Unicode': `const log = '2026-12-26 错误: 磁盘已满\\n2026-12-27 正常: 恢复'
+for (const m of log.matchAll(/(?<day>\\d+-\\d+-\\d+) (?<kind>\\p{Script=Han}+)/gu)) {
+  console.log(m.groups!.kind, '发生在', m.groups!.day)
+}
+
+console.log('👩‍🚀'.length, [...'👩‍🚀'].length, 'Straße'.toUpperCase())
+console.log('e\\u0301'.normalize('NFC') === 'é', 'ΟΔΟΣ'.toLowerCase())
+`,
+'代理与反射': `const watch = <T extends object>(target: T, seen: string[]): T =>
+  new Proxy(target, {
+    get: (t, key, self) => (seen.push('读 ' + String(key)), Reflect.get(t, key, self)),
+    set: (t, key, value, self) => (seen.push('写 ' + String(key)), Reflect.set(t, key, value, self)),
+  })
+
+const seen: string[] = []
+const user = watch({ name: '小林', visits: 1 }, seen)
+user.visits += 1
+console.log(user.name, user.visits)
+console.log(seen.join('，'))
+`,
+'错误与调用栈': `function parse(text: string) {
+  try {
+    return JSON.parse(text)
+  } catch (cause) {
+    throw new Error('配置无法读取', { cause })
+  }
+}
+
+try {
+  parse('{ "port": 80, }')
+} catch (e) {
+  console.log((e as Error).message, '←', String((e as Error).cause))
+}
+
+parse('[1, 2')   // 没人接住：打印调用栈，退出码为 1
+`,
+'大整数与资源': `const factorial = (n: bigint): bigint => (n < 2n ? 1n : n * factorial(n - 1n))
+console.log(factorial(40n))
+
+class Lock {
+  constructor(private name: string) { console.log('打开', name) }
+  [Symbol.dispose]() { console.log('关闭', this.name) }
+}
+{
+  using a = new Lock('a')
+  using b = new Lock('b')
+  console.log('使用中')
+}
+`,
+'算一会儿': `// 八皇后推广到 9×9，数一数有多少种摆法
+const N = 9
+let count = 0
+const place = (row: number, cols: number, left: number, right: number): void => {
+  if (row === N) { count++; return }
+  let free = ((1 << N) - 1) & ~(cols | left | right)
+  while (free) {
+    const bit = free & -free
+    free ^= bit
+    place(row + 1, cols | bit, (left | bit) << 1, (right | bit) >> 1)
+  }
+}
+place(0, 0, 0, 0)
+console.log(N + ' 皇后:', count, '种摆法')
+`}
+$('pick').innerHTML = Object.keys(SAMPLES).map((k) => `<option>${k}</option>`).join('')
+const bars = (id, rows, max) => $(id).innerHTML = rows.map(([name, v, text, dim]) => `<div class="bar${dim ? ' dim' : ''}"><span>${name}</span><div><div style="width:${v / max * 100}%"></div></div><span>${text}</span></div>`).join('')
+bars('spec', [['语言部分', 97.9, '97.9%'], ['内置对象', 96.4, '96.4%']], 100)
+bars('speed', [['vein', 216, '216 ms'], ['Node 关 JIT', 773, '773 ms', 1], ['Node', 306, '306 ms', 1]], 773)
+
+const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c])
+const TOKEN = /(\/\/.*|\/\*[^]*?\*\/)|(`(?:\\[^]|[^`\\])*`|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*")|\b(\d[\d_.]*n?)\b|\b(abstract|as|async|await|break|case|catch|class|const|continue|default|delete|do|else|enum|export|extends|finally|for|from|function|get|if|implements|import|in|instanceof|interface|let|new|null|of|private|readonly|return|satisfies|set|static|switch|this|throw|true|false|try|type|typeof|undefined|using|var|void|while|yield)\b/g
+const draw = () => {
+  let html = '', at = 0; const s = code.value
+  for (const m of s.matchAll(TOKEN)) { const t = m[1] ? 's' : m[2] ? 'i' : m[3] ? 'u' : 'b'; html += esc(s.slice(at, m.index)) + `<${t}>${esc(m[0])}</${t}>`; at = m.index + m[0].length }
+  paint.innerHTML = html + esc(s.slice(at)) + '\n '
+  slide()
+}
+const slide = () => { paint.scrollTop = code.scrollTop; paint.scrollLeft = code.scrollLeft }
+
+// One program per instance: nothing is left over for the next one.
+const runner = `const run = async ({ module, src, wall, zone }) => {
+  const e = (await WebAssembly.instantiate(module, {})).exports; e.__wasm_call_ctors?.()
+  const text = new TextEncoder().encode(src), cap = 1 << 21, p = e.blood_alloc(text.length + 1, 16) >>> 0, o = e.blood_alloc(cap, 16) >>> 0
+  new Uint8Array(e.memory.buffer).set(text, p)
+  const start = performance.now()
+  try { const n = e.vein_run(p, text.length, wall, zone, o, cap) >>> 0; return { ms: performance.now() - start, cut: n > cap, bytes: new Uint8Array(e.memory.buffer).slice(o, o + Math.min(n, cap)) } }
+  catch (err) { return { ms: performance.now() - start, broke: String(err) } }
+}`
+let module, worker, busy = false
+const piece = (text, kind) => { const s = document.createElement('span'); if (kind) s.className = kind; s.textContent = text; out.append(s) }
+const show = (r) => {
+  busy = false; $('run').disabled = false; $('stop').disabled = true
+  let status = ''
+  if (r.broke) { piece('运行时撑不住了：' + r.broke + '\n', 'err'); status = '异常中止' }
+  else {
+    let from = 0; const read = new TextDecoder()
+    for (let i = 0; i < r.bytes.length; i++) if (r.bytes[i] === 0) { const kind = r.bytes[from], text = read.decode(r.bytes.subarray(from + 1, i)); if (kind === 3) status = '退出码 ' + text; else piece(text, kind === 2 ? 'err' : ''); from = i + 1 }
+    if (r.cut) { piece('\n输出超过 2 MB，后面的没有显示\n', 'note'); status = '已结束' }
+    if (!out.textContent) piece('程序没有输出', 'note')
+  }
+  state.textContent = `${status}，用时 ${r.ms < 10 ? r.ms.toFixed(1) : Math.round(r.ms)} ms`
+}
+const start = () => {
+  if (!module || busy) return
+  busy = true; out.textContent = ''; state.textContent = '运行中'; $('run').disabled = true
+  const job = { module, src: code.value, wall: Date.now(), zone: -new Date().getTimezoneOffset() }
+  try {
+    worker ??= Object.assign(new Worker(URL.createObjectURL(new Blob([runner + '\nonmessage = async (m) => postMessage(await run(m.data))'], { type: 'text/javascript' }))), { onmessage: (m) => show(m.data), onerror: (e) => { worker = null; show({ ms: 0, broke: e.message || '后台线程无法启动' }) } })
+    worker.postMessage(job); $('stop').disabled = false
+  } catch { setTimeout(() => new Function(runner + ';return run')()(job).then(show), 20) }
+}
+const stop = () => { worker?.terminate(); worker = null; busy = false; $('run').disabled = false; $('stop').disabled = true; state.textContent = '已停止' }
+
+$('run').addEventListener('click', start); $('stop').addEventListener('click', stop)
+$('pick').addEventListener('change', () => { code.value = SAMPLES[$('pick').value]; code.scrollTop = 0; draw(); if (busy) stop(); start() })
+code.addEventListener('input', draw); code.addEventListener('scroll', slide)
+let leave = false
+code.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); start() }
+  else if (e.key === 'Escape') leave = true
+  else if (e.key === 'Tab' && !leave && !e.shiftKey) { e.preventDefault(); document.execCommand('insertText', false, '  ') }
+  else leave = false
+})
+addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.defaultPrevented) start() })
+
+const boot = (kept) => {
+  if (kept?.pick in SAMPLES) $('pick').value = kept.pick
+  code.value = typeof kept?.code === 'string' ? kept.code : SAMPLES[$('pick').value]; draw()
+}
+const hot = window.claude?.hot
+hot?.snapshot?.(() => ({ code: code.value, pick: $('pick').value }))
+if (hot?.ready) hot.ready(boot); else boot(hot?.data)
+
+const load = async () => {
+  const total = 1354736, res = await fetch('vein.txt'); if (!res.ok) throw new Error('HTTP ' + res.status)
+  const parts = [], reader = res.body.getReader(); let got = 0
+  for (let r; !(r = await reader.read()).done;) { parts.push(r.value); got += r.value.length; state.textContent = `正在加载运行时 ${Math.min(100, Math.round(got / total * 100))}%` }
+  const packed = Uint8Array.from(atob(await new Blob(parts).text()), (c) => c.charCodeAt(0))
+  module = await WebAssembly.compile(await new Response(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer())
+  $('run').disabled = false; start()
+}
+load().catch((e) => { state.textContent = '运行时加载失败：' + e.message })
+}
+</script>
+</body>
+</html>

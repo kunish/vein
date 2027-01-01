@@ -1,0 +1,133 @@
+/// A world held in memory, for tests and for the browser. Its clock only moves when a program waits, so
+/// timers run in the right order without anyone waiting for them.
+namespace vein
+
+pub struct World { pub files: Map<str, Vec<u8>>, pub out: Vec<u8>, pub ahead: f64, pub wall: f64, pub zone: f64 }
+
+pub struct Stage { state: std.sync.Shared<std.sync.Mutex<World>> }
+
+pub fn stage(files: Vec<(str, str)>, wall: f64, zone: f64) -> Stage {
+    let w = World { files: Map.new(), out: [], ahead: 0.0, wall, zone }
+    for (name, text) in files { w.files.put(name.clone(), std.bytes.of_str(text)) }
+    Stage { state: std.sync.Shared.new_mutex(move w) }
+}
+
+/// What the program wrote. Each piece starts with 1 for standard output or 2 for errors, and ends with 0.
+pub fn finish(move s: Stage) -> Vec<u8> {
+    let Stage { state } = move s
+    let out: Vec<u8> = []
+    std.sync.Shared.with_mutex<World, ()>(state) { mut w => { out = std.mem.replace(mut w.out, []) } }
+    std.sync.Shared.release_mutex<World>(move state)
+    out
+}
+
+fn missing() -> HostError { HostError { code: "ENOENT", msg: "no such file or directory" } }
+
+fn within(dir: str, path: str) -> bool {
+    let d = if dir.ends_with("/") { dir } else { "$dir/" }
+    path.starts_with(d) && path.len() > d.len()
+}
+
+fn stat_in(s: Stage, path: str) -> Info fails { HostError } {
+    let found: Option<Info> = .None
+    std.sync.Shared.with_mutex<World, ()>(s.state) { mut w => {
+        if w.files.lookup(path) is .Some(b) { found = .Some(Info { dir: false, link: false, size: b.len().to_f64(), mtime: w.wall }) } else {
+            for name in w.files.keys() { if path == "/" || within(path, name) { found = .Some(Info { dir: true, link: false, size: 0.0, mtime: w.wall }) } }
+        }
+    } }
+    found ?? fail missing()
+}
+
+pub layer Host.Stage(s: Stage): Host {
+    fn write(err: bool, bytes: [u8]) {
+        let copy = bytes.to_vec()
+        std.sync.Shared.with_mutex<World, ()>(s.state) { mut w => {
+            w.out.push(if err { 2 } else { 1 })
+            for b in copy { if b != 0 { w.out.push(b) } }
+            w.out.push(0)
+        } }
+    }
+    fn wall() -> f64 {
+        let t = 0.0
+        std.sync.Shared.with_mutex<World, ()>(s.state) { mut w => { t = std.f64.floor(w.wall + w.ahead) } }
+        t
+    }
+    fn clock() -> u64 {
+        let t = 0.0
+        std.sync.Shared.with_mutex<World, ()>(s.state) { mut w => { t = w.ahead } }
+        (t * 1000000.0).to_u64() + 1
+    }
+    fn zone(_ms: f64) -> f64 {
+        let t = 0.0
+        std.sync.Shared.with_mutex<World, ()>(s.state) { mut w => { t = w.zone } }
+        t
+    }
+    fn sleep(ms: f64) { std.sync.Shared.with_mutex<World, ()>(s.state) { mut w => { w.ahead += std.f64.max(ms, 0.0) } } }
+    fn real(path: str) -> str fails { HostError } {
+        let _ = stat_in(s, path)?
+        path.clone()
+    }
+    fn read(path: str) -> Vec<u8> fails { HostError } {
+        let found: Option<Vec<u8>> = .None
+        std.sync.Shared.with_mutex<World, ()>(s.state) { mut w => { if w.files.lookup(path) is .Some(b) { found = .Some(b.clone()) } } }
+        match move found {
+            .Some(b) => b
+            .None => fail missing()
+        }
+    }
+    fn save(path: str, bytes: [u8], more: bool) fails { HostError } {
+        let copy = bytes.to_vec()
+        std.sync.Shared.with_mutex<World, ()>(s.state) { mut w => {
+            let all: Vec<u8> = if more { w.files.lookup(path) ?? [] } else { [] }
+            for b in copy { all.push(b) }
+            let _ = w.files.put(path.clone(), move all)
+        } }
+    }
+    fn stat(path: str) -> Info fails { HostError } { stat_in(s, path)? }
+    fn list(path: str) -> Vec<(str, bool)> fails { HostError } {
+        let names: Vec<(str, bool)> = []
+        std.sync.Shared.with_mutex<World, ()>(s.state) { mut w => {
+            for name in w.files.keys() {
+                if within(path, name) {
+                    let rest = name[(if path.ends_with("/") { path.len() } else { path.len() + 1 })..]
+                    let cut = rest.find("/") ?? rest.len()
+                    let one = (rest[0..cut].clone(), cut < rest.len())
+                    if !names.contains(one) { names.push(one) }
+                }
+            }
+        } }
+        names
+    }
+    /// Directories are only prefixes here.
+    fn mkdir(_path: str, _parents: bool) fails { HostError } {}
+    fn remove(path: str, all: bool) fails { HostError } {
+        let _ = stat_in(s, path)?
+        std.sync.Shared.with_mutex<World, ()>(s.state) { mut w => {
+            let gone: Vec<str> = []
+            for name in w.files.keys() { if name == path || (all && within(path, name)) { gone.push(name.clone()) } }
+            for g in gone { let _ = w.files.remove(g) }
+        } }
+    }
+    fn rename(from: str, to: str) fails { HostError } {
+        if stat_in(s, from)?.dir { fail HostError { code: "EPERM", msg: "operation not permitted" } }
+        std.sync.Shared.with_mutex<World, ()>(s.state) { mut w => { if w.files.remove(from) is .Some(b) { let _ = w.files.put(to.clone(), b.clone()) } } }
+    }
+    fn cwd() -> str { "/" }
+    fn env() -> Vec<(str, str)> { [] }
+    fn pid() -> u32 { 1 }
+    fn symbol(_lib: str, _name: str) -> u64 { 0 }
+    fn ccall(_at: u64, _a: [u64]) -> (u64, i32) { (0, 38) }
+    fn address(_b: [u8]) -> u64 { 0 }
+    fn peek(_at: u64, _size: u32) -> u64 { 0 }
+    fn poke(_at: u64, _size: u32, _v: u64) {}
+    fn fetch(_at: u64, _n: u64) -> Vec<u8> { [] }
+    fn shift(_to: u64, _from: u64, _n: u64) {}
+    fn put(_at: u64, _b: [u8]) {}
+    fn entry() -> u64 { 0 }
+    fn code(_ins: Vec<WIns>) -> u64 { 0 }
+    fn wasm(_state: u64) -> u32 { 0 }
+    fn place(mut _j: Jit) -> u64 { 0 }
+    fn allocators() -> Vec<u64> { [] }
+    fn go(_at: u64, mut _j: Jit, _x: u64, mut _m: Mark) -> u64 { 0 }
+    fn jit(_at: u64, mut _j: Jit, _x: u64) -> u64 { 0 }
+}

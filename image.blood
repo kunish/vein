@@ -1,0 +1,348 @@
+/// The machine as it is once the library has been loaded, kept in the program itself, so that a start need not make it again.
+///
+/// `tools/image.py` runs the program with `--image`. Everything that run allocates lies in one stretch of memory at a fixed address,
+/// and at the end that stretch is written out. A later start maps it at the same place, where a page is read when it is first
+/// looked at and copied when it is first written. What points into the program itself differs from run to run; the tool finds
+/// those places by comparing two runs, and they are put right after mapping. Any doubt, and the start is an ordinary one.
+namespace vein
+
+/// Where the stretch lies, and how far addresses belong to it.
+const LAND: u64 = 0x2000_0000_0000
+const LAND_BITS: u64 = 36
+const LAND_ID: u64 = 512
+/// At its beginning: the next free byte, the real `malloc`, `free` and `realloc`, whether it is being filled, where the holder is;
+/// from 256 on lists of what was given back, by size.
+const I_NEXT: u64 = LAND
+const I_MALLOC: u64 = LAND + 8
+const I_FREE: u64 = LAND + 16
+const I_REALLOC: u64 = LAND + 24
+const I_FILLING: u64 = LAND + 32
+const I_ADVISE: u64 = LAND + 40
+const I_HOLDER: u64 = LAND + 2048
+const I_SPARE: u64 = LAND + 64
+const I_LISTS: u64 = LAND + 256
+const I_FIRST: u64 = LAND + 4096
+
+@inline
+fn word_at(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+
+@inline
+fn word_to(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+
+/// How much room a block of a size gets, and which list it goes to.
+@overflow(wrap)
+fn room_for(n: u64) -> (u64, u64) {
+    if n <= 1024 {
+        let r = std.num.max((n + 15) & 0xffff_ffff_ffff_fff0, 16)
+        return (r, r / 16)
+    }
+    // Lists grow to a power of two and a few bytes more, which must not cost them twice the room.
+    let (r, k): (u64, u64) = (2048, 65)
+    while r + 64 < n {
+        r = r * 2
+        k += 1
+    }
+    (r + 64, k)
+}
+
+@target(os: "linux")
+@export("vein_malloc")
+@overflow(wrap)
+pub fn image_malloc(n: u64) -> u64 {
+    provide { std.Unsafe } {
+        let (r, k) = room_for(n)
+        let list = I_LISTS + k * 8
+        let was = word_at(list)
+        if was != 0 {
+            word_to(list, word_at(was))
+            word_to(was, 0)
+            return was
+        }
+        let at = word_at(I_NEXT) + 16
+        word_to(at - 16, r)
+        word_to(I_NEXT, at + r)
+        at
+    }
+}
+
+@target(os: "linux")
+@export("vein_free")
+@overflow(wrap)
+pub fn image_free(at: u64) {
+    provide { std.Unsafe } { provide { C } {
+        if at >> LAND_BITS != LAND_ID {
+            let _ = C.call_one(word_at(I_FREE), at)
+            return
+        }
+        if word_at(I_FILLING) == 0 { return }
+        let r = word_at(at - 16)
+        // Nothing of what was there goes into the file.
+        for i in 0..r / 8 { word_to(at + i * 8, 0) }
+        let list = I_LISTS + room_for(r).1 * 8
+        word_to(at, word_at(list))
+        word_to(list, at)
+    } }
+}
+
+/// A big block: such are tables that grow, and big pages serve them better.
+@inline
+@overflow(wrap)
+fn with_big_pages(at: u64, n: u64) -> u64 needs { C, std.Unsafe } {
+    if n < 4000000 || at == 0 || word_at(I_ADVISE) == 0 { return at }
+    let size = word_at(at - 8)
+    if size & 2 != 0 { let _ = C.call(word_at(I_ADVISE), at - 16, size & 0xffff_ffff_ffff_fff8, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0) } else {
+        // In the middle of others: the pages that are its own.
+        let (from, to) = ((at + 4095) & 0xffff_ffff_ffff_f000, (at + n) & 0xffff_ffff_ffff_f000)
+        let _ = C.call(word_at(I_ADVISE), from, to - from, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
+    at
+}
+
+@target(os: "linux")
+@export("vein_realloc")
+@overflow(wrap)
+pub fn image_realloc(at: u64, n: u64) -> u64 {
+    provide { std.Unsafe } { provide { C } {
+        if at >> LAND_BITS != LAND_ID && (at != 0 || word_at(I_FILLING) == 0) { return with_big_pages(C.call_two(word_at(I_REALLOC), at, n), n) }
+        let had = if at == 0 { 0 } else { word_at(at - 16) }
+        if n <= had { return at }
+        let to = if word_at(I_FILLING) != 0 { image_malloc(n) } else { with_big_pages(C.call_one(word_at(I_MALLOC), n), n) }
+        if at != 0 && to != 0 {
+            let _ = C.move_raw(to, at, had)
+            image_free(at)
+        }
+        to
+    } }
+}
+
+@target(os: "linux")
+@export("vein_calloc")
+@overflow(wrap)
+pub fn image_calloc(n: u64, size: u64) -> u64 {
+    // What is new or was given back is all zero but for its first word, and that is seen to.
+    image_malloc(n * size)
+}
+
+@target(os: "linux")
+@export("vein_memalign")
+@overflow(wrap)
+pub fn image_memalign(out: u64, align: u64, n: u64) -> u32 {
+    provide { std.Unsafe } {
+        if align <= 16 {
+            word_to(out, image_malloc(n))
+            return 0
+        }
+        let (r, _) = room_for(n)
+        let at = (word_at(I_NEXT) + 16 + align - 1) / align * align
+        word_to(at - 16, r)
+        word_to(I_NEXT, at + r)
+        word_to(out, at)
+        0
+    }
+}
+
+/// The five of them, by address.
+fn image_allocators() -> Vec<u64> needs { C } {
+    if !std.os.linux() { return [] }
+    [std.ffi.CFn.raw(C.malloc_at()), std.ffi.CFn.raw(C.free_at()), std.ffi.CFn.raw(C.realloc_at()), std.ffi.CFn.raw(C.calloc_at()), std.ffi.CFn.raw(C.memalign_at())]
+}
+
+/// What is taken out of the file as it is, byte for byte. The machine code interface can tell where its first part is.
+@repr(C)
+struct Holder { tag: Jit, r: Option<Box<Runtime>> }
+
+/// Its bytes, to the beginning of the stretch and from there. A function that gets all of it gets the place, not a copy.
+@inline(never)
+fn keep_holder(mut h: Holder) -> u64 needs { Host } {
+    let here = Host.place(mut h.tag)
+    for i in 0..std.mem.size_of<Holder>() / 8 { Host.poke(I_HOLDER + i * 8, 8, Host.peek(here + i * 8, 8)) }
+    here
+}
+
+@inline(never)
+fn fill_holder(mut h: Holder) needs { Host } {
+    let here = Host.place(mut h.tag)
+    for i in 0..std.mem.size_of<Holder>() / 8 { Host.poke(here + i * 8, 8, Host.peek(I_HOLDER + i * 8, 8)) }
+}
+
+/// Where the program lies in memory; 0 when that can not be told.
+fn program_base() -> u64 needs { Host } {
+    let aux = Host.symbol("", "getauxval")
+    if aux == 0 { return 0 }
+    let (headers, _) = Host.ccall(aux, [3])
+    if headers < 64 || Host.peek(headers - 64, 4) != 0x464c_457f { 0 } else { headers - 64 }
+}
+
+/// Writes into the table of the addresses of C functions, which is read-only once the program runs.
+fn set_slots(base: u64, slots: [(u64, u64)]) needs { Host } {
+    let protect = Host.symbol("", "mprotect")
+    for (slot, to) in slots {
+        let at = base + slot
+        let _ = Host.ccall(protect, [at / 4096 * 4096, 4096, 3])
+        Host.poke(at, 8, to)
+        let _ = Host.ccall(protect, [at / 4096 * 4096, 4096, 1])
+    }
+}
+
+/// `--image file (kind slot)...`: the slots are where the program keeps the addresses of malloc (0), free, realloc, calloc and
+/// posix_memalign (4).
+/// Blood must be told not to keep small pieces itself (`BLOOD_RT_NOCACHE=1`): those would not lie here.
+/// The file: the program's base, the last address in use, one on the stack; then pieces, each its offset, its length and what is there.
+///
+/// With `node`, its name and where its library lies: the machine as it is before Node looks at the command line.
+fn make_image(args: Vec<str>, node: Option<(str, str)>) -> i32 needs { Host } {
+    let base = program_base()
+    if base == 0 || args.len() < 4 { return 9 }
+    let slots: Vec<(u64, u64)> = []
+    for i in 1..args.len() / 2 {
+        slots.push((try { std.num.parse_u64(args[i * 2])? } catch { _ => 0 }, try { std.num.parse_u64(args[i * 2 + 1])? } catch { _ => 0 }))
+    }
+    let file = args[1].clone()
+    let (at, _) = Host.ccall(Host.symbol("", "mmap"), [LAND, 0x10_0000_0000, 3, 0x104022, 0xffff_ffff_ffff_ffff, 0])
+    if at != LAND { return 1 }
+    let names = ["malloc", "free", "realloc", "calloc", "posix_memalign"]
+    let real: Vec<u64> = []
+    for n in names { real.push(Host.symbol("", n)) }
+    Host.poke(I_NEXT, 8, I_FIRST)
+    Host.poke(I_MALLOC, 8, real[0])
+    Host.poke(I_FREE, 8, real[1])
+    Host.poke(I_REALLOC, 8, real[2])
+    Host.poke(I_FILLING, 8, 1)
+    let ours = Host.allocators()
+    if ours.len() != 5 { return 9 }
+    let to: Vec<(u64, u64)> = []
+    for (kind, slot) in slots { to.push((slot, ours[kind])) }
+    set_slots(base, to)
+    let made = try {
+        if node is .Some((name, home)) {
+            let r = node_machine([name.clone()], 0)
+            r.vm.need_hub()
+            r.begin(home, true)?
+            for i in 0..r.vm.syms.len() { r.vm.syms[i].2 = 0 }
+            for k in 0..r.vm.h.far.len() { if r.vm.h.far[k] != 0 { fail Broken { msg: "memory threads share is in use" } } }
+            r
+        } else { Runtime.new(["vein"])? }
+    }
+    let h = Holder { tag: Jit.new(), r: .None }
+    let fine = false
+    if made is .Err(Broken { msg }) { Host.write(true, std.bytes.of_str("$msg\n")) }
+    if made is .Ok(r) {
+        r.vm.regs = Vec.filled<Value>(8192, .Undef)
+        r.vm.collect(mut r.p, true)
+        for k in r.vm.h.free_bigs { r.vm.h.bigs[k.to_u64()] = Big.zero() }
+        r.vm.h.settle_base()
+        r.vm.at_rest()
+        r.p.code.reserve(700000)
+        r.p.pos.reserve(700000)
+        r.p.spans.reserve(700000)
+        h.r = .Some(Box.new(r))
+        fine = true
+    }
+    let (write, exit) = (Host.symbol("", "write"), Host.symbol("", "_exit"))
+    Host.put(LAND + 3072, std.bytes.of_str(file))
+    let (fd, _) = Host.ccall(Host.symbol("", "open"), [LAND + 3072, 0x241, 0x1b6])
+    for i in 0..128 { Host.poke(LAND + 3072 + i * 8, 8, 0) }
+    if !fine || fd & 0x8000_0000 != 0 { let _ = Host.ccall(exit, [1]) }
+    // From here on nothing is tidied up: what would be given back lies in memory the C library does not know.
+    let stack = keep_holder(mut h)
+    let top = (Host.peek(I_NEXT, 8) + 4095) / 4096 * 4096
+    Host.poke(I_FILLING, 8, 0)
+    Host.poke(I_SPARE, 8, base)
+    Host.poke(I_SPARE + 8, 8, top)
+    Host.poke(I_SPARE + 16, 8, stack)
+    let _ = Host.ccall(write, [fd, I_SPARE, 24])
+    for i in 0..3 { Host.poke(I_SPARE + i * 8, 8, 0) }
+    // Pieces that hold anything, with small gaps left in.
+    let (from, blank): (u64, u64) = (0, 0)
+    let p = LAND
+    while p <= top {
+        let empty = true
+        if p < top { for i in 0..512 { if Host.peek(p + i * 8, 8) != 0 { empty = false; break } } }
+        if !empty {
+            if from == 0 { from = p }
+            blank = 0
+        } else if from != 0 {
+            blank += 1
+            if blank == 8 || p >= top {
+                let end = p + 4096 - blank * 4096
+                Host.poke(top + 8192, 8, from - LAND)
+                Host.poke(top + 8200, 8, end - from)
+                let _ = Host.ccall(write, [fd, top + 8192, 16])
+                let _ = Host.ccall(write, [fd, from, end - from])
+                from = 0
+                blank = 0
+            }
+        }
+        p += 4096
+    }
+    // Blood gives a value back after its last use: this is it.
+    let _ = keep_holder(mut h)
+    let _ = Host.ccall(exit, [0])
+    0
+}
+
+/// Where in the program's file the image begins, in pages: in bytes of the header that mean nothing.
+const IDENT: u64 = 10
+
+/// Maps the image, if there is one. The first page: a magic number, how many pages of tables there are, the last address,
+/// how many pieces and places to put right, how many slots of free (1) and realloc (2), and those, their kind in the upper four
+/// bits; from byte 128 on the pieces (offset, length, page in the file),
+/// then the places, four bytes each, as offsets in words.
+fn from_image() -> Option<Box<Runtime>> needs { Host } {
+    let base = program_base()
+    if base == 0 { return .None }
+    let page = Host.peek(base + IDENT, 2) | Host.peek(base + IDENT + 2, 2) << 16
+    if page == 0 { return .None }
+    let map = Host.symbol("", "mmap")
+    let (name, _) = Host.ccall(Host.symbol("", "calloc"), [1, 16])
+    Host.put(name, std.bytes.of_str("/proc/self/exe"))
+    let (fd, _) = Host.ccall(Host.symbol("", "open"), [name, 0x80000])
+    let _ = Host.ccall(Host.symbol("", "free"), [name])
+    if fd & 0x8000_0000 != 0 { return .None }
+    let close = Host.symbol("", "close")
+    let (t, _) = Host.ccall(map, [0, 0x10_0000, 1, 2, fd, page * 4096])
+    if t > 0x7fff_ffff_ffff || Host.peek(t, 8) != 0x3130_6e69_6576 {
+        let _ = Host.ccall(close, [fd])
+        return .None
+    }
+    let (top, pieces, places) = (Host.peek(t + 16, 8), Host.peek(t + 24, 8), Host.peek(t + 32, 8))
+    let (at, _) = Host.ccall(map, [LAND, top - LAND, 3, 0x104022, 0xffff_ffff_ffff_ffff, 0])
+    if at != LAND {
+        if at <= 0x7fff_ffff_ffff { let _ = Host.ccall(Host.symbol("", "munmap"), [at, top - LAND]) }
+        let _ = Host.ccall(close, [fd])
+        return .None
+    }
+    for i in 0..pieces {
+        let e = t + 128 + i * 24
+        let (from, len, where) = (Host.peek(e, 8), Host.peek(e + 8, 8), Host.peek(e + 16, 8))
+        // Half a machine is of no use to anybody.
+        if Host.ccall(map, [LAND + from, len, 3, 0x12, fd, (page + where) * 4096]).0 != LAND + from { let _ = Host.ccall(Host.symbol("", "abort"), []) }
+    }
+    let _ = Host.ccall(close, [fd])
+    // The heap's tables grow into what is empty here: by big pages, for there is no end to the small ones otherwise.
+    let _ = Host.ccall(Host.symbol("", "madvise"), [LAND, top - LAND, 14])
+    let _ = Host.ccall(Host.symbol("", "mallopt"), [0xffff_fffd, 0x4000_0000])
+    let _ = Host.ccall(Host.symbol("", "mallopt"), [0xffff_ffff, 0x7fff_0000])
+    let _ = Host.ccall(Host.symbol("", "mallopt"), [0xffff_fffe, 0x10_0000])
+    let list = t + 128 + pieces * 24
+    for i in 0..places {
+        let to = LAND + Host.peek(list + i * 4, 4) * 8
+        Host.poke(to, 8, Host.peek(to, 8) + base)
+    }
+    Host.poke(I_MALLOC, 8, Host.symbol("", "malloc"))
+    Host.poke(I_FREE, 8, Host.symbol("", "free"))
+    Host.poke(I_REALLOC, 8, Host.symbol("", "realloc"))
+    Host.poke(I_ADVISE, 8, Host.symbol("", "madvise"))
+    let ours = Host.allocators()
+    let slots: Vec<(u64, u64)> = []
+    for i in 0..Host.peek(t + 40, 8) {
+        let s = Host.peek(t + 48 + i * 4, 4)
+        slots.push((s & 0xfff_ffff, ours[s >> 28]))
+    }
+    set_slots(base, slots)
+    // In a list, for the compiler not to take for granted what is in it.
+    let h: Vec<Holder> = [Holder { tag: Jit.new(), r: .None }]
+    fill_holder(mut h[0])
+    let _ = Host.ccall(Host.symbol("", "munmap"), [t, 0x10_0000])
+    std.mem.take(mut h[0].r)
+}

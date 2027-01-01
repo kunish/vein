@@ -1,0 +1,519 @@
+/// WebAssembly modules: reading their bytes. What functions do is `wasm_code`'s, running them `wasm_run`'s.
+namespace vein
+
+pub const W_I32: u8 = 0x7f
+pub const W_I64: u8 = 0x7e
+pub const W_F32: u8 = 0x7d
+pub const W_F64: u8 = 0x7c
+pub const W_V128: u8 = 0x7b
+pub const W_FUNC: u8 = 0x70
+pub const W_EXTERN: u8 = 0x6f
+/// What an unreachable stack holds: any type.
+pub const W_ANY: u8 = 0
+
+pub const NO_LIMIT: u64 = 0xffff_ffff_ffff_ffff
+
+pub struct WBad { pub msg: str, pub at: u64 }
+
+@derive(Eq)
+pub struct WSig { pub params: Vec<u8>, pub results: Vec<u8> }
+
+/// `max` is `NO_LIMIT` when there is none.
+@derive(Copy)
+pub struct WLimits { pub min: u64, pub max: u64, pub shared: bool }
+
+/// `kind`: 0 function (`ty` its signature), 1 table (`ty` of its elements), 2 memory, 3 global, 4 tag.
+pub struct WImport { pub module: str, pub name: str, pub kind: u8, pub ty: u32, pub mutable: bool, pub lim: WLimits }
+
+/// A constant expression: opcode and number, last to first as they stand.
+pub struct WConst { pub ops: Vec<(u8, u64)>, pub ty: u8 }
+
+pub struct WGlobal { pub ty: u8, pub mutable: bool, pub init: WConst }
+
+/// `mode`: 0 active, 1 passive, 2 only declared.
+pub struct WElem { pub mode: u8, pub table: u32, pub offset: WConst, pub ty: u8, pub items: Vec<WConst> }
+
+pub struct WData { pub mode: u8, pub offset: WConst, pub from: u64, pub len: u64 }
+
+pub struct WModule {
+    pub bytes: Vec<u8>
+    pub sigs: Vec<WSig>
+    pub imports: Vec<WImport>
+    /// The signature of every function; the imported ones come first, as with everything below.
+    pub funcs: Vec<u32>
+    pub outside: u64
+    pub tables: Vec<(u8, WLimits)>
+    pub mems: Vec<WLimits>
+    /// Type, whether it can change; and of the module's own ones how they begin.
+    pub globals: Vec<(u8, bool)>
+    pub inits: Vec<WConst>
+    pub tags: Vec<u32>
+    pub exports: Vec<(str, u8, u32)>
+    pub start: u32
+    pub elems: Vec<WElem>
+    pub datas: Vec<WData>
+    pub counted: u32
+    pub codes: Vec<(u64, u64)>
+    pub customs: Vec<(str, u64, u64)>
+    /// Functions that `ref.func` may name.
+    pub named: Vec<bool>
+}
+
+pub struct WReader { pub i: u64, pub end: u64 }
+
+fn hex2(b: u8) -> str {
+    let d = "0123456789abcdef"
+    let v: Vec<u8> = [d.byte((b >> 4).to_u64()), d.byte((b & 15).to_u64())]
+    std.text.from_utf8_lossy(v)
+}
+
+pub fn wasm_type_name(t: u8) -> str {
+    match t {
+        0x7f => "i32"
+        0x7e => "i64"
+        0x7d => "f32"
+        0x7c => "f64"
+        0x7b => "s128"
+        0x70 => "funcref"
+        0x6f => "externref"
+        0x69 => "exnref"
+        _ => "<bot>"
+    }
+}
+
+fn WReader.byte(mut r: WReader, b: [u8]) -> u8 fails { WBad } {
+    if r.i >= r.end { fail WBad { msg: "expected 1 byte", at: r.i } }
+    r.i += 1
+    b[r.i - 1]
+}
+
+/// An unsigned number of up to `bits` bits.
+fn WReader.leb(mut r: WReader, b: [u8], bits: u32) -> u64 fails { WBad } {
+    let v = 0u64
+    let shift = 0u32
+    let start = r.i
+    while true {
+        if r.i >= r.end { fail WBad { msg: "expected more bytes in LEB128", at: start } }
+        let c = b[r.i]
+        r.i += 1
+        if shift + 7 > bits && (c >> (bits - shift).to_u8()) != 0 { fail WBad { msg: "extra bits in varint", at: r.i - 1 } }
+        v |= (c & 0x7f).to_u64() << shift.to_u64()
+        if c < 0x80 { return v }
+        shift += 7
+        if shift >= bits { fail WBad { msg: "length overflow while decoding leb128", at: r.i - 1 } }
+    }
+    v
+}
+
+fn WReader.u(mut r: WReader, b: [u8]) -> u32 fails { WBad } { r.leb(b, 32)?.to_u32() }
+
+/// A signed number of up to `bits` bits, as the bits of an i64.
+fn WReader.sleb(mut r: WReader, b: [u8], bits: u32) -> u64 fails { WBad } {
+    let v = 0u64
+    let shift = 0u32
+    let start = r.i
+    while true {
+        if r.i >= r.end { fail WBad { msg: "expected more bytes in LEB128", at: start } }
+        let c = b[r.i]
+        r.i += 1
+        v |= (c & 0x7f).to_u64() << shift.to_u64()
+        shift += 7
+        if c < 0x80 {
+            if shift > bits {
+                // The bits that do not count have to repeat the sign.
+                let used = bits + 7 - shift
+                let top = (c & 0x7f) >> (used - 1).to_u8()
+                if top != 0 && top != 0x7f >> (used - 1).to_u8() { fail WBad { msg: "extra bits in varint", at: r.i - 1 } }
+            }
+            if shift < 64 && c & 0x40 != 0 { v |= NO_LIMIT << shift.to_u64() }
+            return v
+        }
+        if shift >= bits { fail WBad { msg: "length overflow while decoding leb128", at: r.i - 1 } }
+    }
+    v
+}
+
+fn WReader.fixed(mut r: WReader, b: [u8], n: u64) -> u64 fails { WBad } {
+    if r.i + n > r.end { fail WBad { msg: "expected $n bytes, fell off end", at: r.i } }
+    let v = 0u64
+    for k in 0..n { v |= b[r.i + k].to_u64() << (k * 8) }
+    r.i += n
+    v
+}
+
+fn WReader.text(mut r: WReader, b: [u8]) -> str fails { WBad } {
+    let n = r.u(b)?.to_u64()
+    if r.i + n > r.end { fail WBad { msg: "expected $n bytes, fell off end", at: r.i } }
+    let from = r.i
+    r.i += n
+    let s = try std.text.from_utf8(b[from..from + n].to_vec())
+    match s {
+        .Ok(s) => s
+        .Err(_) => fail WBad { msg: "invalid UTF-8 string", at: from }
+    }
+}
+
+/// How many of something: V8's limits.
+fn WReader.count(mut r: WReader, b: [u8], what: str, most: u64) -> u64 fails { WBad } {
+    let at = r.i
+    let n = r.u(b)?.to_u64()
+    if n > most { fail WBad { msg: "$what of $n exceeds internal limit of $most", at } }
+    n
+}
+
+fn is_ref(t: u8) -> bool { t == W_FUNC || t == W_EXTERN || t == 0x69 }
+
+fn WReader.valtype(mut r: WReader, b: [u8]) -> u8 fails { WBad } {
+    let at = r.i
+    let t = r.byte(b)?
+    if t >= 0x7b && t <= 0x7f || is_ref(t) { return t }
+    // A reference spelled out: (ref null func), (ref null extern).
+    if t == 0x63 || t == 0x64 {
+        let h = r.sleb(b, 33)? & 0x7f
+        if h == 0x70 || h == 0x6f { return h.to_u8() }
+        if h < 0x40 { return W_FUNC }
+    }
+    fail WBad { msg: "invalid value type 0x${hex2(t)}", at }
+}
+
+fn WReader.reftype(mut r: WReader, b: [u8]) -> u8 fails { WBad } {
+    let at = r.i
+    let t = r.valtype(b)?
+    if !is_ref(t) { fail WBad { msg: "Unexpected type ${wasm_type_name(t)}", at } }
+    t
+}
+
+fn WReader.limits(mut r: WReader, b: [u8], what: str, most: u64) -> WLimits fails { WBad } {
+    let at = r.i
+    let f = r.byte(b)?
+    if f > 3 { fail WBad { msg: "invalid $what limits flags 0x${hex2(f)}", at } }
+    if f == 2 { fail WBad { msg: "shared memory must have a maximum defined", at } }
+    let at1 = r.i
+    let min = r.u(b)?.to_u64()
+    if min > most { fail WBad { msg: "initial $what size ($min ${if what == "memory" { "pages" } else { "elements" }}) is larger than implementation limit ($most ${if what == "memory" { "pages" } else { "elements" }})", at: at1 } }
+    if f & 1 == 0 { return WLimits { min, max: NO_LIMIT, shared: false } }
+    let at2 = r.i
+    let max = r.u(b)?.to_u64()
+    if what == "memory" && max > 65536 { fail WBad { msg: "maximum memory size ($max pages) is larger than implementation limit (65536 pages)", at: at2 } }
+    if max < min { fail WBad { msg: "maximum $what size ($max ${if what == "memory" { "pages" } else { "elements" }}) is lower than the initial ($min ${if what == "memory" { "pages" } else { "elements" }})", at: at2 } }
+    WLimits { min, max, shared: f == 3 }
+}
+
+/// What a constant expression comes to; `want` is the type it has to have.
+fn WModule.constant(mut m: WModule, mut r: WReader, want: u8) -> WConst fails { WBad } {
+    let ops: Vec<(u8, u64)> = []
+    let stack: Vec<u8> = []
+    while true {
+        let at = r.i
+        let op = r.byte(m.bytes)?
+        match op {
+            0x0b => {
+                if stack.len() != 1 { fail WBad { msg: "expected 1 elements on the stack for constant expression, found ${stack.len()}", at } }
+                if stack[0] != want { fail WBad { msg: "type error in constant expression[0] (expected ${wasm_type_name(want)}, got ${wasm_type_name(stack[0])})", at } }
+                return WConst { ops, ty: want }
+            }
+            0x41 => {
+                let v = r.sleb(m.bytes, 32)?
+                ops.push((op, v & 0xffff_ffff))
+                stack.push(W_I32)
+            }
+            0x42 => {
+                let v = r.sleb(m.bytes, 64)?
+                ops.push((op, v))
+                stack.push(W_I64)
+            }
+            0x43 => {
+                let v = r.fixed(m.bytes, 4)?
+                ops.push((op, v))
+                stack.push(W_F32)
+            }
+            0x44 => {
+                let v = r.fixed(m.bytes, 8)?
+                ops.push((op, v))
+                stack.push(W_F64)
+            }
+            0x23 => {
+                let g = r.u(m.bytes)?
+                if g.to_u64() >= m.globals.len() { fail WBad { msg: "Invalid global index: $g", at: at + 1 } }
+                if m.globals[g.to_u64()].1 { fail WBad { msg: "mutable globals cannot be used in constant expressions", at: at + 1 } }
+                ops.push((op, g.to_u64()))
+                stack.push(m.globals[g.to_u64()].0)
+            }
+            0xd0 => {
+                let t = r.sleb(m.bytes, 33)? & 0x7f
+                if t != 0x70 && t != 0x6f { fail WBad { msg: "invalid heap type", at: at + 1 } }
+                ops.push((op, 0))
+                stack.push(t.to_u8())
+            }
+            0xd2 => {
+                let f = r.u(m.bytes)?
+                if f.to_u64() >= m.funcs.len() { fail WBad { msg: "function index #$f is out of bounds", at: at + 1 } }
+                m.named[f.to_u64()] = true
+                ops.push((op, f.to_u64()))
+                stack.push(W_FUNC)
+            }
+            0x6a | 0x6b | 0x6c | 0x7c | 0x7d | 0x7e => {
+                let t = if op < 0x70 { W_I32 } else { W_I64 }
+                let y = stack.pop() ?? 1
+                let x = stack.pop() ?? 1
+                if x != t || y != t { fail WBad { msg: "type error in constant expression", at } }
+                ops.push((op, 0))
+                stack.push(t)
+            }
+            0xfd => {
+                let k = r.u(m.bytes)?
+                if k != 12 { fail WBad { msg: "opcode is not allowed in constant expressions", at } }
+                let lo = r.fixed(m.bytes, 8)?
+                let hi = r.fixed(m.bytes, 8)?
+                ops.push((op, lo))
+                ops.push((0xfe, hi))
+                stack.push(W_V128)
+            }
+            _ => fail WBad { msg: "opcode 0x${hex2(op)} is not allowed in constant expressions", at }
+        }
+    }
+    WConst { ops, ty: want }
+}
+
+const SECTIONS: [str; 14] = ["Custom", "Type", "Import", "Function", "Table", "Memory", "Global", "Export", "Start", "Element", "Code", "Data", "DataCount", "Tag"]
+/// Where each section has its place.
+const PLACES: [u8; 14] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11, 6]
+
+pub fn read_wasm(move bytes: Vec<u8>) -> WModule fails { WBad } {
+    let m = WModule { bytes, sigs: [], imports: [], funcs: [], outside: 0, tables: [], mems: [], globals: [], inits: [], tags: [], exports: [], start: NONE, elems: [], datas: [], counted: NONE, codes: [], customs: [], named: [] }
+    let r = WReader { i: 0, end: m.bytes.len() }
+    if r.fixed(m.bytes, 4)? != 0x6d73_6100 {
+        fail WBad { msg: "expected magic word 00 61 73 6d, found ${hex2(m.bytes[0])} ${hex2(m.bytes[1])} ${hex2(m.bytes[2])} ${hex2(m.bytes[3])}", at: 0 }
+    }
+    if r.fixed(m.bytes, 4)? != 1 {
+        fail WBad { msg: "expected version 01 00 00 00, found ${hex2(m.bytes[4])} ${hex2(m.bytes[5])} ${hex2(m.bytes[6])} ${hex2(m.bytes[7])}", at: 4 }
+    }
+    let place = 0u8
+    while r.i < m.bytes.len() {
+        let at = r.i
+        r.end = m.bytes.len()
+        let id = r.byte(m.bytes)?
+        let n = r.u(m.bytes)?.to_u64()
+        if id > 13 { fail WBad { msg: "unknown section code #0x${hex2(id)}", at: r.i } }
+        let name = SECTIONS[id.to_u64()]
+        if n > m.bytes.len() - r.i { fail WBad { msg: "section (code $id, \"$name\") extends past end of the module (length $n, remaining bytes ${m.bytes.len() - r.i})", at: r.i } }
+        r.end = r.i + n
+        if id != 0 {
+            if PLACES[id.to_u64()] <= place { fail WBad { msg: "unexpected section <$name>", at } }
+            place = PLACES[id.to_u64()]
+        }
+        m.section(mut r, id)?
+        if r.i != r.end { fail WBad { msg: "section was shorter than expected size ($n bytes expected, ${n - (r.end - r.i)} decoded)", at: r.i } }
+    }
+    if m.codes.len() != m.funcs.len() - m.outside { fail WBad { msg: "function count is ${m.funcs.len() - m.outside}, but code section is absent", at: r.i } }
+    if m.counted != NONE && m.counted.to_u64() != m.datas.len() { fail WBad { msg: "data segments count ${m.datas.len()} mismatch (${m.counted} expected)", at: r.i } }
+    m
+}
+
+fn WModule.sig_index(m: WModule, mut r: WReader) -> u32 fails { WBad } {
+    let at = r.i
+    let t = r.u(m.bytes)?
+    if t.to_u64() >= m.sigs.len() { fail WBad { msg: "no signature at index $t (${m.sigs.len()} types)", at } }
+    t
+}
+
+fn WModule.section(mut m: WModule, mut r: WReader, id: u8) fails { WBad } {
+    if id == 0 {
+        let name = r.text(m.bytes)?
+        m.customs.push((name, r.i, r.end - r.i))
+        r.i = r.end
+        return
+    }
+    if id == 8 {
+        let at = r.i
+        let f = r.u(m.bytes)?
+        if f.to_u64() >= m.funcs.len() { fail WBad { msg: "function index $f out of bounds (${m.funcs.len()} entries)", at } }
+        let s = m.funcs[f.to_u64()].to_u64()
+        if m.sigs[s].params.len() != 0 || m.sigs[s].results.len() != 0 { fail WBad { msg: "invalid start function: non-zero parameter or return count", at } }
+        m.start = f
+        return
+    }
+    if id == 12 {
+        m.counted = r.u(m.bytes)?
+        return
+    }
+    let first = r.i
+    let n = r.count(m.bytes, match id {
+        1 => "type count"
+        2 => "imports count"
+        3 => "functions count"
+        4 => "table count"
+        5 => "memory count"
+        6 => "globals count"
+        7 => "exports count"
+        9 => "segment count"
+        10 => "functions count"
+        11 => "data segments count"
+        _ => "tag count"
+    }, if id == 4 || id == 11 || id == 9 || id == 7 { 100000 } else { 1000000 })?
+    if id == 5 && n + m.mems.len() > 1 { fail WBad { msg: "multi-memory is not allowed", at: first } }
+    if id == 10 && n != m.funcs.len() - m.outside { fail WBad { msg: "function body count $n mismatch (${m.funcs.len() - m.outside} expected)", at: first } }
+    let seen: Map<str, bool> = Map.new()
+    for k in 0..n {
+        let at = r.i
+        match id {
+            1 => {
+                let form = r.byte(m.bytes)?
+                if form != 0x60 { fail WBad { msg: "unknown type form: $form, expected 0x60", at } }
+                let params: Vec<u8> = []
+                let results: Vec<u8> = []
+                let np = r.count(m.bytes, "param count", 1000)?
+                for _ in 0..np { params.push(r.valtype(m.bytes)?) }
+                let nr = r.count(m.bytes, "return count", 1000)?
+                for _ in 0..nr { results.push(r.valtype(m.bytes)?) }
+                m.sigs.push(WSig { params, results })
+            }
+            2 => {
+                let module = r.text(m.bytes)?
+                let name = r.text(m.bytes)?
+                let kind_at = r.i
+                let kind = r.byte(m.bytes)?
+                let im = WImport { module, name, kind, ty: 0, mutable: false, lim: WLimits { min: 0, max: NO_LIMIT, shared: false } }
+                match kind {
+                    0 => {
+                        im.ty = m.sig_index(mut r)?
+                        m.funcs.push(im.ty)
+                        m.named.push(false)
+                        m.outside += 1
+                    }
+                    1 => {
+                        let t = r.reftype(m.bytes)?
+                        im.ty = t.to_u32()
+                        im.lim = r.limits(m.bytes, "table", 10000000)?
+                        m.tables.push((t, im.lim))
+                    }
+                    2 => {
+                        im.lim = r.limits(m.bytes, "memory", 65536)?
+                        m.mems.push(im.lim)
+                        if m.mems.len() > 1 { fail WBad { msg: "multi-memory is not allowed", at: kind_at } }
+                    }
+                    3 => {
+                        let t = r.valtype(m.bytes)?
+                        im.ty = t.to_u32()
+                        im.mutable = r.byte(m.bytes)? != 0
+                        m.globals.push((t, im.mutable))
+                    }
+                    4 => {
+                        let _ = r.byte(m.bytes)?
+                        im.ty = m.sig_index(mut r)?
+                        m.tags.push(im.ty)
+                    }
+                    _ => fail WBad { msg: "unknown import desc code 0x${hex2(kind)}", at: kind_at }
+                }
+                m.imports.push(im)
+            }
+            3 => {
+                let t = m.sig_index(mut r)?
+                m.funcs.push(t)
+                m.named.push(false)
+            }
+            4 => {
+                let t = r.reftype(m.bytes)?
+                let lim = r.limits(m.bytes, "table", 10000000)?
+                m.tables.push((t, lim))
+            }
+            5 => {
+                let lim = r.limits(m.bytes, "memory", 65536)?
+                m.mems.push(lim)
+            }
+            6 => {
+                let t = r.valtype(m.bytes)?
+                let mut_at = r.i
+                let change = r.byte(m.bytes)?
+                if change > 1 { fail WBad { msg: "invalid mutability bit bitmask 0x${hex2(change)}", at: mut_at } }
+                let init = m.constant(mut r, t)?
+                m.globals.push((t, change == 1))
+                m.inits.push(init)
+            }
+            7 => {
+                let name = r.text(m.bytes)?
+                let kind_at = r.i
+                let kind = r.byte(m.bytes)?
+                let i = r.u(m.bytes)?
+                let have = match kind {
+                    0 => m.funcs.len()
+                    1 => m.tables.len()
+                    2 => m.mems.len()
+                    3 => m.globals.len()
+                    4 => m.tags.len()
+                    _ => fail WBad { msg: "invalid export kind 0x${hex2(kind)}", at: kind_at }
+                }
+                if i.to_u64() >= have {
+                    let what = match kind {
+                        0 => "function"
+                        1 => "table"
+                        2 => "memory"
+                        3 => "global"
+                        _ => "tag"
+                    }
+                    fail WBad { msg: if kind == 2 { "invalid exported memory index!" } else { "$what index $i out of bounds ($have ${if have == 1 { "entry" } else { "entries" }})" }, at: kind_at + 1 }
+                }
+                if seen.contains(name) { fail WBad { msg: "Duplicate export name '$name' for ${if kind == 0 { "function" } else if kind == 1 { "table" } else if kind == 2 { "memory" } else { "global" }} $i", at } }
+                seen.insert(name.clone(), true)
+                if kind == 0 { m.named[i.to_u64()] = true }
+                m.exports.push((name, kind, i))
+            }
+            9 => {
+                let flag = r.u(m.bytes)?
+                if flag > 7 { fail WBad { msg: "illegal flag value $flag", at } }
+                let e = WElem { mode: if flag & 1 == 0 { 0 } else if flag & 2 == 0 { 1 } else { 2 }, table: 0, offset: WConst { ops: [], ty: W_I32 }, ty: W_FUNC, items: [] }
+                if flag & 1 == 0 {
+                    if flag & 2 != 0 { e.table = r.u(m.bytes)? }
+                    if e.table.to_u64() >= m.tables.len() { fail WBad { msg: "out of bounds table index ${e.table}", at: r.i } }
+                    e.offset = m.constant(mut r, W_I32)?
+                }
+                let exprs = flag & 4 != 0
+                if flag & 3 != 0 {
+                    if exprs { e.ty = r.reftype(m.bytes)? } else {
+                        let kind_at = r.i
+                        if r.byte(m.bytes)? != 0 { fail WBad { msg: "illegal element kind", at: kind_at } }
+                    }
+                }
+                if e.mode == 0 && m.tables[e.table.to_u64()].0 != e.ty { fail WBad { msg: "Element segment of type ${wasm_type_name(e.ty)} is not a subtype of referenced table ${e.table} (type ${wasm_type_name(m.tables[e.table.to_u64()].0)})", at } }
+                let c = r.count(m.bytes, "number of elements", 10000000)?
+                for _ in 0..c {
+                    if exprs { e.items.push(m.constant(mut r, e.ty)?) } else {
+                        let f_at = r.i
+                        let f = r.u(m.bytes)?
+                        if f.to_u64() >= m.funcs.len() { fail WBad { msg: "function index $f out of bounds (${m.funcs.len()} entries)", at: f_at } }
+                        m.named[f.to_u64()] = true
+                        e.items.push(WConst { ops: [(0xd2, f.to_u64())], ty: W_FUNC })
+                    }
+                }
+                m.elems.push(e)
+            }
+            10 => {
+                let len = r.u(m.bytes)?.to_u64()
+                if r.i + len > r.end { fail WBad { msg: "expected $len bytes, fell off end", at: r.i } }
+                m.codes.push((r.i, r.i + len))
+                r.i += len
+            }
+            11 => {
+                let flag = r.u(m.bytes)?
+                if flag > 2 { fail WBad { msg: "illegal flag value $flag", at } }
+                let d = WData { mode: if flag == 1 { 1 } else { 0 }, offset: WConst { ops: [], ty: W_I32 }, from: 0, len: 0 }
+                if flag != 1 {
+                    let mem = if flag == 2 { r.u(m.bytes)? } else { 0 }
+                    if mem.to_u64() >= m.mems.len() { fail WBad { msg: "invalid memory index $mem for data segment (having ${m.mems.len()} memories)", at } }
+                    d.offset = m.constant(mut r, W_I32)?
+                }
+                d.len = r.u(m.bytes)?.to_u64()
+                d.from = r.i
+                if r.i + d.len > r.end { fail WBad { msg: "expected ${d.len} bytes, fell off end", at: r.i } }
+                r.i += d.len
+                m.datas.push(d)
+            }
+            _ => {
+                let _ = r.byte(m.bytes)?
+                let t = m.sig_index(mut r)?
+                m.tags.push(t)
+            }
+        }
+        let _ = k
+    }
+}

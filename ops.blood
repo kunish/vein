@@ -1,0 +1,1117 @@
+/// The slower halves of instructions.
+namespace vein
+
+pub fn modulo(x: f64, y: f64) -> f64 {
+    if x > 0.0 && y > 0.0 && x < 9007199254740992.0 && y < 9007199254740992.0 {
+        let (i, j) = (x.to_u64(), y.to_u64())
+        if i.to_f64() == x && j.to_f64() == y { return (i % j).to_f64() }
+    }
+    let r = x % y
+    if r == 0.0 { std.f64.copysign(0.0, x) } else { r }
+}
+
+fn Vm.concat(mut vm: Vm, mut p: Prog, a: u32, b: u32) -> u32 needs { Host } fails { Thrown } {
+    if vm.h.str_len(a).to_u64() + vm.h.str_len(b).to_u64() > 536870888 { fail vm.range_error(mut p, "Invalid string length") }
+    vm.h.concat(a, b)
+}
+
+/// A string with a number behind it or before, without a string for the number.
+fn Vm.with_number(mut vm: Vm, mut p: Prog, s: u32, n: f64, behind: bool) -> u32 needs { Host } fails { Thrown } {
+    let i = s.to_u64()
+    if vm.h.texts[i].len < 24 && !vm.h.texts[i].is_wide && vm.h.texts[i].left == NONE && n >= 0.0 && n < 4294967296.0 && n.to_u64().to_f64() == n {
+        let k = n.to_u32()
+        let digits = "$k"
+        if vm.h.texts[i].len.to_u64() + digits.len() < 24 {
+            let out = if behind { vm.h.texts[i].ascii.clone() } else { digits.clone() }
+            if behind { out.push(digits) } else { out.push(vm.h.texts[i].ascii) }
+            return vm.h.ascii(move out)
+        }
+    }
+    let t = vm.to_str(mut p, .Num(n))?
+    if behind { vm.concat(mut p, s, t)? } else { vm.concat(mut p, t, s)? }
+}
+
+pub fn add(mut vm: Vm, mut p: Prog, x: Value, y: Value) -> Value needs { Host } fails { Thrown } {
+    if x is .Str(s) && y is .Num(n) { return .Str(vm.with_number(mut p, s, n, true)?) }
+    if x is .Num(n) && y is .Str(s) { return .Str(vm.with_number(mut p, s, n, false)?) }
+    let l = vm.to_prim(mut p, x, A_DEFAULT)?
+    let r = vm.to_prim(mut p, y, A_DEFAULT)?
+    if l is .Str(_) || r is .Str(_) {
+        let s = vm.to_str(mut p, l)?
+        let t = vm.to_str(mut p, r)?
+        return .Str(vm.concat(mut p, s, t)?)
+    }
+    if l is .Num(m) && r is .Num(n) { return .Num(m + n) }
+    math(mut vm, mut p, .Add, l, r)?
+}
+
+pub fn math(mut vm: Vm, mut p: Prog, op: Op, x: Value, y: Value) -> Value needs { Host } fails { Thrown } {
+    let l = if x is .Num(_) { x } else { vm.to_numeric(mut p, x)? }
+    let r = if y is .Num(_) { y } else { vm.to_numeric(mut p, y)? }
+    if l is .Num(m) && r is .Num(n) {
+        return .Num(match op {
+            .Add => m + n
+            .Sub => m - n
+            .Mul => m * n
+            .Div => m / n
+            .Mod => modulo(m, n)
+            .Exp => power(m, n)
+            .Shl => shl(m, n)
+            .Shr => (to_int32(m) >> (to_uint32(n) & 31).to_i32()).to_f64()
+            .UShr => (to_uint32(m) >> (to_uint32(n) & 31)).to_f64()
+            .BitAnd => (to_int32(m) & to_int32(n)).to_f64()
+            .BitOr => (to_int32(m) | to_int32(n)).to_f64()
+            _ => (to_int32(m) ^ to_int32(n)).to_f64()
+        })
+    }
+    if l is .Big(a) && r is .Big(b) {
+        let (i, j) = (a.to_u64(), b.to_u64())
+        let out = match op {
+            .Add => { let room = vm.h.spare(); vm.h.bigs[i].add_in(vm.h.bigs[j], move room) }
+            .Sub => { let room = vm.h.spare(); vm.h.bigs[i].sub_in(vm.h.bigs[j], move room) }
+            .Mul => {
+                if vm.h.bigs[i].more.len() + vm.h.bigs[j].more.len() > 1 << 24 { fail vm.range_error(mut p, "Maximum BigInt size exceeded") }
+                let room = vm.h.spare()
+                vm.h.bigs[i].mul_in(vm.h.bigs[j], move room)
+            }
+            .Div | .Mod => {
+                if vm.h.bigs[j].is_zero() { fail vm.range_error(mut p, "Division by zero") }
+                if op is .Div { let (q, _) = vm.h.bigs[i].div_rem(vm.h.bigs[j]); q } else { vm.h.bigs[i].rem(vm.h.bigs[j]) }
+            }
+            .Exp => {
+                if vm.h.bigs[j].neg { fail vm.range_error(mut p, "Exponent must be non-negative") }
+                let e = vm.h.bigs[j].amount()
+                let size = vm.h.bigs[i].bit_len()
+                if size > 1 && (e > 1 << 30 || (size - 1) * e >= 1 << 30) { fail vm.range_error(mut p, "Maximum BigInt size exceeded") }
+                if size < 2 { if e == 0 || (size == 1 && vm.h.bigs[j].to_u64() & 1 == 0) { Big.one() } else { vm.h.bigs[i].twin() } } else { vm.h.bigs[i].pow(e) }
+            }
+            .Shl | .Shr => {
+                let left = (op is .Shl) != vm.h.bigs[j].neg
+                let n = vm.h.bigs[j].amount()
+                if left && !vm.h.bigs[i].is_zero() && n + vm.h.bigs[i].bit_len() > 1 << 30 { fail vm.range_error(mut p, "Maximum BigInt size exceeded") }
+                if left { vm.h.bigs[i].shl(n) } else { vm.h.bigs[i].shr(n) }
+            }
+            .UShr => fail vm.type_error(mut p, "BigInts have no unsigned right shift, use >> instead")
+            .BitAnd => vm.h.bigs[i].bits(vm.h.bigs[j], 0)
+            .BitOr => vm.h.bigs[i].bits(vm.h.bigs[j], 1)
+            _ => vm.h.bigs[i].bits(vm.h.bigs[j], 2)
+        }
+        return vm.h.big(move out)
+    }
+    fail vm.type_error(mut p, "Cannot mix BigInt and other types, use explicit conversions")
+}
+
+pub fn power(x: f64, y: f64) -> f64 {
+    if y != y || (std.f64.abs(x) == 1.0 && std.f64.is_infinite(y)) { return std.f64.NAN }
+    // Small whole powers by squaring are exact wherever the answer is.
+    if y >= 0.0 && y <= 64.0 && std.f64.trunc(y) == y && std.f64.trunc(x) == x && std.f64.abs(x) < 4294967296.0 {
+        let (r, b, n) = (1.0f64, x, y.to_u32())
+        while n != 0 {
+            if n & 1 == 1 { r *= b }
+            n >>= 1
+            if n != 0 { b *= b }
+        }
+        if std.f64.abs(r) <= 9007199254740992.0 { return r }
+    }
+    std.f64.pow(x, y)
+}
+
+fn bump(mut vm: Vm, mut p: Prog, v: Value, up: bool) -> Value needs { Host } fails { Thrown } {
+    let n = vm.to_numeric(mut p, v)?
+    match n {
+        .Big(b) => {
+            let one = Big.one()
+            let r = if up { vm.h.bigs[b.to_u64()].add(one) } else { vm.h.bigs[b.to_u64()].sub(one) }
+            vm.h.big(move r)
+        }
+        .Num(x) => .Num(if up { x + 1.0 } else { x - 1.0 })
+        _ => .Undef
+    }
+}
+
+fn negate(mut vm: Vm, mut p: Prog, v: Value) -> Value needs { Host } fails { Thrown } {
+    match vm.to_numeric(mut p, v)? {
+        .Big(b) => {
+            let r = vm.h.bigs[b.to_u64()].neg()
+            vm.h.big(move r)
+        }
+        .Num(x) => .Num(-x)
+        _ => .Undef
+    }
+}
+
+/// `x < y` as Less, Equal or Greater; none when either is NaN.
+fn compare(mut vm: Vm, mut p: Prog, x: Value, y: Value) -> Option<Ordering> needs { Host } fails { Thrown } {
+    let l = vm.to_prim(mut p, x, A_NUMBER)?
+    let r = vm.to_prim(mut p, y, A_NUMBER)?
+    if l is .Str(a) && r is .Str(b) { return .Some(vm.h.str_cmp(a, b)) }
+    if l is .Big(a) && r is .Big(b) { return .Some(big_cmp(vm.h.bigs[a.to_u64()], vm.h.bigs[b.to_u64()])) }
+    if l is .Big(a) && r is .Str(_) {
+        let n = parse_big(vm.to_text(mut p, r)?) ?? return .None
+        return .Some(big_cmp(vm.h.bigs[a.to_u64()], n))
+    }
+    if l is .Str(_) && r is .Big(b) {
+        let n = parse_big(vm.to_text(mut p, l)?) ?? return .None
+        return .Some(big_cmp(n, vm.h.bigs[b.to_u64()]))
+    }
+    let m = if l is .Big(a) { vm.h.bigs[a.to_u64()].to_f64() } else { vm.to_num(mut p, l)? }
+    let n = if r is .Big(b) { vm.h.bigs[b.to_u64()].to_f64() } else { vm.to_num(mut p, r)? }
+    if m != m || n != n { return .None }
+    .Some(if m < n { .Less } else if m > n { .Greater } else { .Equal })
+}
+
+fn big_cmp(a: Big, b: Big) -> Ordering { a.cmp(b) }
+
+fn less(mut vm: Vm, mut p: Prog, x: Value, y: Value) -> bool needs { Host } fails { Thrown } { compare(mut vm, mut p, x, y)? is .Some(.Less) }
+
+fn more(mut vm: Vm, mut p: Prog, x: Value, y: Value) -> bool needs { Host } fails { Thrown } { compare(mut vm, mut p, x, y)? is .Some(.Greater) }
+
+fn less_eq(mut vm: Vm, mut p: Prog, x: Value, y: Value) -> bool needs { Host } fails { Thrown } { compare(mut vm, mut p, x, y)? is .Some(.Less | .Equal) }
+
+fn more_eq(mut vm: Vm, mut p: Prog, x: Value, y: Value) -> bool needs { Host } fails { Thrown } { compare(mut vm, mut p, x, y)? is .Some(.Greater | .Equal) }
+
+fn Vm.dead_zone(mut vm: Vm, mut p: Prog, atom: u32) -> Thrown {
+    if atom == A_THIS { return vm.error(mut p, P_REFERENCE_ERROR, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor") }
+    vm.error(mut p, P_REFERENCE_ERROR, "Cannot access '${vm.name_of(atom)}' before initialization")
+}
+
+/// Can a lookup that ended on this object be remembered by its layout?
+fn Vm.cacheable(vm: Vm, o: u32) -> bool { vm.h.objs[o.to_u64()].kind is .Plain | .Func | .Native | .Error | .Array | .Map | .Set | .Promise | .Date | .RegExp | .Global | .Boxed | .Gen | .Typed | .Buffer | .View | .ArrayIter | .MapIter | .WeakMap | .WeakSet }
+
+/// What names are kept with in `poly` for writing to an existing or a new property, and for defining one.
+const POLY_SET: u32 = 0x8000_0000
+const POLY_DEF: u32 = 0x4000_0000
+/// Not a name: that a `for` loop only has to count through arrays of a layout.
+const POLY_ITER: u32 = 0x2000_0000
+/// The same for functions, which `instanceof` may be asked of.
+const POLY_MAKER: u32 = 0x2000_0001
+/// The same for objects whose properties are all ordinary ones, see `copy_props`.
+const POLY_COPY: u32 = 0x2000_0002
+/// The list of names that `for..in` visits in objects of a layout.
+const POLY_KEYS: u32 = 0x2000_0003
+const POLY_SIZE: u64 = 4096
+const POLY_A: u32 = 0x9e37_79b1
+const POLY_B: u32 = 0x85eb_ca6b
+
+@inline
+@overflow(wrap)
+fn poly_at(shape: u32, key: u32) -> u64 { (((shape * POLY_A) ^ (key * POLY_B)) >> 20).to_u64() * 2 }
+
+/// What the running instruction remembers was not enough: whether that is because it sees objects that do not begin alike.
+/// Machine code that took for granted what it sees would be wrong again and again.
+fn Vm.vary(mut vm: Vm, s: u32) {
+    let k = vm.ic[vm.ip]
+    if k.shape == NONE || k.shape == s && k.epoch != IC_VARIED || k.shape != IC_STRING && k.shape >= IC_CALL { return }
+    if k.shape != IC_STRING && k.holder == NONE && k.epoch != IC_VARIED && s < 0x2000_0000 {
+        let f = vm.h.family_at(k.shape, k.slot)
+        let g = vm.h.shapes[s.to_u64()].family
+        if f != 0 && (f == g || f & 0xffff == 0 && f >> 16 == g >> 16) { return }
+    }
+    let at = vm.ip >> 5
+    while vm.varied.len() <= at { vm.varied.push(0) }
+    vm.varied[at] |= 1 << (vm.ip & 31).to_u32()
+}
+
+pub fn Vm.varies(vm: Vm, ip: u64) -> bool { ip >> 5 < vm.varied.len() && vm.varied[ip >> 5] >> (ip & 31).to_u32() & 1 != 0 }
+
+/// Remembers something about a layout and a name, at the running instruction and for all others.
+fn Vm.learn(mut vm: Vm, key: u32, c: Cache) {
+    vm.ic[vm.ip] = c
+    vm.learn_for_all(key, c)
+}
+
+fn Vm.learn_for_all(mut vm: Vm, key: u32, c: Cache) {
+    if vm.poly.len() != 0 {
+        let i = poly_at(c.shape, key)
+        vm.poly[i] = c
+        vm.poly[i + 1] = Cache { shape: key, slot: 0, holder: 0, epoch: 0 }
+    }
+}
+
+/// Whether a property that was not found cannot be there while neither the layout of the object nor a prototype changes.
+/// Whether nothing may be remembered of this key not being the object's own: strings, arrays and typed arrays have numbers that their
+/// layout does not tell of, and other objects can be made with the same prototype, so with the same layout.
+fn Vm.by_number(vm: Vm, o: u32, key: u32) -> bool { vm.h.atoms.index[key.to_u64()] != NO_INDEX && vm.h.proto(o) != NONE && vm.h.proto(o) != vm.protos[P_OBJECT] }
+
+fn Vm.always_absent(vm: Vm, o: u32, key: u32) -> bool {
+    if vm.by_number(o, key) { return false }
+    let number = vm.h.atoms.index[key.to_u64()] != NO_INDEX
+    if !(vm.h.atoms.kinds[key.to_u64()] is .Text | .Symbol) || key == A_STACK { return false }
+    if vm.h.shapes[vm.h.objs[o.to_u64()].shape.to_u64()].dict { return false }
+    let at = o
+    while at != NONE {
+        if !(vm.h.objs[at.to_u64()].kind is .Plain | .Array | .Map | .Set) || number && !(vm.h.objs[at.to_u64()].kind is .Plain) { return false }
+        at = vm.h.proto(at)
+    }
+    true
+}
+
+/// A property read that missed its cache. True when a getter's frame is now running.
+@inline(never)
+fn Vm.get_op(mut vm: Vm, mut p: Prog, a: u64, v: Value, key: u32) -> bool needs { Host } fails { Thrown } {
+    if v is .Obj(o) {
+        let k = vm.ic[vm.ip]
+        if k.shape == vm.h.objs[o.to_u64()].shape | IC_GETTER && k.epoch == vm.h.epoch {
+            let from = if k.holder >= OF_ITS_OWN { o } else { k.holder }
+            if vm.h.slot(from.to_u64(), k.slot.to_u64()) is .Obj(q) { return vm.get_by(mut p, a, v, q)? }
+        }
+    }
+    if vm.poly.len() != 0 {
+        let s = if v is .Obj(o) { vm.h.objs[o.to_u64()].shape } else if v is .Str(_) && vm.home == 0.0 { IC_STRING } else { NONE }
+        vm.vary(s)
+        if v is .Num(_) && vm.home == 0.0 {
+            let i = poly_at(IC_NUMBER, key)
+            let k = vm.poly[i]
+            if k.shape == IC_NUMBER && vm.poly[i + 1].shape == key && k.epoch == vm.h.epoch {
+                vm.regs[a] = vm.h.slot(k.holder.to_u64(), k.slot.to_u64())
+                return false
+            }
+        }
+        let i = poly_at(s, key)
+        let k = vm.poly[i]
+        if s != NONE && k.shape == s && vm.poly[i + 1].shape == key {
+            if k.holder == NONE {
+                if v is .Obj(o) {
+                    if vm.ic[vm.ip].shape == NONE { vm.ic[vm.ip] = k }
+                    vm.regs[a] = vm.h.slot(o.to_u64(), k.slot.to_u64())
+                    return false
+                }
+            } else if k.epoch == vm.h.epoch {
+                if vm.ic[vm.ip].shape == NONE { vm.ic[vm.ip] = k }
+                vm.regs[a] = vm.h.slot(k.holder.to_u64(), k.slot.to_u64())
+                return false
+            }
+        }
+    }
+    let (at, own) = vm.lookup(mut p, v, key)?
+    match own {
+        .None => {
+            vm.regs[a] = .Undef
+            if v is .Obj(o) && vm.always_absent(o, key) { vm.learn(key, Cache { shape: vm.h.objs[o.to_u64()].shape, slot: 0, holder: vm.protos[P_NOTHING], epoch: vm.h.epoch }) }
+        }
+        .Data(x, _) => {
+            vm.regs[a] = x
+            if at != NONE && key != A_STACK && vm.cacheable(at) {
+                let slot = vm.h.find(at, key)
+                if slot != NONE {
+                    if v is .Obj(o) && vm.cacheable(o) {
+                        let s = vm.h.objs[o.to_u64()].shape
+                        let dict = vm.h.shapes[s.to_u64()].dict
+                        // Functions get these three only once somebody asks, and until then look like what has a function as prototype.
+                        let late = key == A_NAME || key == A_LENGTH || key == A_PROTOTYPE
+                        let sure = o == at || !vm.by_number(o, key) && !(late && vm.h.objs[at.to_u64()].kind is .Func | .Native && !(vm.h.objs[o.to_u64()].kind is .Func | .Native))
+                        if sure && (o == at || !dict) {
+                            if dict { vm.h.shapes[s.to_u64()].seen = true }
+                            vm.learn(key, Cache { shape: s, slot: slot & 0xffffff, holder: if o == at { NONE } else { at }, epoch: vm.h.epoch })
+                        }
+                    } else if v is .Str(_) && vm.home == 0.0 {
+                        let _ = vm.h.root_shape(vm.protos[P_STRING])
+                        // Every realm has its own; only the first one's are remembered.
+                        vm.learn(key, Cache { shape: IC_STRING, slot: slot & 0xffffff, holder: at, epoch: vm.h.epoch })
+                    } else if v is .Num(_) && vm.home == 0.0 {
+                        let _ = vm.h.root_shape(vm.protos[P_NUMBER])
+                        vm.learn_for_all(key, Cache { shape: IC_NUMBER, slot: slot & 0xffffff, holder: at, epoch: vm.h.epoch })
+                    }
+                }
+            }
+        }
+        .Pair(q, _) => {
+            if at != NONE && v is .Obj(o) && vm.cacheable(at) && vm.cacheable(o) {
+                let (s, slot) = (vm.h.objs[o.to_u64()].shape, vm.h.find(at, key))
+                let dict = vm.h.shapes[s.to_u64()].dict
+                if slot != NONE && (o == at || !dict) {
+                    if dict { vm.h.shapes[s.to_u64()].seen = true }
+                    // One of its own: which object that is matters, as others that look the same have others.
+                    let was = vm.ic[vm.ip]
+                    let one = if was.shape == NONE || was.shape == s | IC_GETTER && was.holder == OF_ITS_OWN | o { OF_ITS_OWN | o } else { NONE }
+                    vm.ic[vm.ip] = Cache { shape: s | IC_GETTER, slot: slot & 0xffffff, holder: if o == at { one } else { at }, epoch: vm.h.epoch }
+                }
+            }
+            return vm.get_by(mut p, a, v, q)?
+        }
+    }
+    false
+}
+
+/// Reads through the accessor pair `q`. True when the getter's frame is now running.
+fn Vm.get_by(mut vm: Vm, mut p: Prog, a: u64, v: Value, q: u32) -> bool needs { Host } fails { Thrown } {
+    let g = vm.h.slot(q.to_u64(), 0)
+    if g is .Undef {
+        vm.regs[a] = .Undef
+        return false
+    }
+    // The length of a typed array is asked for all the time.
+    if g is .Obj(f) && v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Typed && vm.h.objs[f.to_u64()].kind is .Func && vm.h.objs[f.to_u64()].high > MARK_PART {
+        vm.regs[a] = vm.typed_part(o.to_u64(), (vm.h.objs[f.to_u64()].high - MARK_PART).to_u32())
+        return false
+    }
+    vm.enter_with(mut p, g, v, .None, a, .Normal)?
+}
+
+/// Calls `f` from an instruction, above the running frame's registers.
+fn Vm.enter_with(mut vm: Vm, mut p: Prog, f: Value, this: Value, arg: Option<Value>, dst: u64, kind: Fk) -> bool needs { Host } fails { Thrown } {
+    let at = vm.top(mut p) + 1
+    vm.grow(mut p, at + 8)?
+    vm.regs[at] = f
+    vm.regs[at + 1] = this
+    if arg is .None && kind is .Normal && f is .Obj(o) && vm.hop(mut p, o, at, 0, dst, false) { return true }
+    let n: u32 = 0
+    if arg is .Some(x) {
+        vm.regs[at + 2] = x
+        n = 1
+    }
+    vm.enter(mut p, at, n, dst, kind, .Undef)?
+}
+
+@inline(never)
+fn Vm.set_op(mut vm: Vm, mut p: Prog, v: Value, key: u32, x: Value) -> bool needs { Host } fails { Thrown } {
+    let o = if v is .Obj(o) { o } else {
+        vm.set(mut p, v, key, x)?
+        return false
+    }
+    let i = o.to_u64()
+    if vm.poly.len() != 0 { vm.vary(vm.h.objs[i].shape) }
+    if vm.cacheable(o) && vm.h.atoms.index[key.to_u64()] == NO_INDEX && key != A_LENGTH {
+        if vm.h.objs[i].kind is .Func | .Native { vm.ripen(mut p, o) }
+        let at = vm.h.find(o, key)
+        let was = vm.h.objs[i].shape
+        if at != NONE {
+            let flags = (at >> 24).to_u8()
+            if flags & P_ACCESSOR != 0 && vm.h.slot(i, (at & 0xffffff).to_u64()) is .Obj(q) && !(vm.h.slot(q.to_u64(), 1) is .Undef) {
+                return vm.enter_with(mut p, vm.h.slot(q.to_u64(), 1), v, .Some(x), 0, .Drop)?
+            }
+            if flags & P_WRITE != 0 && flags & P_ACCESSOR == 0 {
+                vm.h.touch(i)
+                vm.h.slot_put(i, (at & 0xffffff).to_u64(), x)
+                if key == A_NEXT && vm.h.proto(o) == vm.protos[P_ITERATOR] {
+                    // Lists are gone through without it only while it is the first one.
+                    vm.h.epoch += 1
+                    return false
+                }
+                if vm.h.shapes[was.to_u64()].dict { vm.h.shapes[was.to_u64()].seen = true }
+                vm.learn(key | POLY_SET, Cache { shape: was, slot: at & 0xffffff, holder: NONE, epoch: 0 })
+                return false
+            }
+        } else if !vm.has_proxy(o) {
+            let (_, own) = vm.lookup(mut p, v, key)?
+            // What it inherits and may write over is as good as nothing.
+            let free = match own {
+                .None => true
+                .Data(_, f) => f & P_WRITE != 0
+                _ => false
+            }
+            if free && vm.h.objs[i].flags & (F_CLOSED | F_FROZEN) == 0 {
+                vm.h.add_prop(o, key, x, P_ALL)
+                let now = vm.h.objs[i].shape
+                if !vm.h.shapes[now.to_u64()].dict { vm.learn(key | POLY_SET, Cache { shape: was, slot: vm.h.shapes[now.to_u64()].family, holder: now, epoch: vm.h.epoch }) }
+                return false
+            }
+            if own is .Pair(q, _) && !(vm.h.slot(q.to_u64(), 1) is .Undef) { return vm.enter_with(mut p, vm.h.slot(q.to_u64(), 1), v, .Some(x), 0, .Drop)? }
+        }
+    }
+    vm.set(mut p, v, key, x)?
+    false
+}
+
+fn Vm.has_proxy(vm: Vm, o: u32) -> bool {
+    let at = o
+    while at != NONE {
+        if vm.h.objs[at.to_u64()].kind is .Proxy { return true }
+        at = vm.h.proto(at)
+    }
+    false
+}
+
+@inline(never)
+fn Vm.get_idx(mut vm: Vm, mut p: Prog, a: u64, v: Value, k: Value) -> bool needs { Host } fails { Thrown } {
+    // A symbol found on objects of one layout is remembered like a name, with the symbol in place of the epoch.
+    if v is .Obj(o) && k is .Sym(s) {
+        let (x, c) = (o.to_u64(), vm.ic[vm.ip])
+        if vm.h.objs[x].shape == c.shape && c.epoch == s {
+            vm.regs[a] = vm.h.slot(x, c.slot.to_u64())
+            return false
+        }
+        if c.shape != IC_NAME && vm.h.dicts[x] is .None && vm.cacheable(o) {
+            let at = vm.h.find(o, s)
+            if at != NONE && at >> 24 & P_ACCESSOR.to_u32() == 0 {
+                vm.ic[vm.ip] = Cache { shape: vm.h.objs[x].shape, slot: at & 0xffffff, holder: NONE, epoch: s }
+                vm.regs[a] = vm.h.slot(x, (at & 0xffffff).to_u64())
+                return false
+            }
+        }
+    }
+    if k is .Num(n) && n >= 0.0 && n < 4294967295.0 && std.f64.trunc(n) == n {
+        let i = n.to_u32()
+        match v {
+            .Str(s) => if i < vm.h.str_len(s) {
+                vm.regs[a] = .Str(vm.h.sub(s, i, i + 1))
+                return false
+            }
+            .Obj(o) => match vm.h.objs[o.to_u64()].kind {
+                .Typed => {
+                    vm.regs[a] = vm.typed_get(o, i.to_u64())
+                    return false
+                }
+                .Args => if i.to_u64() < vm.h.rest[o.to_u64()].elems.len() && !(vm.h.rest[o.to_u64()].elems[i.to_u64()] is .Hole) {
+                    vm.regs[a] = vm.h.rest[o.to_u64()].elems[i.to_u64()]
+                    return false
+                }
+                .Array => if i.to_u64() >= vm.h.rest[o.to_u64()].elems.len() && vm.plain_array(p, v) && vm.h.objs[vm.protos[P_ARRAY].to_u64()].kind is .Array && vm.h.rest[vm.protos[P_ARRAY].to_u64()].elems.len() == 0 {
+                    vm.regs[a] = .Undef
+                    return false
+                }
+                // Nothing is asked for its name that nobody has named yet.
+                .Plain => if i >= 1024 && vm.has_index(o, n) is .Some(false) {
+                    vm.regs[a] = .Undef
+                    return false
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    if k is .Num(n) && v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Typed {
+        vm.regs[a] = if n >= 0.0 && n < 9007199254740992.0 && std.f64.trunc(n) == n { vm.typed_get(o, n.to_u64()) } else { .Undef }
+        return false
+    }
+    if v is .Undef | .Null {
+        let what = if v is .Null { "null" } else { "undefined" }
+        if k is .Sym(s) && s == SYM_ITERATOR { fail vm.not_loadable(mut p, v) }
+        let name = vm.key_said(mut p, k); fail vm.type_error(mut p, "Cannot read properties of $what${if name == "" { "" } else { " (reading '$name')" }}")
+    }
+    // An accessor may get to see what it is asked of.
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Array { vm.h.objs[o.to_u64()].flags |= F_SHOWN }
+    let key = vm.to_key(mut p, k)?
+    // What is learned is for everyone, not for this instruction: its names change.
+    let at = vm.ip
+    let keep = vm.ic[at]
+    let r = vm.get_op(mut p, a, v, key)?
+    vm.ic[at] = keep
+    r
+}
+
+@inline(never)
+fn Vm.set_idx(mut vm: Vm, mut p: Prog, v: Value, k: Value, x: Value) needs { Host } fails { Thrown } {
+    if v is .Obj(o) && k is .Num(n) && vm.h.objs[o.to_u64()].kind is .Typed && n >= 0.0 && std.f64.trunc(n) == n && n < 9007199254740992.0 { return vm.typed_set(mut p, o, n.to_u64(), x)? }
+    if v is .Obj(o) && k is .Num(_) && vm.h.objs[o.to_u64()].kind is .Typed {
+        // No place at all: the value is only looked at.
+        let _ = vm.to_element(mut p, vm.h.objs[o.to_u64()].a, x)?
+        return
+    }
+    let key = if v is .Undef | .Null { A_UNDEFINED } else { 0 }
+    if key != 0 {
+        let what = if v is .Null { "null" } else { "undefined" }
+        let name = vm.key_said(mut p, k); fail vm.type_error(mut p, "Cannot set properties of $what${if name == "" { "" } else { " (setting '$name')" }}")
+    }
+    let name = vm.to_key(mut p, k)?
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Plain && vm.h.objs[o.to_u64()].flags & (F_CLOSED | F_FROZEN) == 0 {
+        // A plain object used as a dictionary.
+        let at = vm.h.find(o, name)
+        if at != NONE && (at >> 24).to_u8() & (P_WRITE | P_ACCESSOR) == P_WRITE {
+            vm.h.touch(o.to_u64())
+            vm.h.slot_put(o.to_u64(), (at & 0xffffff).to_u64(), x)
+            let s = vm.h.objs[o.to_u64()].shape
+            if vm.h.shapes[s.to_u64()].dict { vm.h.shapes[s.to_u64()].seen = true }
+            vm.learn_for_all(name | POLY_SET, Cache { shape: s, slot: at & 0xffffff, holder: NONE, epoch: 0 })
+            return
+        }
+        if at == NONE && vm.h.atoms.kinds[name.to_u64()] is .Text | .Symbol {
+            let up = vm.h.proto(o)
+            while up != NONE && vm.h.objs[up.to_u64()].kind is .Plain {
+                let held = vm.h.find(up, name)
+                if held != NONE {
+                    if (held >> 24).to_u8() & (P_WRITE | P_ACCESSOR) == P_WRITE { up = NONE }
+                    break
+                }
+                up = vm.h.proto(up)
+            }
+            if up == NONE {
+                let was = vm.h.objs[o.to_u64()].shape
+                vm.h.add_prop(o, name, x, P_ALL)
+                let now = vm.h.objs[o.to_u64()].shape
+                if !vm.h.shapes[now.to_u64()].dict && !vm.by_number(o, name) { vm.learn_for_all(name | POLY_SET, Cache { shape: was, slot: vm.h.shapes[now.to_u64()].family, holder: now, epoch: vm.h.epoch }) }
+                return
+            }
+        }
+    }
+    vm.set(mut p, v, name, x)?
+}
+
+/// The same for an instruction. True when a getter's frame is now running.
+@inline(never)
+fn Vm.global_op(mut vm: Vm, mut p: Prog, a: u64, atom: u32) -> bool needs { Host } fails { Thrown } {
+    let (g, k) = (vm.global.to_u64(), vm.ic[vm.ip])
+    if k.shape == vm.h.objs[g].shape | IC_GETTER && k.epoch == vm.h.epoch {
+        // It was none of the lexical names then, and has the same layout as then.
+        if vm.h.slot(g, k.slot.to_u64()) is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Accessor { return vm.get_by(mut p, a, .Obj(vm.global), q)? }
+    }
+    vm.regs[a] = vm.get_global(mut p, atom)?
+    false
+}
+
+@inline(never)
+fn Vm.get_global(mut vm: Vm, mut p: Prog, atom: u32) -> Value needs { Host } fails { Thrown } {
+    let g = vm.global
+    let lex = vm.h.find(vm.lex, atom)
+    if lex != NONE {
+        let v = vm.h.slot(vm.lex.to_u64(), (lex & 0xffffff).to_u64())
+        if v is .Hole { fail vm.error(mut p, P_REFERENCE_ERROR, "Cannot access '${vm.name_of(atom)}' before initialization") }
+        return v
+    }
+    let at = vm.h.find(g, atom)
+    if at != NONE && vm.h.objs[g.to_u64()].kind is .Global {
+        let s = vm.h.objs[g.to_u64()].shape
+        vm.h.shapes[s.to_u64()].seen = true
+        if (at >> 24).to_u8() & P_ACCESSOR != 0 {
+            vm.ic[vm.ip] = Cache { shape: s | IC_GETTER, slot: at & 0xffffff, holder: OF_ITS_OWN | g, epoch: vm.h.epoch }
+            return vm.get(mut p, .Obj(g), atom)?
+        }
+        vm.ic[vm.ip] = Cache { shape: s, slot: at & 0xffffff, holder: NONE, epoch: 0 }
+        return vm.h.slot(g.to_u64(), (at & 0xffffff).to_u64())
+    }
+    let own = vm.h.find(vm.hidden, atom)
+    if own != NONE {
+        // The program has no names like these.
+        if vm.h.atoms.names[atom.to_u64()].starts_with("%") && !(vm.h.objs[g.to_u64()].kind is .Proxy) {
+            let s = vm.h.objs[g.to_u64()].shape
+            vm.h.shapes[s.to_u64()].seen = true
+            vm.ic[vm.ip] = Cache { shape: s, slot: own & 0xffffff, holder: vm.hidden, epoch: 0 }
+        }
+        return vm.h.slot(vm.hidden.to_u64(), (own & 0xffffff).to_u64())
+    }
+    if vm.has(mut p, g, atom)? { return vm.get(mut p, .Obj(g), atom)? }
+    if vm.h.objs[g.to_u64()].kind is .Proxy {
+        // What the sandbox inherits is there to be read, though the context does not say it has it.
+        let v = vm.get(mut p, .Obj(g), atom)?
+        if !(v is .Undef) { return v }
+    }
+    fail vm.error(mut p, P_REFERENCE_ERROR, "${vm.name_of(atom)} is not defined")
+}
+
+/// A function the prelude registered for the machine's own use.
+/// `arguments.callee`: the function, or in strict code something that only throws.
+/// The object for `arguments`, with everything but the arguments.
+fn Vm.args_object(mut vm: Vm, me: u32, strict: bool) -> u32 {
+    let k: u64 = if strict { 1 } else { 0 }
+    let (realm, shape, it, callee) = vm.args_like[k]
+    if realm == vm.realm && shape != NONE {
+        let o = vm.h.obj_shaped(.Args, shape)
+        vm.h.slot_push(o.to_u64(), .Undef)
+        vm.h.touch(o.to_u64())
+        vm.h.slot_push(o.to_u64(), it)
+        vm.h.touch(o.to_u64())
+        vm.h.slot_push(o.to_u64(), if strict { callee } else { .Obj(me) })
+        return o
+    }
+    let o = vm.h.obj(.Args, vm.protos[P_OBJECT])
+    vm.h.add_prop(o, A_LENGTH, .Undef, P_HIDDEN)
+    let it = vm.quiet_get(.Obj(vm.protos[P_ARRAY]), A_VALUES)
+    vm.h.add_prop(o, SYM_ITERATOR, it, P_HIDDEN)
+    vm.tell_callee(o, me, strict)
+    let x = o.to_u64()
+    if vm.h.slot_len(x) == 3 && vm.h.dicts[x] is .None { vm.args_like[k] = (vm.realm, vm.h.objs[x].shape, it, vm.h.slot(x, 2)) }
+    o
+}
+
+fn Vm.tell_callee(mut vm: Vm, o: u32, me: u32, strict: bool) {
+    if !strict {
+        vm.h.add_prop(o, A_CALLEE, .Obj(me), P_HIDDEN)
+        return
+    }
+    let from = vm.protos[P_FUNCTION]
+    let at = vm.h.find(from, A_CALLER)
+    if at == NONE { return }
+    vm.h.add_prop(o, A_CALLEE, vm.h.slot(from.to_u64(), (at & 0xffffff).to_u64()), P_ACCESSOR)
+}
+
+pub fn Vm.helper(mut vm: Vm, mut p: Prog, name: str) -> Value {
+    let atom = vm.h.atoms.intern("%$name")
+    let _ = p
+    vm.quiet_get(.Obj(vm.hidden), atom)
+}
+
+/// Notes a function object made from `fun`. The machine code for the only one there ever was knows its variables: with a second one
+/// it is over. Frames that run in it are of the first.
+@inline
+fn Vm.count_one(mut vm: Vm, p: Prog, fun: u32, o: u32) {
+    let f = fun.to_u64()
+    if f >= vm.only.len() { while vm.only.len() <= f { vm.only.push(NONE) } }
+    if vm.only[f] == MANY { return }
+    if vm.only[f] == NONE { vm.only[f] = o } else {
+        vm.only[f] = MANY
+        vm.second(p, f)
+    }
+}
+
+@inline(never)
+fn Vm.second(mut vm: Vm, p: Prog, f: u64) {
+    if f >= vm.heat.len() || vm.heat[f] <= HOT_CALLS || f >= vm.fent.len() { return }
+    vm.heat[f] = 0
+    vm.fent[f] = 0
+    vm.fent2[f] = 0
+    let from = p.funs[f].start.to_u64()
+    for k in from..from + p.funs[f].len.to_u64() { if k < vm.jat.len() { vm.jat[k] = 0 } }
+}
+
+fn Vm.closure(mut vm: Vm, mut p: Prog, fun: u32, base: u64) -> Value {
+    let f = fun.to_u64()
+    let o = vm.bare_fun(p, fun, vm.realm.to_f64())
+    let i = o.to_u64()
+    let me = vm.frames[vm.frames.len() - 1].me
+    let n = p.funs[f].ups.len()
+    if n != 0 {
+        let cells: Vec<Value> = Vec.with_capacity(n)
+        for k in 0..n {
+            let from = p.funs[f].ups[k]
+            cells.push(if from & UP_LOCAL != 0 { vm.regs[base + (from & UP_PLACE).to_u64()] } else { vm.h.rest[me.to_u64()].elems[(from & UP_PLACE).to_u64()] })
+        }
+        vm.h.touch(i)
+        vm.h.rest[i].elems = cells
+        vm.h.debt += n * 16
+    } else if vm.realm == 0 && vm.h.objs[i].flags == 0 && vm.h.odd[i] == LISTED {
+        // It has nothing in its other half, and nobody needs to look there when it is gone.
+        vm.h.odd[i] = 0
+    }
+    .Obj(o)
+}
+
+/// A function without what it captures.
+fn Vm.bare_fun(mut vm: Vm, p: Prog, fun: u32, realm: f64) -> u32 {
+    let f = fun.to_u64()
+    let flags = p.funs[f].flags
+    let proto = if flags & (FN_ASYNC | FN_GEN) == 0 { P_FUNCTION } else if flags & FN_GEN == 0 { P_ASYNC_FUNCTION } else if flags & FN_ASYNC == 0 { P_GENERATOR_FUNCTION } else { P_ASYNC_GENERATOR_FUNCTION }
+    let o = vm.h.obj(.Func, vm.protos[proto])
+    let i = o.to_u64()
+    vm.h.objs[i].a = fun
+    vm.count_one(p, fun, o)
+    if realm != 0.0 { vm.h.rest[i].num = realm }
+    o
+}
+
+/// Everything functions declared together may need, so that each can be made when somebody asks for it. The elements are what they
+/// capture of the running function, that function, and then each of them: itself or what stands for it until then.
+fn Vm.nest(mut vm: Vm, mut p: Prog, t: u32, base: u64) -> Value {
+    let k = t.to_u64()
+    let o = vm.h.obj(.Nest, NONE)
+    let i = o.to_u64()
+    vm.h.objs[i].a = t
+    vm.h.rest[i].num = vm.realm.to_f64()
+    let (n, m) = (p.nests[k].caught.len(), p.nests[k].funs.len())
+    let all: Vec<Value> = Vec.with_capacity(n + 1 + m)
+    for r in p.nests[k].caught { all.push(vm.regs[base + r.to_u64()]) }
+    let me = vm.frames[vm.frames.len() - 1].me
+    all.push(if me == NONE { .Undef } else { .Obj(me) })
+    for j in 0..m { all.push(.Later((n + 1 + j) << 32 | i)) }
+    vm.h.touch(i)
+    vm.h.rest[i].elems = all
+    vm.h.debt += (n + 1 + m) * 16
+    p.nests[k].times += 1
+    if p.nests[k].times == 0x4000_0000 {
+        p.nests[k].times = 16
+        for j in 0..m { p.nests[k].used[j] = if p.nests[k].used[j] > 0x2000_0000 { 16 } else { 0 } }
+    }
+    .Obj(o)
+}
+
+/// Whether of those functions one is needed more often than not.
+fn wanted(p: Prog, c: u32) -> bool {
+    let row = (c >> 14).to_u64()
+    let j = (c & 0x3fff).to_u64() - p.nests[row].caught.len() - 1
+    p.nests[row].times > 8 && p.nests[row].used[j] > p.nests[row].times / 2
+}
+
+/// A function of a nest: one that is needed as a rule is made at once.
+fn Vm.late(mut vm: Vm, mut p: Prog, q: u32, c: u32) -> Value {
+    let v = vm.h.rest[q.to_u64()].elems[(c & 0x3fff).to_u64()]
+    if v is .Later(x) && wanted(p, c) { return vm.bring(mut p, x) }
+    v
+}
+
+/// The function a `Later` stands for, made now if this is the first time.
+@inline(never)
+fn Vm.bring(mut vm: Vm, mut p: Prog, x: u64) -> Value {
+    let (q, at) = (x & 0xffff_ffff, x >> 32)
+    if !(vm.h.rest[q].elems[at] is .Later(_)) { return vm.h.rest[q].elems[at] }
+    let t = vm.h.objs[q].a.to_u64()
+    let n = p.nests[t].caught.len()
+    let j = at - n - 1
+    p.nests[t].used[j] += 1
+    let fun = p.nests[t].funs[j]
+    let f = fun.to_u64()
+    let o = vm.bare_fun(p, fun, vm.h.rest[q].num)
+    let i = o.to_u64()
+    let count = p.funs[f].ups.len()
+    if count != 0 {
+        let cells: Vec<Value> = Vec.with_capacity(count)
+        for k in 0..count {
+            let from = p.funs[f].ups[k]
+            let place = from & UP_PLACE
+            if from & UP_LOCAL != 0 {
+                let (lo, hi) = (0u64, n)
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if p.nests[t].caught[mid] < place { lo = mid + 1 } else { hi = mid }
+                }
+                cells.push(vm.h.rest[q].elems[lo])
+            } else if vm.h.rest[q].elems[n] is .Obj(me) { cells.push(vm.h.rest[me.to_u64()].elems[place.to_u64()]) } else { cells.push(.Undef) }
+        }
+        vm.h.touch(i)
+        vm.h.rest[i].elems = cells
+        vm.h.debt += count * 16
+    }
+    vm.h.touch(q)
+    vm.h.rest[q].elems[at] = .Obj(o)
+    .Obj(o)
+}
+
+/// What a variable has whose cell has no plain value: an error before it is initialised, and a function that is made now otherwise.
+@inline(never)
+fn Vm.wake_cell(mut vm: Vm, mut p: Prog, k: u32, name: u32) -> Value needs { Host } fails { Thrown } {
+    let v = vm.h.cells[k.to_u64()]
+    if v is .Later(x) {
+        let f = vm.bring(mut p, x)
+        vm.h.set_cell(k, f)
+        return f
+    }
+    fail vm.dead_zone(mut p, name)
+}
+
+/// The same for a capture that is no cell.
+@inline(never)
+fn Vm.wake_up(mut vm: Vm, mut p: Prog, me: u32, at: u32, name: u32) -> Value needs { Host } fails { Thrown } {
+    let v = vm.h.rest[me.to_u64()].elems[at.to_u64()]
+    if v is .Later(x) {
+        let f = vm.bring(mut p, x)
+        vm.h.touch(me.to_u64())
+        vm.h.rest[me.to_u64()].elems[at.to_u64()] = f
+        return f
+    }
+    fail vm.dead_zone(mut p, name)
+}
+
+/// An unnamed function stored under a computed key takes its name from it.
+fn Vm.name_anonymous(mut vm: Vm, mut p: Prog, f: Value, key: u32, prefix: str) {
+    let o = if f is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Func { o } else { return }
+    if p.funs[vm.h.objs[o.to_u64()].a.to_u64()].name != A_EMPTY && prefix == "" { return }
+    // A class may have a static `name`, which stays.
+    let at = vm.h.find(o, A_NAME)
+    if at != NONE && (at >> 24).to_u8() != P_CONF && prefix == "" { return }
+    let n = vm.h.atoms.names[key.to_u64()].clone()
+    let text = if vm.h.atoms.kinds[key.to_u64()] is .Symbol { if n == "" { n } else { "[$n]" } } else { n }
+    vm.ripen(mut p, o)
+    let v = vm.s("$prefix$text")
+    vm.h.put(o, A_NAME, v, P_CONF)
+}
+
+fn Vm.def_method(mut vm: Vm, mut p: Prog, target: Value, name: Value, f: Value, flags: u32) needs { Host } fails { Thrown } {
+    let (o, m) = if target is .Obj(o) && f is .Obj(m) { (o, m) } else { return }
+    let key = if flags & PF_PRIVATE != 0 { flags >> 9 } else { vm.to_key(mut p, name)? }
+    vm.h.touch(m.to_u64())
+    vm.h.objs[m.to_u64()].b = o
+    vm.name_anonymous(mut p, f, key, if flags & PF_GET != 0 { "get " } else if flags & PF_SET != 0 { "set " } else { "" })
+    let hidden = if flags & PF_FIELD != 0 { P_ALL } else { P_HIDDEN }
+    if flags & PF_GET != 0 { return vm.define_pair(mut p, o, key, .Some(f), .None, hidden) }
+    if flags & PF_SET != 0 { return vm.define_pair(mut p, o, key, .None, .Some(f), hidden) }
+    let _ = vm.create(mut p, o, key, f, hidden)?
+}
+
+fn Vm.class(mut vm: Vm, mut p: Prog, a: u64, fun: u32, parent: Option<Value>, base: u64) needs { Host } fails { Thrown } {
+    let up = vm.protos[P_OBJECT]
+    let above = vm.protos[P_FUNCTION]
+    if parent is .Some(v) {
+        if v is .Null { up = NONE } else {
+            if !vm.is_ctor(mut p, v) {
+                let what = if v is .Obj(_) { vm.describe(mut p, v) } else { vm.to_text(mut p, v) ?? "value" }
+                fail vm.type_error(mut p, "Class extends value $what is not a constructor or null")
+            }
+            let q = vm.get(mut p, v, A_PROTOTYPE)?
+            up = if q is .Obj(x) { x } else if q is .Null { NONE } else { fail vm.type_error(mut p, "Class extends value does not have valid prototype property undefined") }
+            above = if v is .Obj(x) { x } else { above }
+        }
+    }
+    let k = vm.closure(mut p, fun, base)
+    let o = if k is .Obj(o) { o } else { return }
+    vm.regs[a] = k
+    vm.h.set_proto(o, above)
+    let q = vm.h.obj(.Plain, up)
+    vm.regs[a + 1] = .Obj(q)
+    vm.h.touch(o.to_u64())
+    vm.h.objs[o.to_u64()].b = q
+    vm.ripen(mut p, o)
+    vm.h.put(o, A_PROTOTYPE, .Obj(q), 0)
+    vm.h.put(q, A_CONSTRUCTOR, k, P_HIDDEN)
+}
+
+pub fn Vm.copy_props(mut vm: Vm, mut p: Prog, o: u32, src: Value, skip: Vec<u32>) needs { Host } fails { Thrown } {
+    let from = match src {
+        .Obj(x) => x
+        .Str(_) => vm.to_object(mut p, src)?
+        _ => return
+    }
+    if vm.h.objs[from.to_u64()].kind is .Plain && skip.len() == 0 && vm.h.slot_len(o.to_u64()) == 0 && vm.h.proto(from) == vm.h.proto(o) && vm.h.dicts[from.to_u64()] is .None {
+        // A straight copy keeps the layout, when every property is an ordinary one.
+        let s = vm.h.objs[from.to_u64()].shape
+        let at = poly_at(s, POLY_COPY)
+        let noted = vm.poly.len() != 0 && vm.poly[at].shape == s && vm.poly[at + 1].shape == POLY_COPY
+        let ok = true
+        if !noted {
+            for (_, f) in vm.h.keys(from) { if f != P_ALL { ok = false } }
+            if ok && !vm.h.shapes[s.to_u64()].dict { vm.learn_for_all(POLY_COPY, Cache { shape: s, slot: 0, holder: NONE, epoch: 0 }) }
+        }
+        let n = vm.h.objs[from.to_u64()].count
+        if ok && n.to_u64() <= INNER && vm.h.objs[o.to_u64()].flags & F_MORE == 0 {
+            vm.h.touch(o.to_u64())
+            vm.h.reshape(o.to_u64(), s)
+            vm.h.objs[o.to_u64()].near = vm.h.objs[from.to_u64()].near
+            if n.to_u64() > NEAR { vm.h.mid[o.to_u64()] = vm.h.mid[from.to_u64()] }
+            vm.h.objs[o.to_u64()].count = n
+            vm.h.debt += n.to_u64() * 16
+            return
+        }
+        if ok {
+            vm.h.reshape(o.to_u64(), vm.h.objs[from.to_u64()].shape)
+            vm.h.touch(o.to_u64())
+            let all: Vec<Value> = []
+            for k in 0..vm.h.slot_len(from.to_u64()) { all.push(vm.h.slot(from.to_u64(), k)) }
+            vm.h.slots_set(o.to_u64(), all)
+            vm.h.debt += vm.h.slot_len(from.to_u64()) * 16
+            return
+        }
+    }
+    for (k, f) in vm.own_keys(mut p, from)? {
+        if f & P_ENUM == 0 || skip.contains(k) { continue }
+        let v = vm.get(mut p, src, k)?
+        let _ = vm.create(mut p, o, k, v, P_ALL)?
+    }
+}
+
+fn Vm.delete_op(mut vm: Vm, mut p: Prog, a: u64, o: u32, key: u32) needs { Host } fails { Thrown } {
+    let gone = vm.delete(mut p, o, key)?
+    if !gone && vm.sloppy(p) {
+        vm.regs[a] = .Bool(false)
+        return
+    }
+    if !gone { let msg = "Cannot delete property '${vm.name_of(key)}' of ${vm.describe(mut p, .Obj(o))}"; fail vm.type_error(mut p, msg) }
+    vm.regs[a] = .Bool(true)
+}
+
+fn Vm.iter_next(mut vm: Vm, mut p: Prog, a: u64, it: Value, next: Value) needs { Host } fails { Thrown } {
+    if it is .Obj(o) && next is .Obj(f) && vm.h.objs[o.to_u64()].kind is .Gen && vm.h.objs[f.to_u64()].kind is .Native {
+        // A generator in the middle of things, all of this realm.
+        let (g, k) = (o.to_u64(), f.to_u64())
+        if nat_of(vm.h.objs[k].a) is .Generator_prototype_next && vm.h.rest[g].num == 1.5 && vm.h.objs[g].flags & F_DERIVED == 0 && vm.h.rest[k].num == vm.home && vm.h.rest[g].elems[0] is .Obj(me) && vm.h.rest[me.to_u64()].num == vm.home {
+            vm.ic[vm.ip].shape = IC_GEN
+            return vm.resume(mut p, o, 0, .Undef, a, .Next)?
+        }
+    }
+    if it is .Obj(o) && next is .Obj(f) && vm.h.objs[f.to_u64()].kind is .Native && vm.h.objs[o.to_u64()].kind is .ArrayIter | .MapIter {
+        let n = nat_of(vm.h.objs[f.to_u64()].a)
+        if n is .MapIterator_prototype_next | .SetIterator_prototype_next | .ArrayIterator_prototype_next | .StringIterator_prototype_next {
+            if vm.ic[vm.ip].shape < IC_TABLE || vm.ic[vm.ip].shape > IC_SIGNS || vm.ic[vm.ip].slot != f || vm.ic[vm.ip].holder != vm.h.objs[o.to_u64()].a {
+                let how = if vm.h.objs[o.to_u64()].kind is .MapIter { IC_TABLE } else if vm.h.rest[o.to_u64()].elems.len() != 0 && vm.h.rest[o.to_u64()].elems[0] is .Str(_) { IC_SIGNS } else { IC_PLACES }
+                vm.ic[vm.ip] = Cache { shape: how, slot: f, holder: vm.h.objs[o.to_u64()].a, epoch: 0 }
+            } else if vm.ic[vm.ip].epoch < 1000 { vm.news(vm.ip) }
+            match vm.step(mut p, o)? {
+                .Some(v) => vm.regs[a] = v
+                .None => vm.exhaust(mut p, vm.ip)
+            }
+            return
+        }
+    }
+    let _ = vm.enter_with(mut p, next, it, .None, a, .Next)?
+}
+
+/// How a key is called that nothing could be looked up by; an object is not asked for its text.
+fn Vm.key_said(mut vm: Vm, mut p: Prog, k: Value) -> str needs { Host } {
+    if k is .Sym(s) { return vm.name_of(s) }
+    if k is .Obj(_) {
+        let t = vm.describe(mut p, k)
+        return if t.starts_with("#<") { t } else { "" }
+    }
+    vm.to_text(mut p, k) ?? "key"
+}
+
+/// For what stands for native code, maps and sets are gone through as they are, whatever a program has made of their methods.
+pub fn Vm.inner_iter(mut vm: Vm, mut p: Prog, v: Value) -> Option<It> needs { Host } fails { Thrown } {
+    let o = if v is .Obj(o) { o.to_u64() } else { return .None }
+    if !(vm.h.objs[o].kind is .Map | .Set | .MapIter) || vm.frames.len() == 0 || !vm.inner_file(p, p.funs[vm.frames[vm.frames.len() - 1].fun.to_u64()].file) { return .None }
+    if vm.h.objs[o].kind is .MapIter { return .Some(It { o: v, next: vm.helper(mut p, "mapNext") }) }
+    let f = vm.helper(mut p, if vm.h.objs[o].kind is .Map { "mapEntries" } else { "setValues" })
+    if f is .Undef { return .None }
+    let made = vm.call(mut p, f, v, [])?
+    .Some(It { o: made, next: vm.helper(mut p, "mapNext") })
+}
+
+fn Vm.iter_slow(mut vm: Vm, mut p: Prog, v: Value) -> It needs { Host } fails { Thrown } {
+    if vm.inner_iter(mut p, v)? is .Some(it) { return it }
+    let f: Value = if v is .Undef | .Null { .Undef } else { vm.get(mut p, v, SYM_ITERATOR)? }
+    if !vm.callable(f) { fail vm.not_iterable(mut p, v) }
+    let o = vm.call(mut p, f, v, [])?
+    if !(o is .Obj(_)) { fail vm.type_error(mut p, "Result of the Symbol.iterator method is not an object") }
+    It { o, next: vm.get(mut p, o, A_NEXT)? }
+}
+
+/// One exchange of `yield*`: passes on what came in, as `next`, `throw` or `return`.
+fn Vm.delegate(mut vm: Vm, mut p: Prog, r: u64, wait: bool) -> Value needs { Host } fails { Thrown } {
+    let (o, next, mode, v) = (vm.regs[r], vm.regs[r + 1], vm.regs[r + 2], vm.regs[r + 3])
+    if mode is .Num(m) && m == 1.0 {
+        let f = vm.get(mut p, o, A_THROW)?
+        if f is .Undef | .Null {
+            vm.iter_close(mut p, o, next, false)?
+            fail vm.type_error(mut p, "The iterator does not provide a 'throw' method")
+        }
+        vm.regs[r + 2] = .Num(0.0)
+        return vm.call(mut p, f, o, [v])?
+    }
+    if mode is .Num(m) && m == 2.0 {
+        let f = vm.get(mut p, o, A_RETURN)?
+        if f is .Undef | .Null {
+            let _ = wait
+            return vm.iter_result(v, true)
+        }
+        return vm.call(mut p, f, o, [v])?
+    }
+    vm.call(mut p, next, o, [v])?
+}
+
+/// The names a for..in loop visits: enumerable, inherited ones included, each once.
+fn Vm.for_in(mut vm: Vm, mut p: Prog, v: Value) -> Value needs { Host } fails { Thrown } {
+    if v is .Undef | .Null { return vm.array([]) }
+    let at = vm.to_object(mut p, v)?
+    let shape = vm.h.objs[at.to_u64()].shape
+    let simple = vm.h.dicts[at.to_u64()] is .None && !vm.h.shapes[shape.to_u64()].dict
+    let k = (shape & 63).to_u64()
+    if simple && vm.walks.len() != 0 && vm.walks[k].shape == shape && vm.walks[k].epoch == vm.h.epoch && vm.h.objs[at.to_u64()].kind is .Plain {
+        if vm.walks[k].kept && vm.walks[k].keys is .Obj(q) { vm.learn(POLY_KEYS, Cache { shape, slot: q, holder: NONE, epoch: vm.h.epoch }) }
+        return vm.walks[k].keys
+    }
+    let up = at
+    while up != NONE {
+        if !(vm.h.objs[up.to_u64()].kind is .Plain) { simple = false }
+        up = if vm.h.objs[up.to_u64()].kind is .Proxy { NONE } else { vm.h.proto(up) }
+    }
+    let seen: Set<u32> = []
+    let out: Vec<Value> = []
+    while at != NONE {
+        for (k, f) in vm.own_keys(mut p, at)? {
+            if vm.h.atoms.kinds[k.to_u64()] is .Symbol || seen.contains(k) { continue }
+            seen.insert(k)
+            if f & P_ENUM != 0 { out.push(vm.atom_value(k)) }
+        }
+        at = vm.proto_step(mut p, at)?
+    }
+    if simple {
+        // The loop only reads its list, and no program sees it: the next loop over such an object may have the same one.
+        while vm.walks.len() < 64 { vm.walks.push(Walk { shape: NONE, epoch: 0, keys: .Undef, kept: false }) }
+        let keys = vm.array(move out)
+        if vm.kept_since != vm.h.epoch {
+            vm.kept.clear()
+            vm.kept_since = vm.h.epoch
+        }
+        let kept = vm.kept.len() < 1000
+        if keys is .Obj(q) {
+            // For whoever goes through them to see that the object still has its layout, so all of them.
+            vm.h.rest[q.to_u64()].num = std.f64.from_bits(shape.to_u64() + 1)
+            if kept {
+                vm.kept.push(keys)
+                vm.learn(POLY_KEYS, Cache { shape, slot: q, holder: NONE, epoch: vm.h.epoch })
+            }
+        }
+        vm.walks[k] = Walk { shape, epoch: vm.h.epoch, keys, kept }
+        return keys
+    }
+    vm.array(move out)
+}
+
+/// What a function got by binding `call`, or any other of the machine's own, really does: which that is, and whether the first
+/// argument is its `this`.
+/// The program's function that `o` was made of by `call.bind(f)`, or NONE.
+fn Vm.uncurried(vm: Vm, o: u32) -> u32 {
+    let i = o.to_u64()
+    if !(vm.h.objs[i].kind is .Bound) || vm.h.rest[i].elems.len() != 2 { return NONE }
+    if vm.h.rest[i].elems[0] is .Obj(g) && vm.h.objs[g.to_u64()].kind is .Native && vm.h.rest[g.to_u64()].num == vm.home && nat_of(vm.h.objs[g.to_u64()].a) is .Function_prototype_call && vm.h.rest[i].elems[1] is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Func && vm.h.rest[q.to_u64()].num == vm.home { q } else { NONE }
+}
+
+fn Vm.really(vm: Vm, o: u32) -> (u32, bool) {
+    let r = vm.h.rest[o.to_u64()].elems.len()
+    if r != 2 { return (NONE, false) }
+    let (f, this) = (vm.h.rest[o.to_u64()].elems[0], vm.h.rest[o.to_u64()].elems[1])
+    if !(f is .Obj(g) && vm.h.objs[g.to_u64()].kind is .Native && vm.h.rest[g.to_u64()].num == vm.home) { return (NONE, false) }
+    let to = if f is .Obj(g) { g } else { return (NONE, false) }
+    if !(nat_of(vm.h.objs[to.to_u64()].a) is .Function_prototype_call) { return (NONE, false) }
+    if this is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Native && vm.h.rest[q.to_u64()].num == vm.home { return (q, true) }
+    (NONE, false)
+}
+
+fn Vm.add_dispose(mut vm: Vm, mut p: Prog, list: Value, v: Value, wait: bool) needs { Host } fails { Thrown } {
+    let o = if list is .Obj(o) { o } else { return }
+    if v is .Undef | .Null { return }
+    let f: Value = if wait { vm.get(mut p, v, SYM_ASYNC_DISPOSE)? } else { .Undef }
+    if f is .Undef | .Null { f = vm.get(mut p, v, SYM_DISPOSE)? }
+    if !vm.callable(f) { fail vm.type_error(mut p, "Symbol(Symbol.${if wait { "asyncDispose" } else { "dispose" }}) is not a function") }
+    vm.h.touch(o.to_u64())
+    vm.h.rest[o.to_u64()].elems.push(v)
+    vm.h.touch(o.to_u64())
+    vm.h.rest[o.to_u64()].elems.push(f)
+    vm.h.rest[o.to_u64()].elems.push(.Bool(wait))
+}
+
+/// Runs disposers, last first, folding errors together. Stops after one that must be awaited, leaving what
+/// to wait for in the register after the list, and null there when all have run.
+fn Vm.dispose(mut vm: Vm, mut p: Prog, a: u64, fin: u64, failed: bool) needs { Host } fails { Thrown } {
+    if failed { return vm.suppress(mut p, fin, vm.regs[a])? }
+    let o = if vm.regs[a] is .Obj(o) { o.to_u64() } else { return }
+    vm.regs[a + 1] = .Null
+    while vm.h.rest[o].elems.len() >= 3 {
+        let n = vm.h.rest[o].elems.len()
+        let (v, f, wait) = (vm.h.rest[o].elems[n - 3], vm.h.rest[o].elems[n - 2], vm.h.rest[o].elems[n - 1])
+        vm.h.rest[o].elems.truncate(n - 3)
+        let r = try { vm.call(mut p, f, v, [])? } catch {
+            Thrown { .. } => {
+                let e = vm.exc
+                vm.suppress(mut p, fin, e)?
+                continue
+            }
+        }
+        if wait is .Bool(true) {
+            vm.regs[a + 1] = .Obj(vm.as_promise(mut p, r, .Undef)?)
+            return
+        }
+    }
+}
+
+fn Vm.suppress(mut vm: Vm, mut p: Prog, fin: u64, e: Value) needs { Host } fails { Thrown } {
+    if vm.regs[fin] is .Num(k) && k == 1.0 {
+        let make = vm.helper(mut p, "suppressed")
+        vm.regs[fin + 1] = vm.call(mut p, make, .Undef, [e, vm.regs[fin + 1]])?
+    } else {
+        vm.regs[fin] = .Num(1.0)
+        vm.regs[fin + 1] = e
+    }
+}
+
+/// `import.meta` of a file, made once.
+fn Vm.meta(mut vm: Vm, mut p: Prog, file: u32) -> Value needs { Host } fails { Thrown } {
+    let f = file.to_u64()
+    while vm.metas.len() <= f { vm.metas.push(.Undef) }
+    if vm.metas[f] is .Undef && vm.hooks.meta is .Obj(_) {
+        let o = vm.h.obj(.Plain, NONE)
+        vm.metas[f] = .Obj(o)
+        let args = [vm.modules[f].host, Value.Obj(o)]
+        let hook = vm.hooks.meta
+        let _ = vm.call(mut p, hook, .Undef, args)?
+    }
+    if vm.metas[f] is .Undef {
+        let path = p.files[f].path.clone()
+        let o = vm.h.obj(.Plain, NONE)
+        let list: [(str, str); 3] = [("dirname", directory(path)), ("filename", path.clone()), ("url", if path.starts_with("node:") { path.clone() } else { "file://$path" })]
+        for (k, v) in list {
+            let key = vm.h.atoms.intern(k)
+            let x = vm.s(v)
+            vm.h.put(o, key, x, P_ALL)
+        }
+        vm.h.put(o, A_MAIN, .Bool(f == vm.main), P_ALL)
+        vm.metas[f] = .Obj(o)
+    }
+    vm.metas[f]
+}

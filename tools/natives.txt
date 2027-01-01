@@ -1,0 +1,468 @@
+# path  length  [=family]  [new]
+Function 1 new
+Function.prototype.call 1
+Function.prototype.apply 2
+Reflect.apply 3
+Function.prototype.bind 1
+Function.prototype.toString 0
+Function.prototype.@hasInstance 1
+Generator.prototype.next 1
+Generator.prototype.return 1
+Generator.prototype.throw 1
+AsyncGenerator.prototype.next 1
+AsyncGenerator.prototype.return 1
+AsyncGenerator.prototype.throw 1
+Object 1 new
+Object.keys 1 =listing
+Object.values 1 =listing
+Object.entries 1 =listing
+Object.getOwnPropertyNames 1 =listing
+Object.getOwnPropertySymbols 1 =listing
+Object.assign 2
+Object.freeze 1 =lock
+Object.seal 1 =lock
+Object.preventExtensions 1 =lock
+Object.isFrozen 1 =lock
+Object.isSealed 1 =lock
+Object.isExtensible 1 =lock
+Object.getPrototypeOf 1
+Object.setPrototypeOf 2
+Object.create 2
+Object.defineProperty 3
+Object.getOwnPropertyDescriptor 2
+Object.is 2
+Object.hasOwn 2
+Object.prototype.hasOwnProperty 1
+Object.prototype.isPrototypeOf 1
+Object.prototype.propertyIsEnumerable 1
+Object.prototype.toString 0
+Object.prototype.valueOf 0
+%ownKeys 1
+%namedKeys 3
+%setAs 4
+%getAs 3
+%define 3
+%has 2
+%delete 2
+%setProtoOf 2
+Array 1 new
+Array.isArray 1
+Array.prototype.push 1 =mutate
+Array.prototype.pop 0 =mutate
+Array.prototype.shift 0 =mutate
+Array.prototype.unshift 1 =mutate
+Array.prototype.splice 2 =mutate
+Array.prototype.reverse 0 =mutate
+Array.prototype.fill 1 =mutate
+Array.prototype.slice 2
+Array.prototype.concat 1
+Array.prototype.join 1
+Array.prototype.indexOf 1 =search
+Array.prototype.lastIndexOf 1 =search
+Array.prototype.includes 1 =search
+Array.prototype.keys 0 =iterate
+Array.prototype.values 0 =iterate
+Array.prototype.entries 0 =iterate
+ArrayIterator.prototype.next 0
+%sortPlain 1
+%sortNumbers 2
+%fast 1
+%obj 1
+%isError 1
+%prevent 1
+%desc 1
+String 1 new
+String.fromCharCode 1
+String.fromCodePoint 1
+String.prototype.toString 0 =unbox
+String.prototype.valueOf 0 =unbox
+String.prototype.charAt 1 =string
+String.prototype.charCodeAt 1 =string
+String.prototype.codePointAt 1 =string
+String.prototype.concat 1
+String.prototype.at 1 =string
+String.prototype.indexOf 1 =string
+String.prototype.lastIndexOf 1 =string
+String.prototype.includes 1 =string
+String.prototype.startsWith 1 =string
+String.prototype.endsWith 1 =string
+String.prototype.slice 2 =string
+String.prototype.substring 2 =string
+String.prototype.substr 2 =string
+String.prototype.toUpperCase 0 =string
+String.prototype.toLowerCase 0 =string
+String.prototype.trim 0 =string
+String.prototype.trimStart 0 =string
+String.prototype.trimEnd 0 =string
+String.prototype.padStart 2 =string
+String.prototype.padEnd 2 =string
+String.prototype.repeat 1 =string
+String.prototype.localeCompare 1 =string
+String.prototype.normalize 0 =string
+String.prototype.isWellFormed 0 =string
+String.prototype.toWellFormed 0 =string
+String.prototype.@iterator 0 =string
+%split 3
+%itemsOf 1
+%uriEncode 2
+%uriDecode 2
+%compareText 2
+Number 1 new
+Number.prototype.toString 1
+Number.prototype.valueOf 0 =unbox
+Number.prototype.toFixed 1 =digits
+Number.prototype.toPrecision 1 =digits
+Number.prototype.toExponential 1 =digits
+Number.isInteger 1 =numeric
+Number.isSafeInteger 1 =numeric
+Number.isFinite 1 =numeric
+Number.isNaN 1 =numeric
+isNaN 1 =numeric
+isFinite 1 =numeric
+parseInt 2
+parseFloat 1
+Boolean 1 new
+Boolean.prototype.toString 0 =unbox
+Boolean.prototype.valueOf 0 =unbox
+Symbol 0
+Symbol.for 1
+Symbol.keyFor 1
+Symbol.prototype.toString 0 =unbox
+Symbol.prototype.valueOf 0 =unbox
+%symbolText 1
+BigInt 1 new
+BigInt.asIntN 2 =big_wrap
+BigInt.asUintN 2 =big_wrap
+BigInt.prototype.toString 0
+BigInt.prototype.valueOf 0 =unbox
+Error 1 new =make_error
+TypeError 1 new =make_error
+RangeError 1 new =make_error
+SyntaxError 1 new =make_error
+ReferenceError 1 new =make_error
+EvalError 1 new =make_error
+URIError 1 new =make_error
+Error.captureStackTrace 1
+Error.prototype.toString 0
+Math.abs 1 =math1
+Math.acos 1 =math1
+Math.acosh 1 =math1
+Math.asin 1 =math1
+Math.asinh 1 =math1
+Math.atan 1 =math1
+Math.atanh 1 =math1
+Math.cbrt 1 =math1
+Math.ceil 1 =math1
+Math.clz32 1 =math1
+Math.cos 1 =math1
+Math.cosh 1 =math1
+Math.exp 1 =math1
+Math.expm1 1 =math1
+Math.floor 1 =math1
+Math.fround 1 =math1
+Math.f16round 1 =math1
+Math.log 1 =math1
+Math.log10 1 =math1
+Math.log1p 1 =math1
+Math.log2 1 =math1
+Math.round 1 =math1
+Math.sign 1 =math1
+Math.sin 1 =math1
+Math.sinh 1 =math1
+Math.sqrt 1 =math1
+Math.tan 1 =math1
+Math.tanh 1 =math1
+Math.trunc 1 =math1
+Math.atan2 2 =math2
+Math.pow 2 =math2
+Math.imul 2 =math2
+Math.max 2 =mathn
+Math.min 2 =mathn
+Math.hypot 2 =mathn
+Math.random 0
+%jsonParse 1
+JSON.stringify 3
+Map 0 new =make_table
+Set 0 new =make_table
+WeakMap 0 new =make_table
+WeakSet 0 new =make_table
+Map.prototype.get 1 =table
+Map.prototype.set 2 =table
+Map.prototype.has 1 =table
+Map.prototype.delete 1 =table
+Map.prototype.clear 0 =table
+Map.prototype.keys 0 =table
+Map.prototype.values 0 =table
+Map.prototype.entries 0 =table
+Set.prototype.add 1 =table
+Set.prototype.has 1 =table
+Set.prototype.delete 1 =table
+Set.prototype.clear 0 =table
+Set.prototype.values 0 =table
+Set.prototype.entries 0 =table
+WeakMap.prototype.get 1 =table
+WeakMap.prototype.set 2 =table
+WeakMap.prototype.has 1 =table
+WeakMap.prototype.delete 1 =table
+WeakSet.prototype.add 1 =table
+WeakSet.prototype.has 1 =table
+WeakSet.prototype.delete 1 =table
+%tableSize 1
+MapIterator.prototype.next 0
+SetIterator.prototype.next 0
+StringIterator.prototype.next 0
+RegExp 2 new
+RegExp.prototype.exec 1
+%regexParts 1
+%put 3
+%regexFlags 1
+%regexTwin 1
+%easyUrl 2
+%regexHas 2
+%regexFirst 3
+%newList 1
+%matches 4
+%weave 2
+%swap 4
+%tries 2
+Proxy 2 new
+%proxyParts 1
+%promiseInit 1
+%promiseThen 4
+%promiseLast 2
+%promiseJoin 3
+%promiseOf 1
+%promiseResolve 2
+%promiseReject 2
+%promiseState 1
+ArrayBuffer 1 new
+%bufferSlice 3
+%bufferSize 1
+%typedNew 5
+%strictAll 0
+%traceGc 1
+%wasmEntry 1
+%wasmUrl 2
+%resolver 1
+%oneOf 4
+%lengthGetter 2
+%typedInfo 1
+%typedTag 1
+%typedPart 2
+%typedView 5
+%typedMake 3
+%typedPaste 3
+%statFill 2
+%typedCut 4
+%typedFill 2
+TypedArray.prototype.keys 0 =typed_iterate
+TypedArray.prototype.values 0 =typed_iterate
+TypedArray.prototype.entries 0 =typed_iterate
+TypedArray.prototype.indexOf 1 =typed_search
+TypedArray.prototype.lastIndexOf 1 =typed_search
+TypedArray.prototype.includes 1 =typed_search
+TypedArray.prototype.fill 1
+TypedArray.prototype.subarray 2
+TypedArray.prototype.slice 2
+TypedArray.prototype.set 1
+TypedArray.prototype.sort 1
+%bufCompare 2
+%bufCopy 5
+%bufFill 4
+%atob 1
+%btoa 1
+%utf8 1
+%utf8Text 1
+%viewGet 4
+%viewSet 5
+%viewAt 4
+%viewPut 5
+%typedCopy 5
+%kind 1
+%def 2
+%useProto 2
+%protoOf 1
+%global 0
+%symbol 1
+%isCtor 1
+%construct 3
+%hide 1
+%funInfo 1
+%date 1
+%dateSet 2
+%dateGet 3
+%dateIso 1
+%dateIs 1
+%zone 1
+%zoneGone 0
+%zoneNamed 2
+%dateOf 8
+%dateWith 8
+%dateParse 1
+%dateText 2
+%toUTC 1
+%enqueue 1
+%tick 2
+%iterParts 1
+%timer 4
+%clearTimer 1
+%write 2
+%now 0
+%clock 0
+%realPath 1
+%readFile 2
+%writeFile 3
+%stat 1
+%readDir 1
+%mkdir 2
+%remove 2
+%rename 2
+%env 0
+%argv 0
+%cwd 0
+%exit 1
+%pid 0
+%memory 0
+%gc 0
+%scrub 0
+%compile 6
+%realm 0
+%inRealm 2
+%realmOf 1
+%realmGlobal 2
+%sym 2
+%fn 2
+%at 1
+%snapshot 4
+%restore 3
+%seed 1
+%cc 1
+%cross 6
+%inToken 2
+%errno 0
+%addr 1
+%module 4
+%moduleOf 2
+%moduleRequests 1
+%moduleLink 2
+%moduleReady 1
+%modulePrepare 1
+%moduleRun 1
+%moduleSpace 1
+%moduleSet 3
+%moduleAwaits 1
+%hostOf 2
+%hook 2
+%drain 1
+%promiseEvents 0
+%bufText 4
+%bufWrite 5
+%bufTake 5
+%bufSeek 4
+%bufSay 5
+%bufPut 4
+%cloned 1
+%bufBytes 2
+%bufFind 5
+%utf8Length 1
+%wide 1
+%private 1
+%thrown 0
+%whereOf 1
+%funAt 1
+%exiting 0
+%bufferBytes 0
+%weakList 1
+%unbox 1
+%viewInit 4
+%viewParts 1
+%viewed 2
+%bufferMode 1
+%bufferMax 1
+%bufferResize 2
+%track 1
+%isShared 1
+%detach 1
+%sharedNew 3
+%sharedTo 1
+%sharedAt 2
+%farBuffer 4
+%peek 2
+%poke 3
+%hub 0
+%lock 1
+%cap 1
+%most 1
+%worker 0
+%threadEntry 0
+%atomic 5
+%sleep 1
+%hiddenHook 1
+%setHidden 2
+%sites 1
+%promiseHooks 4
+%deadline 2
+%expired 1
+%trap 1
+%bell 1
+%isPromise 1
+%arrow 1
+%collections 1
+%watchText 2
+%clean 0
+%endedTexts 0
+%heapOf 1
+%madeBy 2
+%lazy 2
+%wasmModule 1
+%wasmParts 1
+%wasmBytes 3
+%wasmInstance 2
+%wasmHost 2
+%wasmSig 1
+%wasmSeen 1
+%wasmCall 2
+%wasmMemory 3
+%wasmGrow 2
+%wasmLimits 1
+%wasmBuffer 2
+%wasmOwned 1
+%wasmTable 4
+%wasmTableOf 5
+%wasmGlobal 2
+%wasmGlobalOf 4
+%wasmKey 0
+%debugHook 1
+%debugFiles 2
+%debugSource 1
+%debugMarks 1
+%debugPoint 2
+%debugArm 1
+%debugStep 2
+%debugErrors 1
+%debugFrames 0
+%debugScope 1
+%debugEval 2
+%debugTick 1
+%lexNames 0
+%pure 1
+%cover 1
+%coverage 1
+%lastMatch 0
+%putMatch 1
+%heapPicture 2
+%debugWhere 1
+%nothing 0
+%awaitSpot 1
+%stackOf 1
+%stackPut 2
+%natives 1
+%undetectable 0
+%sameShape 2
+%whoHolds 1
+%moduleKeep 1
+%refused 1
+%offsetOf 1
+%frame 1
+%fuse 0
+%jit 1

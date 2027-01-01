@@ -1,0 +1,914 @@
+/// Bytes, dates, files and what the prelude needs to reach the machine underneath.
+namespace vein
+
+fn n_Function(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let args: Vec<Value> = []
+    for k in 0..a.n { args.push(vm.arg(a, k)) }
+    let list = vm.array(args)
+    vm.pins.push(list)
+    let make = vm.helper(mut p, "code")
+    let kind = vm.s("function")
+    let r = try vm.call(mut p, make, .Undef, [kind, list, a.nt])
+    let _ = vm.pins.pop() ?? .Undef
+    r?
+}
+
+// Typed arrays: `a` the element type, `b` the byte offset, `num` the length, `elems` the buffer object.
+
+pub const T_NAMES: [str; 12] = ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "Float16Array"]
+const T_SIZE: [u32; 12] = [1, 1, 1, 2, 2, 4, 4, 4, 8, 8, 8, 2]
+
+fn Heap.load(h: Heap, buf: u64, at: u64, size: u32, little: bool) -> u64 needs { Host } {
+    let v: u64 = 0
+    if h.far[buf] != 0 {
+        v = Host.peek(far_data(h.far[buf]) + at, size)
+        return if little { v } else { turn(v, size) }
+    }
+    // Written out, these become one load.
+    if little && size == 8 {
+        let b = h.buffers[buf][at..at + 8]
+        return b[0].to_u64() | b[1].to_u64() << 8 | b[2].to_u64() << 16 | b[3].to_u64() << 24 | b[4].to_u64() << 32 | b[5].to_u64() << 40 | b[6].to_u64() << 48 | b[7].to_u64() << 56
+    }
+    if little && size == 4 {
+        let b = h.buffers[buf][at..at + 4]
+        return b[0].to_u64() | b[1].to_u64() << 8 | b[2].to_u64() << 16 | b[3].to_u64() << 24
+    }
+    for k in 0..size.to_u64() {
+        let i = if little { size.to_u64() - 1 - k } else { k }
+        v = v << 8 | h.buffers[buf][at + i].to_u64()
+    }
+    v
+}
+
+fn Heap.store(mut h: Heap, buf: u64, at: u64, size: u32, little: bool, v0: u64) needs { Host } {
+    let v = v0
+    if h.far[buf] != 0 {
+        Host.poke(far_data(h.far[buf]) + at, size, if little { v } else { turn(v, size) })
+        return
+    }
+    for k in 0..size.to_u64() {
+        let i = if little { k } else { size.to_u64() - 1 - k }
+        h.buffers[buf][at + i] = (v & 255).to_u8()
+        v >>= 8
+    }
+}
+
+fn Vm.decode(mut vm: Vm, t: u32, v: u64) -> Value {
+    match t {
+        0 => .Num(if v >= 128 { v.to_f64() - 256.0 } else { v.to_f64() })
+        3 => .Num(if v >= 32768 { v.to_f64() - 65536.0 } else { v.to_f64() })
+        5 => .Num(v.to_u32().to_i32().to_f64())
+        7 => .Num(std.f32.from_bits(v.to_u32()).to_f64())
+        8 => .Num(std.f64.from_bits(v))
+        9 => vm.h.big(Big.from_i64(v.to_i64()))
+        10 => vm.h.big(Big.from_u64(v))
+        11 => .Num(from_half(v))
+        _ => .Num(v.to_f64())
+    }
+}
+
+/// Numbers of 16 bits: one for the sign, five for the exponent, ten for the rest.
+pub fn from_half(v: u64) -> f64 {
+    let (e, m) = (v >> 10 & 31, (v & 1023).to_f64())
+    let x = if e == 0 { m / 16777216.0 } else if e == 31 { if m == 0.0 { std.f64.INFINITY } else { std.f64.NAN } } else { (1024.0 + m) * std.f64.from_bits(e + 1023 - 25 << 52) }
+    if v >> 15 != 0 { -x } else { x }
+}
+
+pub fn to_half(x: f64) -> u64 {
+    if x != x { return 0x7e00 }
+    let sign = std.f64.to_bits(x) >> 63 << 15
+    let a = std.f64.abs(x)
+    if a >= 65520.0 { return sign | 0x7c00 }
+    if a < 0.00006103515625 { return sign | std.f64.round_ties_even(a * 16777216.0).to_u64() }
+    // The exponent of `a`, kept as it is written: 1023 stands for zero.
+    let e = std.f64.to_bits(a) >> 52
+    let m = std.f64.round_ties_even(a / std.f64.from_bits(e - 10 << 52)).to_u64()
+    sign | (e - 1008 << 10) + (m - 1024)
+}
+
+fn encode(t: u32, x: f64) -> u64 {
+    match t {
+        2 => if !(x > 0.0) { 0 } else if x >= 255.0 { 255 } else { std.f64.round_ties_even(x).to_u64() }
+        7 => std.f32.to_bits(x.to_f32()).to_u64()
+        8 => std.f64.to_bits(x)
+        11 => to_half(x)
+        _ => to_uint32(x).to_u64()
+    }
+}
+
+fn Vm.to_element(mut vm: Vm, mut p: Prog, t: u32, x: Value) -> u64 needs { Host } fails { Thrown } { if t == 9 || t == 10 { vm.to_big(mut p, x)?.to_u64() } else { encode(t, if x is .Num(n) { n } else { vm.to_num(mut p, x)? }) } }
+
+pub fn Vm.typed_get(mut vm: Vm, o: u32, i: u64) -> Value needs { Host } {
+    let k = o.to_u64()
+    if i.to_f64() >= vm.h.rest[k].num { return .Undef }
+    let t = vm.h.objs[k].a
+    let buf = vm.buffer_of(o)
+    if t == 1 && vm.h.far[buf] == 0 { return .Num(vm.h.buffers[buf][vm.h.start(k) + i].to_f64()) }
+    let size = T_SIZE[t.to_u64()]
+    let v = vm.h.load(buf, vm.h.start(k) + i * size.to_u64(), size, true)
+    vm.decode(t, v)
+}
+
+@inline
+fn Vm.buffer_of(vm: Vm, o: u32) -> u64 { if vm.h.rest[o.to_u64()].elems[0] is .Obj(b) { vm.h.objs[b.to_u64()].a.to_u64() } else { 0 } }
+
+/// Writes a number that is known to be in range and not a bigint's.
+pub fn Vm.typed_put(mut vm: Vm, o: u32, i: u64, x: f64) needs { Host } {
+    let k = o.to_u64()
+    let t = vm.h.objs[k].a
+    let buf = vm.buffer_of(o)
+    let at = vm.h.start(k)
+    if t == 1 && x >= 0.0 && x < 256.0 && vm.h.far[buf] == 0 {
+        vm.h.buffers[buf][at + i] = x.to_u8()
+        return
+    }
+    let size = T_SIZE[t.to_u64()]
+    vm.h.store(buf, at + i * size.to_u64(), size, true, encode(t, x))
+}
+
+pub fn Vm.typed_set(mut vm: Vm, mut p: Prog, o: u32, i: u64, x: Value) needs { Host } fails { Thrown } {
+    let k = o.to_u64()
+    let t = vm.h.objs[k].a
+    let v = vm.to_element(mut p, t, x)?
+    if i.to_f64() >= vm.h.rest[k].num { return }
+    let size = T_SIZE[t.to_u64()]
+    vm.h.store(vm.buffer_of(o), vm.h.start(k) + i * size.to_u64(), size, true, v)
+}
+
+pub fn Vm.new_buffer(mut vm: Vm, proto: u32, move bytes: Vec<u8>) -> u32 {
+    let o = vm.h.obj(.Buffer, proto)
+    vm.h.debt += bytes.len()
+    let id = vm.h.free_buffers.pop() ?? NONE
+    if id == NONE {
+        id = vm.h.buffers.len().to_u32()
+        vm.h.buffers.push(move bytes)
+        vm.h.far.push(0)
+    } else {
+        vm.h.buffers[id.to_u64()] = move bytes
+    }
+    vm.h.objs[o.to_u64()].a = id
+    o
+}
+
+fn n_ArrayBuffer(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if a.nt is .Undef { fail vm.type_error(mut p, "Constructor ArrayBuffer requires 'new'") }
+    let n = vm.to_int(mut p, vm.arg(a, 0))?
+    if n < 0.0 || n > 9007199254740991.0 { fail vm.range_error(mut p, "Invalid array buffer length") }
+    let max = if vm.arg(a, 1) is .Obj(_) { vm.get(mut p, vm.arg(a, 1), A_MAX_BYTE_LENGTH)? } else { Value.Undef }
+    let most = if max is .Undef { -1.0 } else { vm.to_int(mut p, max)? }
+    if !(max is .Undef) && (most < n || most > 9007199254740991.0) { fail vm.range_error(mut p, "Invalid array buffer max length") }
+    let proto = vm.proto_from(mut p, a.nt, P_BUFFER)?
+    if n >= 1073741824.0 && most < 0.0 {
+        // A big one is a block from C, which comes empty without anybody writing to all of it.
+        let (at, _) = Host.ccall(Host.symbol("", "calloc"), [1, FAR_HEAD + n.to_u64()])
+        if at == 0 { fail vm.range_error(mut p, "Array buffer allocation failed") }
+        Host.poke(at, 8, n.to_u64())
+        Host.poke(at + 8, 8, 1)
+        let o = vm.far_buffer(proto, at)
+        vm.h.objs[o.to_u64()].b = 0
+        vm.h.debt += n.to_u64()
+        return .Obj(o)
+    }
+    if n > 68719476736.0 { fail vm.range_error(mut p, "Array buffer allocation failed") }
+    let o = vm.new_buffer(proto, Vec.filled(n.to_u64(), 0u8))
+    vm.h.rest[o.to_u64()].num = most + 1.0
+    .Obj(o)
+}
+
+fn Vm.want_buffer(mut vm: Vm, mut p: Prog, v: Value) -> u64 needs { Host } fails { Thrown } {
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Buffer { return vm.h.objs[o.to_u64()].a.to_u64() }
+    fail vm.type_error(mut p, "First argument must be an ArrayBuffer")
+}
+
+fn n_X_bufferSlice(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let b = vm.want_buffer(mut p, vm.arg(a, 0))?
+    let n = vm.h.extent(b)
+    let from = vm.clamp(mut p, vm.arg(a, 1), n, 0)?
+    let to = vm.clamp(mut p, vm.arg(a, 2), n, n)?
+    let out: Vec<u8> = []
+    if to > from { out = vm.h.bytes(b, from, to) }
+    .Obj(vm.new_buffer(vm.protos[P_BUFFER], move out))
+}
+
+fn n_X_bufferSize(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Buffer { return .Num(vm.h.extent(vm.h.objs[o.to_u64()].a.to_u64()).to_f64()) }
+    .Undef
+}
+
+/// `%typedNew(type, buffer, byteOffset, length, newTarget)`; the arguments are already checked.
+fn n_X_typedNew(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let proto = vm.proto_from(mut p, vm.arg(a, 4), P_TYPED)?
+    let o = vm.h.obj(.Typed, proto)
+    let i = o.to_u64()
+    vm.h.touch(i)
+    vm.h.rest[i].elems = [vm.arg(a, 1)]
+    vm.h.objs[i].a = vm.to_num(mut p, vm.arg(a, 0))?.to_u32()
+    let start = vm.to_num(mut p, vm.arg(a, 2))?.to_u64()
+    vm.h.start_at(i, start)
+    vm.h.rest[i].num = vm.to_num(mut p, vm.arg(a, 3))?
+    vm.stretchy(o)
+    .Obj(o)
+}
+
+/// `%typedMake(type, length, newTarget)`: one with a buffer of its own; undefined when that would be a large one.
+fn n_X_typedMake(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (t, n) = if vm.arg(a, 0) is .Num(t) && vm.arg(a, 1) is .Num(n) { (t.to_u32(), n) } else { return .Undef }
+    let size = n * T_SIZE[t.to_u64()].to_f64()
+    if !(n >= 0.0 && size < 1073741824.0) { return .Undef }
+    let proto = vm.proto_from(mut p, vm.arg(a, 2), P_TYPED)?
+    let b = vm.new_buffer(vm.protos[P_BUFFER], Vec.filled(size.to_u64(), 0u8))
+    .Obj(vm.typed_on(t, b, proto, n))
+}
+
+/// `%typedPaste(to, from, at)`: `set` where both are of one type and it all fits. True if that was all.
+fn n_X_typedPaste(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (t, s) = if vm.arg(a, 0) is .Obj(t) && vm.arg(a, 1) is .Obj(s) && vm.h.objs[t.to_u64()].kind is .Typed && vm.h.objs[s.to_u64()].kind is .Typed { (t, s) } else { return .Undef }
+    let (i, k) = (t.to_u64(), s.to_u64())
+    let at = if vm.arg(a, 2) is .Num(x) && x >= 0.0 && x < 4503599627370496.0 && std.f64.trunc(x) == x { x } else { return .Undef }
+    let n = vm.h.rest[k].num
+    let (x, y) = (vm.buffer_of(s), vm.buffer_of(t))
+    if vm.h.objs[i].a != vm.h.objs[k].a || n == 0.0 || at + n > vm.h.rest[i].num || x == y { return .Undef }
+    // Whoever has something of their own in the way is to be asked.
+    if vm.h.shapes[vm.h.objs[k].shape.to_u64()].count != 0 || !(vm.h.dicts[k] is .None) { return .Undef }
+    let size = T_SIZE[vm.h.objs[i].a.to_u64()].to_u64()
+    let from = vm.h.start(k)
+    vm.h.paste(y, vm.h.start(i) + at.to_u64() * size, vm.h.bytes(x, from, from + n.to_u64() * size))
+    .Bool(true)
+}
+
+/// `%typedCut(view, from, to, newTarget)`: a new one of the same type with those of its elements, and a buffer of its own; undefined
+/// when they are not all there.
+fn n_X_typedCut(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let s = if vm.arg(a, 0) is .Obj(s) && vm.h.objs[s.to_u64()].kind is .Typed { s } else { return .Undef }
+    let (from, to) = if vm.arg(a, 1) is .Num(x) && vm.arg(a, 2) is .Num(y) && x >= 0.0 && x < y && y <= vm.h.rest[s.to_u64()].num { (x.to_u64(), y.to_u64()) } else { return .Undef }
+    let proto = vm.proto_from(mut p, vm.arg(a, 3), P_TYPED)?
+    let t = vm.h.objs[s.to_u64()].a
+    let size = T_SIZE[t.to_u64()].to_u64()
+    let start = vm.h.start(s.to_u64())
+    let b = vm.new_buffer(vm.protos[P_BUFFER], vm.h.bytes(vm.buffer_of(s), start + from * size, start + to * size))
+    .Obj(vm.typed_on(t, b, proto, (to - from).to_f64()))
+}
+
+/// A typed array over all of a buffer nobody else has yet.
+fn Vm.typed_on(mut vm: Vm, t: u32, b: u32, proto: u32, n: f64) -> u32 {
+    vm.h.rest[b.to_u64()].num = 0.0
+    let o = vm.h.obj(.Typed, proto)
+    let i = o.to_u64()
+    vm.h.touch(i)
+    vm.h.rest[i].elems.truncate(0)
+    vm.h.rest[i].elems.push(.Obj(b))
+    vm.h.objs[i].a = t
+    vm.h.start_at(i, 0)
+    vm.h.rest[i].num = n
+    o
+}
+
+/// `%statFill(statx, array)`: what the `struct statx` in the first says, in the order Node has it, as numbers.
+fn n_X_statFill(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (s, t) = if vm.arg(a, 0) is .Obj(s) && vm.arg(a, 1) is .Obj(t) && vm.h.objs[s.to_u64()].kind is .Typed && vm.h.objs[t.to_u64()].kind is .Typed { (s, t) } else { return .Undef }
+    if vm.h.objs[t.to_u64()].a != 8 || vm.h.rest[t.to_u64()].num < 18.0 || vm.h.rest[s.to_u64()].num < 144.0 { return .Undef }
+    let (x, from) = (vm.buffer_of(s), vm.h.start(s.to_u64()))
+    let b = vm.h.bytes(x, from, from + 144)
+    // Where each stands and how: 0 is a 32-bit number, 1 a 16-bit one, 2 a signed 64-bit one, 3 the two halves of a device.
+    let l: [(u64, u32); 18] = [(136, 3), (28, 1), (16, 0), (20, 0), (24, 0), (128, 3), (4, 0), (32, 2), (40, 2), (48, 2), (64, 2), (72, 0), (112, 2), (120, 0), (96, 2), (104, 0), (80, 2), (88, 0)]
+    let out: Vec<u8> = Vec.with_capacity(144)
+    for (o, how) in l {
+        let v = if how == 2 { std.bytes.load_u64_le(b, o).to_i64().to_f64() } else {
+            let x = std.bytes.load_u32_le(b, o).to_u64()
+            if how == 1 { x &= 0xffff }
+            if how == 3 {
+                let y = std.bytes.load_u32_le(b, o + 4).to_u64()
+                x = (y & 0xff) + ((x & 0xfff) << 8) + ((y & 0xffffff00) << 12 & 0xffffffff)
+            }
+            x.to_f64()
+        }
+        out.push_u64_le(std.f64.to_bits(v))
+    }
+    vm.h.paste(vm.buffer_of(t), vm.h.start(t.to_u64()), out)
+    vm.arg(a, 1)
+}
+
+/// `%typedView(type, buffer, byteOffset, length, newTarget)`: the same where there is nothing to say against the arguments and no
+/// conversion to do; otherwise undefined.
+fn n_X_typedView(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let t = if vm.arg(a, 0) is .Num(t) { t.to_u32() } else { return .Undef }
+    vm.typed_view(mut p, t, vm.arg(a, 1), vm.arg(a, 2), vm.arg(a, 3), vm.arg(a, 4))?
+}
+
+/// Which class made a view of a buffer last, of which type and layout, for `quick_view`.
+@derive(Copy)
+pub struct Viewer { pub of: u32, pub epoch: u32, pub what: u32, pub shape: u32 }
+
+/// `new` of the class noted in `viewer`, with a buffer, where to begin and how many: the usual case of `typed_view`, straight into register `a`.
+/// False if it is any other.
+fn Vm.quick_view(mut vm: Vm, a: u64, b: u64) -> bool needs { Host } {
+    let w = vm.viewer
+    if vm.h.epoch != w.epoch || vm.home != 0.0 { return false }
+    let buffer = vm.regs[b + 2]
+    let q = if buffer is .Obj(q) { q.to_u64() } else { return false }
+    if !(vm.h.objs[q].kind is .Buffer) || vm.h.rest[q].num != 0.0 || vm.h.objs[q].b == 2 { return false }
+    let at = if vm.regs[b + 3] is .Num(x) { x } else { return false }
+    let n = if vm.regs[b + 4] is .Num(x) { x } else { return false }
+    let (whole, size) = (vm.h.extent(vm.h.objs[q].a.to_u64()), T_SIZE[w.what.to_u64()].to_u64())
+    if !(at >= 0.0 && at <= 4294967295.0 && n >= 0.0 && n <= 4294967295.0) { return false }
+    let (from, count) = (at.to_u64(), n.to_u64())
+    if from.to_f64() != at || count.to_f64() != n || from % size != 0 || from + count * size > whole { return false }
+    vm.h.objs[q].flags |= F_CLASS
+    let o = vm.h.obj_shaped(.Typed, w.shape)
+    let i = o.to_u64()
+    vm.h.rest[i].elems.push(buffer)
+    vm.h.objs[i].a = w.what
+    vm.h.start_at(i, from)
+    vm.h.rest[i].num = n
+    vm.regs[a] = .Obj(o)
+    true
+}
+
+fn Vm.typed_view(mut vm: Vm, mut p: Prog, t: u32, buffer: Value, from: Value, count: Value, nt: Value) -> Value needs { Host } fails { Thrown } {
+    let b = if buffer is .Obj(b) && vm.h.objs[b.to_u64()].kind is .Buffer { b.to_u64() } else { return .Undef }
+    if vm.h.rest[b].num != 0.0 || vm.h.objs[b].b == 2 { return .Undef }
+    let whole = vm.h.extent(vm.h.objs[b].a.to_u64()).to_f64()
+    let size = T_SIZE[t.to_u64()].to_f64()
+    let at = match from {
+        .Undef => 0.0
+        .Num(x) => x
+        _ => return .Undef
+    }
+    if !(at >= 0.0 && at <= whole) || std.f64.trunc(at / size) != at / size { return .Undef }
+    let n = match count {
+        .Undef => (whole - at) / size
+        .Num(x) => x
+        _ => return .Undef
+    }
+    if !(n >= 0.0 && at + n * size <= whole) || std.f64.trunc(n) != n { return .Undef }
+    vm.h.objs[b].flags |= F_CLASS
+    let proto = vm.proto_from(mut p, nt, P_TYPED)?
+    let o = vm.h.obj(.Typed, proto)
+    let i = o.to_u64()
+    vm.h.touch(i)
+    vm.h.rest[i].elems.push(buffer)
+    vm.h.objs[i].a = t
+    vm.h.start_at(i, at.to_u64())
+    vm.h.rest[i].num = n
+    .Obj(o)
+}
+
+/// `%typedPart(array, which)`: its type, its buffer (which is known outside from then on), where it begins, its length, and that in bytes.
+fn n_X_typedPart(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let i = if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Typed { o.to_u64() } else { return .Undef }
+    vm.typed_part(i, if vm.arg(a, 1) is .Num(k) { k.to_u32() } else { 0 })
+}
+
+fn Vm.typed_part(mut vm: Vm, i: u64, k: u32) -> Value {
+    if k == 3 { return .Num(vm.h.rest[i].num) }
+    if k == 2 { return .Num(vm.h.start(i).to_f64()) }
+    if k == 1 {
+        let b = vm.h.rest[i].elems[0]
+        if b is .Obj(o) { vm.h.objs[o.to_u64()].flags |= F_CLASS }
+        return b
+    }
+    if k == 0 { return .Num(vm.h.objs[i].a.to_f64()) }
+    .Num(vm.h.rest[i].num * T_SIZE[vm.h.objs[i].a.to_u64()].to_f64())
+}
+
+/// A view of a buffer that can change its size remembers what it asked for.
+pub fn Vm.stretchy(mut vm: Vm, view: u32) {
+    let i = view.to_u64()
+    if vm.h.rest[i].elems[0] is .Obj(b) && vm.h.rest[b.to_u64()].num != 0.0 {
+        let (n, at) = (vm.h.rest[i].num, vm.h.start(i).to_f64())
+        vm.h.rest[i].elems.push(.Num(n))
+        vm.h.rest[i].elems.push(.Num(at))
+    }
+}
+
+/// `%track(view)`: the view goes on to the end of its buffer, whatever its size.
+fn n_X_track(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.h.rest[o.to_u64()].elems.len() > 2 { vm.h.rest[o.to_u64()].elems[1] = .Num(-1.0) }
+    vm.arg(a, 0)
+}
+
+/// `%bufferMax(buffer)`: how large it may become, if it can change at all.
+fn n_X_bufferMax(vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Buffer && vm.h.rest[o.to_u64()].num != 0.0 { return .Num(vm.h.rest[o.to_u64()].num - 1.0) }
+    .Undef
+}
+
+/// `%bufferResize(buffer, size)`: every view of it follows.
+fn n_X_bufferResize(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let b = vm.want_buffer(mut p, vm.arg(a, 0))?
+    let size = vm.to_num(mut p, vm.arg(a, 1))?
+    if vm.h.far[b] != 0 { Host.poke(vm.h.far[b], 8, size.to_u64()) } else {
+        let n = size.to_u64()
+        while vm.h.buffers[b].len() > n { let _ = vm.h.buffers[b].pop() ?? 0 }
+        if vm.h.buffers[b].len() < n {
+            vm.h.debt += n - vm.h.buffers[b].len()
+            let more = n - vm.h.buffers[b].len()
+            for _ in 0..more { vm.h.buffers[b].push(0u8) }
+        }
+    }
+    for i in 0..vm.h.objs.len() {
+        if !(vm.h.objs[i].kind is .Typed | .View) || vm.h.rest[i].elems.len() < 3 || vm.h.rest[i].elems[0] != vm.arg(a, 0) { continue }
+        let each = if vm.h.objs[i].kind is .Typed { T_SIZE[vm.h.objs[i].a.to_u64()].to_f64() } else { 1.0 }
+        let want = if vm.h.rest[i].elems[1] is .Num(n) { n } else { 0.0 }
+        let at = if vm.h.rest[i].elems[2] is .Num(n) { n } else { 0.0 }
+        let fits = at <= size && at + want * each <= size
+        vm.h.start_at(i, if fits || want < 0.0 && at <= size { at.to_u64() } else { 0 })
+        vm.h.rest[i].num = if want < 0.0 { std.f64.max(0.0, std.f64.floor((size - at) / each)) } else if fits { want } else { 0.0 }
+    }
+    .Undef
+}
+
+/// `[type, buffer, byteOffset, length]`, or undefined when it is no typed array.
+fn n_X_typedInfo(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Typed {
+        let i = o.to_u64()
+        return vm.array([.Num(vm.h.objs[i].a.to_f64()), vm.h.rest[i].elems[0], .Num(vm.h.start(i).to_f64()), .Num(vm.h.rest[i].num)])
+    }
+    .Undef
+}
+
+/// `%typedCopy(target, at, source, from, to)` where the source is an array or a typed array.
+fn n_X_typedCopy(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (t, s) = if vm.arg(a, 0) is .Obj(t) && vm.arg(a, 2) is .Obj(s) { (t, s) } else { return .Undef }
+    let at = vm.to_num(mut p, vm.arg(a, 1))?.to_u64()
+    let (from, to) = (vm.to_num(mut p, vm.arg(a, 3))?.to_u64(), vm.to_num(mut p, vm.arg(a, 4))?.to_u64())
+    // Either may have lost its bytes since somebody asked for its length.
+    if vm.h.objs[s.to_u64()].kind is .Typed { to = std.num.min(to, vm.h.rest[s.to_u64()].num.to_u64()) }
+    let room = vm.h.rest[t.to_u64()].num.to_u64()
+    if at >= room { return .Undef }
+    if to > from && to - from > room - at { to = from + room - at }
+    if to <= from { return .Undef }
+    if vm.h.objs[s.to_u64()].kind is .Typed && vm.h.objs[s.to_u64()].a == vm.h.objs[t.to_u64()].a {
+        let size = T_SIZE[vm.h.objs[t.to_u64()].a.to_u64()].to_u64()
+        let (x, y) = (vm.buffer_of(s), vm.buffer_of(t))
+        let base = vm.h.start(s.to_u64()) + from * size
+        let bytes = vm.h.bytes(x, base, base + (to - from) * size)
+        let out = vm.h.start(t.to_u64()) + at * size
+        vm.h.paste(y, out, bytes)
+        return .Undef
+    }
+    if vm.h.objs[s.to_u64()].kind is .Array && !is_big(vm.h.objs[t.to_u64()].a) && to <= vm.h.rest[s.to_u64()].elems.len() {
+        let kind = vm.h.objs[t.to_u64()].a
+        if row_bytes(kind, vm.h.rest[s.to_u64()].elems[from..to]) is .Some(b) {
+            vm.h.paste(vm.buffer_of(t), vm.h.start(t.to_u64()) + at * T_SIZE[kind.to_u64()].to_u64(), b)
+            return .Undef
+        }
+    }
+    for k in 0..to - from {
+        let v = if vm.h.objs[s.to_u64()].kind is .Typed { vm.typed_get(s, from + k) } else { vm.get_at(mut p, .Obj(s), (from + k).to_u32())? }
+        vm.typed_set(mut p, t, at + k, v)?
+    }
+    .Undef
+}
+
+fn n_X_typedFill(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(t) {
+        let (from, to) = (vm.to_num(mut p, vm.arg(a, 2))?.to_u64(), vm.to_num(mut p, vm.arg(a, 3))?.to_u64())
+        for k in from..std.num.max(from, to) { vm.typed_set(mut p, t, k, vm.arg(a, 1))? }
+    }
+    .Undef
+}
+
+/// UTF-8 bytes of a string, as a new buffer.
+fn n_X_utf8(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let t = vm.to_text(mut p, vm.arg(a, 0))?
+    .Obj(vm.new_buffer(vm.protos[P_BUFFER], std.bytes.of_str(t)))
+}
+
+/// `%utf8Text(typedArray, fatal)`: undefined when the bytes are wrong and that matters.
+fn n_X_utf8Text(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Typed { o } else { fail vm.type_error(mut p, "The \"input\" argument must be an instance of ArrayBuffer or ArrayBufferView") }
+    let i = o.to_u64()
+    let from = vm.h.start(i)
+    let n = vm.h.rest[i].num.to_u64() * T_SIZE[vm.h.objs[i].a.to_u64()].to_u64()
+    let bytes = vm.h.bytes(vm.buffer_of(o), from, from + n)
+    if vm.truthy(vm.arg(a, 1)) {
+        return .Str(vm.h.true_str(std.text.from_utf8(bytes) ?? return .Undef))
+    }
+    .Str(vm.h.true_str(std.text.from_utf8_lossy(bytes)))
+}
+
+/// Where an element of `size` bytes lies in a DataView's buffer, if everything is as it is nearly always.
+fn Vm.in_view(vm: Vm, v: Value, k: Value, size: u64) -> (u32, u64) {
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .View && k is .Num(x) && x >= 0.0 && x < 4503599627370496.0 && x == x.to_u64().to_f64() {
+        let i = o.to_u64()
+        if x + size.to_f64() <= vm.h.rest[i].num && vm.h.rest[i].elems[0] is .Obj(b) { return (vm.h.objs[b.to_u64()].a, vm.h.start(i) + x.to_u64()) }
+    }
+    (NONE, 0)
+}
+
+/// `%viewGet(buffer, byte, type, little)`; or of a DataView, which gives nothing when it is not that simple.
+fn n_X_viewGet(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .View && vm.arg(a, 2) is .Num(t) {
+        let (b, at) = vm.in_view(vm.arg(a, 0), vm.arg(a, 1), T_SIZE[t.to_u64()].to_u64())
+        if b == NONE { return .Undef }
+        let v = vm.h.load(b.to_u64(), at, T_SIZE[t.to_u64()], vm.truthy(vm.arg(a, 3)))
+        return vm.decode(t.to_u32(), v)
+    }
+    // On a buffer only when the caller says that it has looked at the place.
+    if !vm.truthy(vm.arg(a, 4)) || !(vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Buffer) { return .Undef }
+    let b = vm.want_buffer(mut p, vm.arg(a, 0))?
+    let t = vm.to_num(mut p, vm.arg(a, 2))?.to_u32()
+    let v = vm.h.load(b, vm.to_num(mut p, vm.arg(a, 1))?.to_u64(), T_SIZE[t.to_u64()], vm.truthy(vm.arg(a, 3)))
+    vm.decode(t, v)
+}
+
+fn n_X_viewSet(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if !vm.truthy(vm.arg(a, 5)) || !(vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Buffer) {
+        // On the view itself: whether that was all.
+        let t = if vm.arg(a, 2) is .Num(t) { t.to_u32() } else { return .Undef }
+        if !(vm.arg(a, 4) is .Num(_)) || t == 9 || t == 10 { return .Undef }
+        let (b, at) = vm.in_view(vm.arg(a, 0), vm.arg(a, 1), T_SIZE[t.to_u64()].to_u64())
+        if b == NONE { return .Undef }
+        let v = vm.to_element(mut p, t, vm.arg(a, 4))?
+        vm.h.store(b.to_u64(), at, T_SIZE[t.to_u64()], vm.truthy(vm.arg(a, 3)), v)
+        return .Bool(true)
+    }
+    let b = vm.want_buffer(mut p, vm.arg(a, 0))?
+    let t = vm.to_num(mut p, vm.arg(a, 2))?.to_u32()
+    let v = vm.to_element(mut p, t, vm.arg(a, 4))?
+    let at = vm.to_num(mut p, vm.arg(a, 1))?.to_u64()
+    vm.h.store(b, at, T_SIZE[t.to_u64()], vm.truthy(vm.arg(a, 3)), v)
+    .Undef
+}
+
+/// The bytes that `%viewAt` and `%viewPut` are about: of a DataView, or of a Buffer when the type has 16 added.
+fn Vm.in_bytes(vm: Vm, v: Value, k: Value, kind: u32) -> (u32, u64) {
+    let size = T_SIZE[(kind & 15).to_u64()].to_u64()
+    if kind & 16 == 0 { return vm.in_view(v, k, size) }
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Typed && vm.h.objs[o.to_u64()].a == 1 && k is .Num(x) && x >= 0.0 && x < 4503599627370496.0 && x == x.to_u64().to_f64() {
+        let i = o.to_u64()
+        if x + size.to_f64() <= vm.h.rest[i].num && vm.h.rest[i].elems[0] is .Obj(b) { return (vm.h.objs[b.to_u64()].a, vm.h.start(i) + x.to_u64()) }
+    }
+    (NONE, 0)
+}
+
+/// `%viewAt(view, byte, little, type)`: undefined when it is not that simple.
+fn n_X_viewAt(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let kind = if vm.arg(a, 3) is .Num(t) { t.to_u32() } else { return .Undef }
+    let (b, at) = vm.in_bytes(vm.arg(a, 0), vm.arg(a, 1), kind)
+    if b == NONE { return .Undef }
+    let v = vm.h.load(b.to_u64(), at, T_SIZE[(kind & 15).to_u64()], vm.truthy(vm.arg(a, 2)))
+    vm.decode(kind & 15, v)
+}
+
+/// `%viewPut(view, byte, number, little, type)`: whether that was all.
+fn n_X_viewPut(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let kind = if vm.arg(a, 4) is .Num(t) { t.to_u32() } else { return .Undef }
+    let (x, t) = (if vm.arg(a, 2) is .Num(x) { x } else { return .Undef }, kind & 15)
+    if kind & 16 != 0 && t < 7 {
+        let (least, most): (f64, f64) = match t { 0 => (-128.0, 127.0), 1 => (0.0, 255.0), 3 => (-32768.0, 32767.0), 4 => (0.0, 65535.0), 5 => (-2147483648.0, 2147483647.0), _ => (0.0, 4294967295.0) }
+        if !(x >= least && x <= most) { return .Undef }
+    }
+    let (b, at) = vm.in_bytes(vm.arg(a, 0), vm.arg(a, 1), kind)
+    if b == NONE { return .Undef }
+    let v = vm.to_element(mut p, t, .Num(x))?
+    vm.h.store(b.to_u64(), at, T_SIZE[t.to_u64()], vm.truthy(vm.arg(a, 3)), v)
+    .Bool(true)
+}
+
+// Looking at values.
+
+fn n_X_kind(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let v = vm.arg(a, 0)
+    let o = if v is .Obj(o) { o.to_u64() } else { return vm.atom_value(vm.type_of(v)) }
+    let name = match vm.h.objs[o].kind {
+        .Array | .Slow => "Array"
+        .Func | .Native | .Bound => "Function"
+        .Error => "Error"
+        .Boxed => "Boxed"
+        .Date => "Date"
+        .RegExp => "RegExp"
+        .Map => "Map"
+        .Set => "Set"
+        .WeakMap => "WeakMap"
+        .WeakSet => "WeakSet"
+        .MapIter => if vm.h.proto(o.to_u32()) == vm.protos[P_SET_ITER] { "SetIterator" } else { "MapIterator" }
+        .ArrayIter => "ArrayIterator"
+        .Gen => "Generator"
+        .Promise => "Promise"
+        .Args => "Arguments"
+        .Module => "Module"
+        .Proxy => "Proxy"
+        .Buffer => "ArrayBuffer"
+        .Typed => "Typed"
+        .View => "DataView"
+        _ => "Object"
+    }
+    vm.s(name)
+}
+
+/// `[isClass, isAsync, isGenerator, isNative]`.
+fn n_X_funInfo(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let news = vm.is_ctor(mut p, vm.arg(a, 0))
+    let f: u32 = if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Func { p.funs[vm.h.objs[o.to_u64()].a.to_u64()].flags } else { 0 }
+    vm.array([.Bool(f & FN_CLASS != 0), .Bool(f & FN_ASYNC != 0), .Bool(f & FN_GEN != 0), .Bool(news && f & FN_SLOPPY != 0 && f & FN_CLASS == 0)])
+}
+
+/// `%def(target, source)`: moves every property of `source` over, not enumerable, as built-ins are.
+fn n_X_def(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (t, s) = if vm.arg(a, 0) is .Obj(t) && vm.arg(a, 1) is .Obj(s) { (t, s) } else { return .Undef }
+    for (k, _) in vm.own_keys(mut p, s)? {
+        match vm.own(mut p, s, k)? {
+            .Data(v, _) => vm.h.put(t, k, v, if v is .Obj(_) || vm.h.atoms.kinds[k.to_u64()] is .Symbol { P_HIDDEN } else { 0 })
+            .Pair(q, _) => vm.define_pair(mut p, t, k, .Some(vm.h.slot(q.to_u64(), 0)), .Some(vm.h.slot(q.to_u64(), 1)), P_CONF)
+            .None => {}
+        }
+    }
+    vm.arg(a, 0)
+}
+
+/// Makes every property of an object not enumerable.
+fn n_X_hide(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) { for (k, f) in vm.h.keys(o) { vm.h.set_flags(o, k, f & ~P_ENUM) } }
+    vm.arg(a, 0)
+}
+
+/// Gives the machine the prototype for objects it makes itself.
+fn n_X_useProto(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let i = vm.to_num(mut p, vm.arg(a, 0))?.to_u64()
+    if vm.arg(a, 1) is .Obj(o) { vm.protos[i] = o }
+    .Undef
+}
+
+fn n_X_protoOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Obj(vm.protos[vm.to_num(mut p, vm.arg(a, 0))?.to_u64()]) }
+
+fn n_X_global(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } { .Obj(vm.global) }
+
+// Dates.
+
+fn n_X_date(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) {
+        vm.h.turn(o.to_u64(), .Date)
+        vm.h.objs[o.to_u64()].a = 0
+        // With a number that is what it is set to, if it is a time at all.
+        if vm.arg(a, 1) is .Num(x) { vm.h.rest[o.to_u64()].num = if std.f64.abs(x) <= 8.64e15 { std.f64.trunc(x) + 0.0 } else { std.f64.NAN } }
+    }
+    vm.arg(a, 0)
+}
+
+fn digits(mut out: str, n: i64, width: i64) {
+    let unit = 1i64
+    for _ in 1..width { unit *= 10 }
+    while unit != 0 {
+        let d = (n / unit % 10).to_u64()
+        out.push("0123456789"[d..d + 1])
+        unit /= 10
+    }
+}
+
+/// `%dateIso(date)`: undefined if it is no date or no time.
+fn n_X_dateIso(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let t = if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Date { vm.h.rest[o.to_u64()].num } else { return .Undef }
+    if t != t { return .Undef }
+    let f = date_fields(t)
+    let s = ""
+    if f[0] >= 0 && f[0] <= 9999 { digits(mut s, f[0], 4) } else {
+        s.push(if f[0] < 0 { "-" } else { "+" })
+        digits(mut s, if f[0] < 0 { 0 - f[0] } else { f[0] }, 6)
+    }
+    for (between, k, width) in [("-", 1u64, 2i64), ("-", 2, 2), ("T", 3, 2), (":", 4, 2), (":", 5, 2), (".", 6, 3)] {
+        s.push(between)
+        digits(mut s, f[k] + (if k == 1 { 1 } else { 0 }), width)
+    }
+    s.push("Z")
+    vm.s(s)
+}
+
+fn n_X_dateSet(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let x = vm.to_num(mut p, vm.arg(a, 1))?
+    if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Date { vm.h.rest[o.to_u64()].num = x } else { fail vm.type_error(mut p, "this is not a Date object.") }
+    .Num(x)
+}
+
+fn n_X_dateIs(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Date { return .Num(vm.h.rest[o.to_u64()].num) }
+    .Undef
+}
+
+fn n_X_now(_vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } { .Num(Host.wall()) }
+
+fn n_X_clock(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } { .Num((Host.clock() - vm.start).to_f64() / 1000000.0) }
+
+// Jobs and timers.
+
+fn n_X_enqueue(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.jobs.push(job(JOB_CALL, 0, NONE, vm.arg(a, 0), vm.arg(a, 1), .Undef))
+    .Undef
+}
+
+fn n_X_tick(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.ticks.push(vm.arg(a, 0))
+    vm.ticks.push(vm.arg(a, 1))
+    .Undef
+}
+
+/// What a Map or Set iterator has yet to give, and whether that is pairs.
+fn n_X_iterParts(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let i = if vm.arg(a, 0) is .Obj(o) { o.to_u64() } else { return .Undef }
+    let what = vm.h.objs[i].a
+    let out: Vec<Value> = []
+    if vm.h.rest[i].elems.len() != 0 && vm.h.rest[i].elems[0] is .Obj(m) {
+        let t = vm.h.take_table(m)
+        for k in vm.h.rest[i].num.to_u64()..t.keys.len() {
+            if t.keys[k] is .Hole { continue }
+            if what != 0 { out.push(t.keys[k]) }
+            if what != 1 { out.push(t.vals[k]) }
+        }
+        vm.h.give_table(m, move t)
+    }
+    let l = vm.array(move out)
+    vm.array([l, .Bool(what == 2)])
+}
+
+/// `%timer(f, ms, repeat, afterEverythingDue)`.
+fn n_X_timer(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let ms = vm.to_num(mut p, vm.arg(a, 1))?
+    let wait = if ms >= 1.0 && ms <= 2147483647.0 { std.f64.trunc(ms) } else { 1.0 }
+    let soon = vm.truthy(vm.arg(a, 3))
+    vm.timer_ids += 1
+    vm.timer_seq += 1
+    let now = (Host.clock() - vm.start).to_f64() / 1000000.0
+    vm.timers.push(Timer { id: vm.timer_ids, due: if soon { -1.0 } else { std.f64.trunc(now) + wait }, seq: vm.timer_seq, every: if vm.truthy(vm.arg(a, 2)) { wait } else { 0.0 }, f: vm.arg(a, 0), live: true, held: true })
+    .Num(vm.timer_ids.to_f64())
+}
+
+/// `%clearTimer(id, change)`: stops it, or with `change` says whether it keeps the program alive.
+fn n_X_clearTimer(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let id = vm.to_num(mut p, vm.arg(a, 0))?
+    for i in 0..vm.timers.len() {
+        if vm.timers[i].id.to_f64() == id { if vm.arg(a, 1) is .Bool(held) { vm.timers[i].held = held } else { vm.timers[i].live = false } }
+    }
+    .Undef
+}
+
+// Files and the process.
+
+fn Vm.io_error(mut vm: Vm, mut p: Prog, e: HostError, call: str, path: str) -> Thrown {
+    let o = vm.new_error(mut p, vm.protos[P_ERROR], "${e.code}: ${e.msg}, $call '$path'")
+    for (k, v) in [("code", e.code.clone()), ("syscall", call.clone()), ("path", path.clone())] {
+        let key = vm.h.atoms.intern(k)
+        let x = vm.s(v)
+        vm.h.put(o, key, x, P_ALL)
+    }
+    vm.throw(.Obj(o))
+}
+
+fn n_X_write(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let t = vm.to_text(mut p, vm.arg(a, 1))?
+    if vm.arg(a, 0) is .Num(fd) && fd == 2.0 {
+        vm.flush()
+        Host.write(true, std.bytes.of_str(t))
+    } else {
+        for c in std.bytes.of_str(t) { vm.out.push(c) }
+        if vm.out.len() > 32768 { vm.flush() }
+    }
+    .Undef
+}
+
+pub fn Vm.flush(mut vm: Vm) needs { Host } {
+    if vm.out.len() != 0 { Host.write(false, vm.out) }
+    vm.out.clear()
+}
+
+fn n_X_realPath(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let path = vm.to_text(mut p, vm.arg(a, 0))?
+    let r = try { Host.real(path)? } catch { HostError { code, msg } => fail vm.io_error(mut p, HostError { code, msg }, "lstat", path) }
+    vm.s(r)
+}
+
+/// The bytes of a file as a buffer, or its text when the second argument is true.
+fn n_X_readFile(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let path = vm.to_text(mut p, vm.arg(a, 0))?
+    let bytes = try { Host.read(path)? } catch { HostError { code, msg } => fail vm.io_error(mut p, HostError { code, msg }, "open", path) }
+    if vm.truthy(vm.arg(a, 1)) { return .Str(vm.h.true_str(std.text.from_utf8_lossy(bytes))) }
+    .Obj(vm.new_buffer(vm.protos[P_BUFFER], move bytes))
+}
+
+fn n_X_writeFile(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let path = vm.to_text(mut p, vm.arg(a, 0))?
+    let bytes: Vec<u8> = []
+    let v = vm.arg(a, 1)
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Typed {
+        let from = vm.h.start(o.to_u64())
+        let n = vm.h.rest[o.to_u64()].num.to_u64() * T_SIZE[vm.h.objs[o.to_u64()].a.to_u64()].to_u64()
+        bytes = vm.h.bytes(vm.buffer_of(o), from, from + n)
+    } else {
+        bytes = std.bytes.of_str(vm.to_text(mut p, v)?)
+    }
+    try { Host.save(path, bytes, vm.truthy(vm.arg(a, 2)))? } catch { HostError { code, msg } => fail vm.io_error(mut p, HostError { code, msg }, "open", path) }
+    .Undef
+}
+
+/// `[isDirectory, size, mtimeMs, isLink]`.
+fn n_X_stat(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let path = vm.to_text(mut p, vm.arg(a, 0))?
+    let i = try { Host.stat(path)? } catch { HostError { code, msg } => fail vm.io_error(mut p, HostError { code, msg }, "stat", path) }
+    vm.array([.Bool(i.dir), .Num(i.size), .Num(i.mtime), .Bool(i.link)])
+}
+
+fn n_X_readDir(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let path = vm.to_text(mut p, vm.arg(a, 0))?
+    let l = try { Host.list(path)? } catch { HostError { code, msg } => fail vm.io_error(mut p, HostError { code, msg }, "scandir", path) }
+    let out: Vec<Value> = []
+    for (n, d) in l {
+        let s = vm.s(n)
+        out.push(vm.array([s, .Bool(d)]))
+    }
+    vm.array(move out)
+}
+
+fn n_X_mkdir(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let path = vm.to_text(mut p, vm.arg(a, 0))?
+    try { Host.mkdir(path, vm.truthy(vm.arg(a, 1)))? } catch { HostError { code, msg } => fail vm.io_error(mut p, HostError { code, msg }, "mkdir", path) }
+    .Undef
+}
+
+fn n_X_remove(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let path = vm.to_text(mut p, vm.arg(a, 0))?
+    let all = vm.truthy(vm.arg(a, 1))
+    try { Host.remove(path, all)? } catch { HostError { code, msg } => fail vm.io_error(mut p, HostError { code, msg }, if all { "rm" } else { "unlink" }, path) }
+    .Undef
+}
+
+fn n_X_rename(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (from, to) = (vm.to_text(mut p, vm.arg(a, 0))?, vm.to_text(mut p, vm.arg(a, 1))?)
+    try { Host.rename(from, to)? } catch { HostError { code, msg } => fail vm.io_error(mut p, HostError { code, msg }, "rename", from) }
+    .Undef
+}
+
+fn n_X_env(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = vm.plain()
+    for (k, v) in Host.env() {
+        let key = vm.h.atoms.intern(k)
+        let x = vm.s(v)
+        vm.h.put(o, key, x, P_ALL)
+    }
+    .Obj(o)
+}
+
+fn n_X_argv(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    let out: Vec<Value> = []
+    for s in vm.args.clone() { out.push(vm.s(s)) }
+    vm.array(move out)
+}
+
+fn n_X_cwd(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } { vm.s(Host.cwd()) }
+
+fn n_X_exit(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let code = to_int32(vm.to_num(mut p, vm.arg(a, 0))?)
+    if vm.exit is .None { vm.exit = .Some(code) }
+    fail vm.throw(.Undef)
+}
+
+fn n_X_pid(_vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } { .Num(Host.pid().to_f64()) }
+
+fn n_X_memory(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } { vm.array([.Num((vm.h.live + vm.h.debt).to_f64()), .Num(vm.h.collections.to_f64())]) }
+
+/// Asks for a collection at the next safe point.
+fn n_X_gc(mut vm: Vm, mut _p: Prog, _a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.asked = std.num.max(1, vm.h.live + vm.h.debt)
+    vm.h.debt = std.num.max(vm.h.debt, vm.h.limit + 1)
+    .Undef
+}
+
+/// `%traceGc(pid)`: tells of every collection from now on.
+fn n_X_traceGc(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    vm.trace_gc = if vm.arg(a, 0) is .Num(n) { n.to_u64() } else { 0 }
+    .Undef
+}
+
+/// Forgets what finished work left in registers above the caller's, so that it does not keep objects alive.
+fn n_X_scrub(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    for i in a.at..vm.regs.len() { vm.regs[i] = .Undef }
+    .Undef
+}
+
+/// The well-known symbol of a name, for `Symbol.iterator` and the rest.
+fn n_X_symbol(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let want = "Symbol.${vm.to_text(mut p, vm.arg(a, 0))?}"
+    for i in 0..vm.h.atoms.names.len() { if vm.h.atoms.kinds[i] is .Symbol && vm.h.atoms.names[i] == want { return .Sym(i.to_u32()) } }
+    .Undef
+}
+
+fn n_X_isCtor(vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Bool(vm.is_ctor(mut p, vm.arg(a, 0))) }
+
+fn n_X_construct(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let l = if vm.arg(a, 1) is .Obj(l) { l } else { fail vm.type_error(mut p, "CreateListFromArrayLike called on non-object") }
+    let items = vm.list_of(mut p, l)?
+    vm.construct(mut p, vm.arg(a, 0), items, vm.arg(a, 2))?
+}
+
+/// What the prelude's functions around typed arrays are, for the machine to do the usual without them: a constructor of its type and
+/// 1, or a getter for one of the parts that `typed_part` knows.
+pub const MARK_PART: u8 = 16
+
+/// `%lengthGetter(f, mark)`: which of them a function is.
+fn n_X_lengthGetter(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if vm.arg(a, 0) is .Obj(f) {
+        let k = if vm.arg(a, 1) is .Num(k) { k.to_u8() } else { 0 }
+        if k == MARK_PART + 3 { vm.len_fun = vm.h.objs[f.to_u64()].a }
+        vm.h.objs[f.to_u64()].high = k
+    }
+    .Undef
+}

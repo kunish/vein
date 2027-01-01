@@ -1,0 +1,3228 @@
+/// Turns the instructions of functions that run often into machine code, for x86-64 Linux.
+///
+/// The machine code works on the machine's own tables: registers, frames, objects. It has nothing on the native stack, so at any
+/// instruction it can stop and hand over to the interpreter, and does so for everything that is not simple: the interpreter does that
+/// one instruction and goes back. Errors, collections, generators and the debugger know nothing of it.
+///
+/// While it runs: rbx the `Jit` at the beginning of the `Vm`, rbp the running frame, r12 its registers, r13 the objects, r14 what
+/// property accesses learned, r15 where the code for each instruction is.
+namespace vein
+
+/// What stands first in a `Vm`, so that its address is that of the machine: it asks for the widest alignment, by which the compiler
+/// sorts. Were it elsewhere, looking around would find nothing, and there would be no machine code.
+@repr(C) @align(64) @derive(Copy)
+pub struct Jit {
+    /// Where the registers end, for calls to see whether there is room.
+    pub end: u64
+    /// Jumps back until whoever wants to stop the program is heard, while there is somebody.
+    pub fuel: u64
+    /// Where the memory for code is, and how much of it is taken. Not there: 0 not tried yet, 1 none.
+    pub land: u64
+    pub used: u64
+    pub on: u64
+    /// Jumps back so far.
+    pub spin: u64
+    /// How many wrong guesses until a function is compiled anew.
+    pub luck: u64
+    /// Whether any of these hold something.
+    pub seen: u64
+    /// Typed arrays that machine code used since it was entered, two places for each kind: the object, where its numbers begin, how
+    /// many there are. Machine code alone does nothing that changes them.
+    pub views: [u64; 54]
+    /// The last frame that may make a call.
+    pub fend: u64
+    /// Whether machine code found no more spare lists.
+    pub dry: u64
+    /// Where the program is, whose functions these are, and whether `do_one` ended with an exception.
+    pub prog: u64
+    pub thrown: u64
+    /// Where `do_one` is; 1 when that could not be told.
+    pub step: u64
+    /// One more than the number of a function that was called so often that it should be compiled better.
+    pub more: u64
+    /// The number of a function that should be compiled anew, and 1.
+    pub again: u64
+    /// For the second compiler: what finds no machine register, 16 bytes each, and some room for ways out; typed arrays, four places for
+    /// each kind.
+    pub spill: [u64; 136]
+    pub sights: [u64; 108]
+    /// Whether nobody wants to hear of promises, and there is only one queue of jobs.
+    pub quiet: u64
+    /// The activation that the job under way woke, or NONE.
+    pub pump: u64
+    /// Of promises nobody has changed: where the prototype says who made it, counted from the first object, and what it has to say there;
+    /// their layout; and for which state of all prototypes that was found out.
+    pub own_at: u64
+    pub own_ctor: u64
+    pub own_shape: u64
+    pub own_epoch: u64
+    /// How far it is from an object to its `Mid`.
+    pub apart: u64
+    /// Two DataViews, as in `views`; counted in bytes.
+    pub glance: [u64; 6]
+}
+
+pub fn Jit.new() -> Jit { Jit { end: 0, fuel: 1000, land: 0, used: 0, on: 1, spin: 0, luck: LUCK, seen: 0, views: [0; 54], fend: 0, dry: 0, prog: 0, thrown: 0, step: 0, more: 0, again: 0, spill: [0; 136], sights: [0; 108], quiet: 1, pump: NONE.to_u64(), own_at: 0, own_ctor: 0, own_shape: NONE.to_u64(), own_epoch: NONE.to_u64(), apart: 0, glance: [0; 6] } }
+
+/// Only what is used of it takes memory. The compiler of TypeScript fills 90 MB.
+const REGION: u64 = 0x2000_0000
+const TABLE: u64 = 4096
+const VIEW: u64 = 4800
+const ENTER_AT: u64 = 5056
+const LEAVE_AT: u64 = 5504
+const TOUCH: u64 = 5632
+const TOUCH_CELL: u64 = 5696
+const GROW_FAR: u64 = 5760
+const GROW_ELEMS: u64 = 5792
+const GROW_FOR: u64 = 5824
+const GROW: u64 = 5856
+const RESUME: u64 = 6528
+const BACK: u64 = 6912
+const WHO: u64 = 7040
+const SLOW: u64 = 7104
+const JOIN: u64 = 8192
+const NEXT_RUN: u64 = 8832
+const KEPT: u64 = 8896
+/// The same as at `VIEW`, for a DataView.
+const VIEW_BYTES: u64 = 12288
+const NUMBER: u64 = 12544
+const HEIR: u64 = 13056
+const DAY_OF: u64 = 13184
+const SAME: u64 = 13440
+const MOST: u64 = 13632
+const MOST_OF: u64 = 13952
+const PICK: u64 = 14272
+const STUBS: u64 = 14592
+/// Where a `Jit` has its views.
+const VIEWS: u32 = 64
+const FEND: u32 = 496
+const DRY: u32 = 504
+const PROG: u32 = 512
+const STEP: u32 = 528
+const MORE: u32 = 536
+const SPILL: u32 = 552
+const SIGHTS: u32 = 1640
+const QUIET: u32 = 2504
+const PUMP: u32 = 2512
+const OWN_AT: u32 = 2520
+const OWN_CTOR: u32 = 2528
+const OWN_SHAPE: u32 = 2536
+const OWN_EPOCH: u32 = 2544
+const APART: u32 = 2552
+const GLANCE: u32 = 2560
+const AGAIN: u32 = 544
+/// After how many calls a function is compiled for the object it mostly is, and where the counters for that are: at the end of the region.
+const OFTEN: u64 = 1500
+const COUNTS: u64 = REGION - 0x24_0000
+/// Of functions compiled for one object: where the code for all others enters (1 if there is none), and the object.
+const PLAINER: u64 = 0xc_0000
+const WHOSE: u64 = 0x18_0000
+/// Asks `do_one` where it is. That stands in the region at `ASK_AT`, for the compiler not to know it.
+pub const ASK: u64 = 0x7fff_ffff_ffff_ffff
+const ASK_AT: u64 = 24
+/// What `do_one` answers with when the interpreter is to go on; the number of the instruction is added.
+const AWAY: u64 = 0x1_0000_0000
+/// The same, but if there is machine code for where it goes on, that can.
+const AHEAD: u64 = 0x3_0000_0000
+const HOT_CALLS: u32 = 40
+const FUEL: u32 = 1000
+/// How often a function is compiled at most.
+const TRIES: u32 = 10
+
+/// Where things are, found out by looking: in the `Vm`, lists by where the address of their items is, and their length 8 behind.
+@derive(Copy)
+pub struct Lay {
+    pub ok: bool
+    pub regs: u32, pub frames: u32, pub ic: u32, pub jat: u32, pub fent: u32
+    pub objs: u32, pub rest: u32, pub mid: u32, pub varied: u32, pub cells: u32, pub texts: u32, pub free_texts: u32, pub young_texts: u32, pub int_atoms: u32, pub chars: u32, pub slots: u32, pub odd: u32, pub free_at: u32, pub free_end: u32, pub lists: u32, pub gift: u32, pub gift_to: u32, pub runs: u32, pub free_cells: u32, pub cell_marks: u32, pub mark: u32, pub ready: u32, pub spare: u32, pub grey: u32, pub grey_cells: u32, pub fent2: u32, pub table: u32, pub tkeys: u32, pub tvals: u32, pub thash: u32, pub tsize: u32, pub map: u32, pub set: u32, pub weak: u32, pub protos: u32
+    pub debt: u32, pub limit: u32, pub epoch: u32, pub traps: u32, pub global: u32, pub most: u32, pub home: u32, pub due: u32
+    // In an object.
+    pub kind: u32, pub flags: u32, pub shape: u32, pub near: u32, pub far_slots: u32, pub count: u32, pub elems: u32, pub oa: u32, pub ob: u32, pub num: u32, pub root: u32
+    // In a frame.
+    pub frame: u32, pub ffun: u32, pub fme: u32, pub fbase: u32, pub fret: u32, pub fdst: u32, pub fargs: u32, pub fkind: u32, pub fnt: u32, pub fgen: u32, pub fcode: u32, pub gen: u32, pub promise: u32
+    // The layouts, and the prototype in one; the date that was taken apart last.
+    pub shapes: u32, pub sproto: u32, pub day: u32, pub day_of: u32, pub day_local: u32, pub kdate: u32
+    // The jobs waiting, and which is the next.
+    pub jobs: u32, pub job_at: u32
+    // In a text.
+    pub text: u32, pub tlen: u32, pub tleft: u32, pub tright: u32, pub tkinds: u32, pub tatom: u32, pub tascii: u32, pub twide: u32, pub tkind: u32
+    // Buffers, and those that threads share.
+    pub buffers: u32, pub far: u32, pub typed: u32, pub view: u32, pub native: u32, pub table_iter: u32, pub list_iter: u32, pub high: u32, pub poly: u32
+    // In what an access learned.
+    pub cshape: u32, pub cslot: u32, pub cholder: u32, pub cepoch: u32
+}
+
+pub fn Lay.new() -> Lay { Lay { ok: false, shapes: 0, sproto: 0, day: 0, day_of: 0, day_local: 0, kdate: 0, regs: 0, frames: 0, ic: 0, jat: 0, fent: 0, objs: 0, rest: 0, mid: 0, varied: 0, cells: 0, texts: 0, free_texts: 0, young_texts: 0, int_atoms: 0, chars: 0, slots: 0, odd: 0, free_at: 0, free_end: 0, lists: 0, gift: 0, gift_to: 0, runs: 0, free_cells: 0, cell_marks: 0, mark: 0, ready: 0, spare: 0, grey: 0, grey_cells: 0, fent2: 0, table: 0, tkeys: 0, tvals: 0, thash: 0, tsize: 0, map: 0, set: 0, weak: 0, protos: 0, debt: 0, limit: 0, epoch: 0, traps: 0, global: 0, most: 0, home: 0, due: 0, kind: 0, flags: 0, shape: 0, near: 0, far_slots: 0, count: 0, elems: 0, oa: 0, ob: 0, num: 0, root: 0, frame: 0, ffun: 0, fme: 0, fbase: 0, fret: 0, fdst: 0, fargs: 0, fkind: 0, fnt: 0, fgen: 0, fcode: 0, gen: 0, promise: 0, jobs: 0, job_at: 0, text: 0, tlen: 0, tleft: 0, tright: 0, tkinds: 0, tatom: 0, tascii: 0, twide: 0, tkind: 0, native: 0, table_iter: 0, list_iter: 0, buffers: 0, far: 0, typed: 0, view: 0, high: 0, poly: 0, cshape: 0, cslot: 0, cholder: 0, cepoch: 0 } }
+
+const V_UNDEF: u32 = 0
+const V_NULL: u32 = 1
+const V_BOOL: u32 = 2
+const V_NUM: u32 = 3
+const V_STR: u32 = 4
+const V_OBJ: u32 = 5
+const V_SYM: u32 = 6
+const V_BIG: u32 = 7
+const V_CELL: u32 = 8
+const V_HOLE: u32 = 9
+const V_LATER: u32 = 10
+const K_PLAIN: u32 = 1
+const K_ARRAY: u32 = 2
+const K_FUNC: u32 = 4
+const K_NATIVE: u32 = 6
+const K_SLOW: u32 = 3
+const K_BOUND: u32 = 7
+const K_PROXY: u32 = 24
+
+// Looking.
+
+@inline(never)
+fn Vm.word(mut vm: Vm, at: u64) -> u64 needs { Host } { Host.jit(vm.jit.land + 16, mut vm.jit, at) }
+
+/// The machine itself as it lies in memory. Not inlined, like whatever runs machine code: what the compiler keeps in registers it puts
+/// back into the machine only for a function that gets all of it.
+@inline(never)
+fn Vm.picture(mut vm: Vm) -> Vec<u32> needs { Host } {
+    let here = Host.jit(vm.jit.land, mut vm.jit, 0)
+    let out: Vec<u32> = []
+    // What it has for machine code comes first, and is known.
+    let from = std.mem.size_of<Jit>() / 8
+    for _ in 0..from * 2 { out.push(0) }
+    for i in from..std.mem.size_of<Vm>() / 8 {
+        let w = vm.word(here + i * 8)
+        out.push((w & 0xffff_ffff).to_u32())
+        out.push((w >> 32).to_u32())
+    }
+    out
+}
+
+/// The one place where two pictures differ, in bytes; 0 if there is not exactly one.
+fn odd_one(a: Vec<u32>, b: Vec<u32>) -> u32 {
+    let found: u32 = 0
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] == b[i] { continue }
+        if found != 0 { return 0 }
+        found = (i * 4).to_u32()
+    }
+    found
+}
+
+/// Where in a piece of memory a number of `size` bytes stands, once and nowhere else; NONE otherwise.
+fn Vm.seek_in(mut vm: Vm, at: u64, len: u64, size: u64, x: u64) -> u32 needs { Host } {
+    let found = NONE
+    for i in 0..len / size {
+        let w = vm.word(at + i * size / 8 * 8) >> (i * size % 8 * 8)
+        if size < 8 { w &= (1u64 << (size * 8)) - 1 }
+        if w != x { continue }
+        if found != NONE { return NONE }
+        found = (i * size).to_u32()
+    }
+    found
+}
+
+/// Gets memory for code and finds out where everything is.
+@inline(never)
+fn Vm.jit_start(mut vm: Vm) -> bool needs { Host } {
+    if vm.jit.land != 0 { return vm.lay.ok }
+    vm.jit.land = 1
+    let map = Host.symbol("", "mmap")
+    if map == 0 { return false }
+    let (at, _) = Host.ccall(map, [0, REGION, 7, 0x4022, 0xffff_ffff_ffff_ffff, 0])
+    if at == 0 || at > 0x7fff_ffff_ffff { return false }
+    vm.jit.land = at
+    // A program with so much code gets big pages for it: there is no end to the small ones otherwise.
+    let big = (at + 0x3f_ffff) & 0xffff_ffff_ffe0_0000
+    let _ = Host.ccall(Host.symbol("", "madvise"), [big, at + REGION - big, 14])
+    // Two small functions: the address of the machine, and what is at an address.
+    Host.put(at, [0x48, 0x89, 0xf8, 0xc3])
+    Host.put(at + 16, [0x48, 0x8b, 0x06, 0xc3])
+    vm.jit.used = STUBS
+    let (objs, texts, cells, frames) = (vm.h.objs.len(), vm.h.texts.len(), vm.h.cells.len(), vm.frames.len())
+    let (regs, ics, protos, buffers) = (vm.regs.len(), vm.ic.len(), vm.protos.len(), vm.h.buffers.len())
+    let free_cells = vm.h.free_cells.len()
+    let l = vm.look_around()
+    vm.lay = l
+    if !l.ok {
+        // It stopped half way, and what it tried things on is still there.
+        vm.h.objs.truncate(objs)
+        vm.h.rest.truncate(objs)
+        vm.h.mid.truncate(objs)
+        vm.h.roots.truncate(objs)
+        vm.h.texts.truncate(texts)
+        vm.h.obj_marks.truncate(objs)
+        vm.h.text_marks.truncate(texts)
+        vm.h.text_kinds.truncate(texts)
+        vm.h.cells.truncate(cells)
+        vm.h.cell_marks.truncate(cells)
+        vm.frames.truncate(frames)
+        vm.regs.truncate(regs)
+        vm.ic.truncate(ics)
+        vm.protos.truncate(protos)
+        vm.h.buffers.truncate(buffers)
+        vm.h.far.truncate(buffers)
+        vm.h.odd.truncate(objs)
+        vm.h.free_cells.truncate(free_cells)
+        vm.jat = []
+        vm.fent = []
+        vm.fent2 = []
+        vm.poly = []
+    }
+    if l.ok {
+        // Nobody looks at more of `Mid` than has been written, so all there is room for can count as there: places for objects need
+        // not be made in this half, and those that have few properties never touch it.
+        let here = Host.jit(vm.jit.land, mut vm.jit, 0) + l.mid.to_u64()
+        Host.poke(here + 8, 8, vm.word(here + 16))
+        vm.jit_stubs()
+    }
+    vm.lay.ok
+}
+
+fn Vm.look_around(mut vm: Vm) -> Lay needs { Host } {
+    let l = Lay.new()
+    if Host.jit(vm.jit.land, mut vm.jit, 0) == 0 { return l }
+    // Lists grow by one, numbers change by one, and only that place may then look different.
+    vm.frames.reserve(2)
+    vm.h.objs.reserve(2)
+    vm.h.rest.reserve(2)
+    vm.h.mid.reserve(2)
+    vm.h.roots.reserve(2)
+    vm.h.cells.reserve(2)
+    vm.h.texts.reserve(2)
+    vm.h.free_texts.reserve(2)
+    vm.h.text_kinds.reserve(2)
+    vm.int_atoms.reserve(2)
+    vm.slots.reserve(2)
+    vm.h.chars.reserve(2)
+    vm.h.young_texts.reserve(2)
+    vm.h.runs.reserve(2)
+    vm.h.odd.reserve(2)
+    vm.h.shapes.reserve(2)
+    vm.h.free_cells.reserve(2)
+    vm.h.grey_objs.reserve(2)
+    vm.h.grey_cells.reserve(2)
+    vm.fent2.reserve(2)
+    vm.h.ready.reserve(2)
+    vm.h.spare.reserve(2)
+    vm.h.cell_marks.reserve(2)
+    vm.h.obj_marks.reserve(2)
+    vm.ic.reserve(2)
+    vm.regs.reserve(2)
+    vm.jat.reserve(2)
+    vm.fent.reserve(2)
+    vm.protos.reserve(2)
+    vm.h.buffers.reserve(2)
+    vm.h.far.reserve(2)
+    vm.poly.reserve(2)
+    vm.varied.reserve(2)
+    vm.jobs.reserve(2)
+    let was = vm.picture()
+    vm.jobs.push(job(JOB_CALL, 0, NONE, .Undef, .Undef, .Undef))
+    l.jobs = odd_one(was, vm.picture())
+    let _ = try { vm.jobs.pop()? }
+    vm.job_at += 1
+    l.job_at = odd_one(was, vm.picture())
+    vm.job_at -= 1
+    if l.jobs < 8 || l.job_at == 0 { return l }
+    l.jobs -= 8
+    vm.frames.push(Frame { fun: 0x11223301, me: 0x11223302, base: 0x11223303, ret: 0x11223304, dst: 0x11223308, args: 0x11223306, kind: .Truth, nt: .Num(1.5), gen: 0x11223307, code: 0x11223309 })
+    l.frames = odd_one(was, vm.picture())
+    if l.frames < 8 { return l }
+    l.frames -= 8
+    let here = Host.jit(vm.jit.land, mut vm.jit, 0)
+    let fsize = std.mem.size_of<Frame>()
+    let f = vm.word(here + l.frames.to_u64()) + (vm.frames.len() - 1) * fsize
+    l.frame = fsize.to_u32()
+    l.ffun = vm.seek_in(f, fsize, 4, 0x11223301)
+    l.fme = vm.seek_in(f, fsize, 4, 0x11223302)
+    l.fbase = vm.seek_in(f, fsize, 8, 0x11223303)
+    l.fret = vm.seek_in(f, fsize, 8, 0x11223304)
+    l.fcode = vm.seek_in(f, fsize, 8, 0x11223309)
+    l.fdst = vm.seek_in(f, fsize, 8, 0x11223308)
+    l.fargs = vm.seek_in(f, fsize, 4, 0x11223306)
+    l.fkind = vm.seek_in(f, fsize, 1, 5)
+    l.fnt = vm.seek_in(f, fsize, 8, 0x3ff8_0000_0000_0000)
+    l.fgen = vm.seek_in(f, fsize, 4, 0x11223307)
+    let _ = vm.frames.pop() ?? NO_FRAME
+    for x in [l.ffun, l.fme, l.fbase, l.fret, l.fdst, l.fargs, l.fkind, l.fnt, l.fgen, l.fcode] { if x == NONE { return l } }
+    if l.fnt < 8 { return l }
+    l.fnt -= 8
+
+    vm.h.objs.push(Obj { kind: .Free, flags: 0xa5, count: 0xa6, high: 0xa7, shape: 0x11223301, a: 0x11223302, b: 0x11223303, near: [.Undef; 3] })
+    l.objs = odd_one(was, vm.picture())
+    if l.objs < 8 { return l }
+    l.objs -= 8
+    let i = vm.h.objs.len() - 1
+    let osize = std.mem.size_of<Obj>()
+    // Code finds an object by shifting its number, and its other half at the same distance.
+    if osize != 64 || std.mem.size_of<Rest>() != 64 { return l }
+    let o = vm.word(here + l.objs.to_u64()) + i * osize
+    l.shape = vm.seek_in(o, osize, 4, 0x11223301)
+    l.oa = vm.seek_in(o, osize, 4, 0x11223302)
+    l.ob = vm.seek_in(o, osize, 4, 0x11223303)
+    l.flags = vm.seek_in(o, 8, 1, 0xa5)
+    l.count = vm.seek_in(o, 8, 1, 0xa6)
+    l.high = vm.seek_in(o, 8, 1, 0xa7)
+    for x in [l.shape, l.oa, l.ob, l.flags, l.count, l.high] { if x == NONE { return l } }
+    // Both halves of the head are written at once, see `Comper.head`.
+    if l.flags != 1 || l.count != 2 || l.high != 3 || l.shape != 4 || l.oa != 8 || l.ob != 12 { return l }
+    vm.h.objs[i].count = 0
+    vm.h.objs[i].high = 0
+    // The first properties are in the object: numbers that nothing else in it has.
+    for k in 0..NEAR { vm.h.objs[i].near[k] = .Num(2097152.0 + k.to_f64()) }
+    l.near = vm.seek_in(o, osize, 8, 0x4140_0000_0000_0000)
+    if l.near == NONE || l.near < 8 { return l }
+    l.near -= 8
+    for k in 0..NEAR { if vm.word(o + l.near.to_u64() + k * 16) & 255 != V_NUM.to_u64() || vm.word(o + l.near.to_u64() + k * 16 + 8) != 0x4140_0000_0000_0000 + (k << 31) { return l } }
+    vm.h.objs[i].flags = 0
+    let bytes: Vec<u64> = []
+    for k in 0..osize / 8 { bytes.push(vm.word(o + k * 8)) }
+    vm.h.objs[i].kind = .View
+    l.kind = NONE
+    for k in 0..osize {
+        let (x, y) = (bytes[k / 8] >> (k % 8 * 8) & 255, vm.word(o + k / 8 * 8) >> (k % 8 * 8) & 255)
+        if x != y {
+            if l.kind != NONE || x != 0 { return l }
+            l.kind = k.to_u32()
+        }
+    }
+    if l.kind != 0 { return l }
+    vm.h.objs[i].kind = .Free
+    for (kind, n) in [(Kind.Plain, K_PLAIN), (.Array, K_ARRAY), (.Func, K_FUNC), (.Native, K_NATIVE), (.Slow, K_SLOW), (.Bound, K_BOUND), (.Proxy, K_PROXY)] {
+        vm.h.objs[i].kind = kind
+        if vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255 != n.to_u64() { return l }
+    }
+    for (n, kind) in [(0u32, Kind.Map), (1, .Set), (2, .WeakMap)] {
+        vm.h.objs[i].kind = kind
+        let k = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
+        if n == 0 { l.map = k } else if n == 1 { l.set = k } else { l.weak = k }
+    }
+    vm.h.objs[i].kind = .Native
+    l.native = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
+    vm.h.objs[i].kind = .Date
+    l.kdate = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
+    vm.h.objs[i].kind = .Gen
+    l.gen = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
+    vm.h.objs[i].kind = .Promise
+    l.promise = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
+    vm.h.objs[i].kind = .MapIter
+    l.table_iter = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
+    vm.h.objs[i].kind = .ArrayIter
+    l.list_iter = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
+    vm.h.objs[i].kind = .View
+    l.view = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
+    vm.h.objs[i].kind = .Typed
+    l.typed = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
+    vm.h.objs[i].kind = .Free
+    let _ = try { vm.h.objs.pop()? }
+    vm.h.rest.push(Rest { elems: Vec.with_capacity(5), far: Vec.with_capacity(3), num: 2.75, table: .None })
+    l.rest = odd_one(was, vm.picture())
+    if l.rest < 8 { return l }
+    l.rest -= 8
+    i = vm.h.rest.len() - 1
+    let r = vm.word(here + l.rest.to_u64()) + i * osize
+    l.num = vm.seek_in(r, osize, 8, 0x4006_0000_0000_0000)
+    if l.num == NONE { return l }
+    // Lists: one with two items of three, one with four of five.
+    for k in 0..2u64 { vm.h.rest[i].far.push(.Num(k.to_f64())) }
+    for k in 0..4u64 { vm.h.rest[i].elems.push(.Num(k.to_f64())) }
+    for (n, slots) in [(2u64, true), (4, false)] {
+        let at = NONE
+        for k in 1..osize / 8 - 1 {
+            // Behind the length there is how many there is room for.
+            let room = vm.word(r + k * 8 + 8)
+            if vm.word(r + k * 8) != n || room < n || room > 64 { continue }
+            if at != NONE { return l }
+            at = (k * 8 - 8).to_u32()
+        }
+        if at == NONE { return l }
+        if vm.word(vm.word(r + at.to_u64()) + 24) != 0x3ff0_0000_0000_0000 { return l }
+        if slots { l.far_slots = at } else { l.elems = at }
+    }
+    bytes = []
+    for k in 0..osize / 8 { bytes.push(vm.word(r + k * 8)) }
+    // Where the lists of a table are, by how long they are.
+    let t = Table { keys: Vec.with_capacity(20), vals: Vec.with_capacity(40), hash: Vec.with_capacity(60), size: 0x1122_3355 }
+    for _ in 0..17 { t.keys.push(.Num(1.0)) }
+    for _ in 0..34 { t.vals.push(.Num(1.0)) }
+    for _ in 0..51 { t.hash.push(0x11223344) }
+    vm.h.rest[i].table = .Some(Box.new(move t))
+    l.table = NONE
+    for k in 0..osize / 8 {
+        if bytes[k] == vm.word(r + k * 8) { continue }
+        if l.table != NONE || bytes[k] != 0 { return l }
+        l.table = (k * 8).to_u32()
+    }
+    if l.table == NONE { return l }
+    let table = vm.word(r + l.table.to_u64())
+    let tsize = std.mem.size_of<Table>()
+    l.tkeys = vm.seek_in(table, tsize, 8, 17)
+    l.tvals = vm.seek_in(table, tsize, 8, 34)
+    l.thash = vm.seek_in(table, tsize, 8, 51)
+    l.tsize = vm.seek_in(table, tsize, 4, 0x1122_3355)
+    if l.tsize == NONE { return l }
+    for x in [l.tkeys, l.tvals, l.thash] { if x == NONE || x < 8 { return l } }
+    l.tkeys -= 8
+    l.tvals -= 8
+    l.thash -= 8
+    if vm.word(vm.word(table + l.tkeys.to_u64()) + 8) != 0x3ff0_0000_0000_0000 || vm.word(vm.word(table + l.tvals.to_u64()) + 8) != 0x3ff0_0000_0000_0000 || vm.word(vm.word(table + l.thash.to_u64())) != 0x1122_3344_1122_3344 { return l }
+    let _ = try { vm.h.rest.pop()? }
+    // And four more properties.
+    vm.h.mid.push(Mid.none())
+    l.mid = odd_one(was, vm.picture())
+    if l.mid < 8 || std.mem.size_of<Mid>() != 64 { return l }
+    l.mid -= 8
+    i = vm.h.mid.len() - 1
+    let q = vm.word(here + l.mid.to_u64()) + i * osize
+    for k in 0..INNER - NEAR { vm.h.mid[i].v[k] = .Num(2097152.0 + k.to_f64()) }
+    for k in 0..INNER - NEAR { if vm.word(q + k * 16) & 255 != V_NUM.to_u64() || vm.word(q + k * 16 + 8) != 0x4140_0000_0000_0000 + (k << 31) { return l } }
+    let _ = vm.h.mid.pop() ?? Mid.none()
+    vm.h.roots.push(1)
+    l.root = odd_one(was, vm.picture())
+    let _ = try { vm.h.roots.pop()? }
+    if l.root < 8 { return l }
+    l.root -= 8
+
+    vm.h.texts.push(Text { ascii: "0123456789abcdef0123456789", wide: [0x1111, 0x2222, 0x3333, 0x4444, 0x5555], is_wide: false, left: 0x11223301, right: 0x11223302, len: 0x11223303, atom: 0x11223304, gap_too: false, gap: 0, gaps: 0 })
+    l.texts = odd_one(was, vm.picture())
+    if l.texts < 8 { return l }
+    l.texts -= 8
+    l.text = std.mem.size_of<Text>().to_u32()
+    let tsize = l.text.to_u64()
+    let t = vm.word(here + l.texts.to_u64()) + (vm.h.texts.len() - 1) * tsize
+    l.tlen = vm.seek_in(t, tsize, 4, 0x11223303)
+    l.tleft = vm.seek_in(t, tsize, 4, 0x11223301)
+    l.tright = vm.seek_in(t, tsize, 4, 0x11223302)
+    l.tatom = vm.seek_in(t, tsize, 4, 0x11223304)
+    // The letters: an address with their number behind it.
+    l.tascii = vm.seek_in(t, tsize, 8, 26)
+    l.twide = vm.seek_in(t, tsize, 8, 5)
+    for x in [l.tlen, l.tleft, l.tright, l.tatom, l.tascii, l.twide] { if x == NONE || x == 0 { return l } }
+    l.tascii -= 8
+    l.twide -= 8
+    if vm.word(vm.word(t + l.tascii.to_u64())) != 0x3736_3534_3332_3130 || vm.word(vm.word(t + l.twide.to_u64())) != 0x4444_3333_2222_1111 { return l }
+    // Up to 23 letters are in the text itself; the last byte says so.
+    let some = ""
+    for k in 0..23u32 {
+        push_code(mut some, 65 + k)
+        vm.h.texts[vm.h.texts.len() - 1].ascii = some.clone()
+        let (first, last) = (vm.word(t + l.tascii.to_u64()), vm.word(t + l.tascii.to_u64() + 16))
+        if last >> 56 != 128 + (k + 1).to_u64() || first & 255 != 65 || k > 6 && first != 0x4847_4645_4443_4241 { return l }
+    }
+    push_code(mut some, 65)
+    vm.h.texts[vm.h.texts.len() - 1].ascii = some
+    if vm.word(t + l.tascii.to_u64() + 16) >> 63 != 0 || vm.word(vm.word(t + l.tascii.to_u64())) != 0x4847_4645_4443_4241 { return l }
+    let plain: Vec<u64> = []
+    for k in 0..tsize / 8 { plain.push(vm.word(t + k * 8)) }
+    vm.h.texts[vm.h.texts.len() - 1].is_wide = true
+    l.tkind = NONE
+    for k in 0..tsize {
+        let (x, y) = (plain[k / 8] >> (k % 8 * 8) & 255, vm.word(t + k / 8 * 8) >> (k % 8 * 8) & 255)
+        if x != y {
+            if l.tkind != NONE || x != 0 || y != 1 { return l }
+            l.tkind = k.to_u32()
+        }
+    }
+    vm.h.texts[vm.h.texts.len() - 1].is_wide = false
+    let _ = try { vm.h.texts.pop()? }
+    if l.tkind == NONE { return l }
+
+    // Values, as registers hold them.
+    let first = vm.regs.len()
+    vm.regs.push(.Num(1.5))
+    l.regs = odd_one(was, vm.picture())
+    if l.regs < 8 { return l }
+    l.regs -= 8
+    let v = vm.word(here + l.regs.to_u64()) + first * 16
+    let all: [(Value, u32, u64); 11] = [(.Undef, V_UNDEF, 0), (.Null, V_NULL, 0), (.Bool(true), V_BOOL, 1), (.Num(1.5), V_NUM, 0x3ff8_0000_0000_0000), (.Str(77), V_STR, 77), (.Obj(78), V_OBJ, 78), (.Sym(79), V_SYM, 79), (.Big(80), 7, 80), (.Cell(81), V_CELL, 81), (.Hole, V_HOLE, 0), (.Later(82), V_LATER, 82)]
+    for (x, tag, rest) in all {
+        vm.regs[first] = x
+        if vm.word(v) & 255 != tag.to_u64() { return l }
+        let y = vm.word(v + 8)
+        if tag == V_BOOL { y &= 255 } else if tag != V_NUM { y &= 0xffff_ffff }
+        if rest != 0 && y != rest { return l }
+    }
+    let _ = try { vm.regs.pop()? }
+
+    vm.ic.push(Cache { shape: 0x11223301, slot: 0x11223302, holder: 0x11223303, epoch: 0x11223304 })
+    l.ic = odd_one(was, vm.picture())
+    if l.ic < 8 { return l }
+    l.ic -= 8
+    if std.mem.size_of<Cache>() != 16 { return l }
+    let c = vm.word(here + l.ic.to_u64()) + (vm.ic.len() - 1) * 16
+    l.cshape = vm.seek_in(c, 16, 4, 0x11223301)
+    l.cslot = vm.seek_in(c, 16, 4, 0x11223302)
+    l.cholder = vm.seek_in(c, 16, 4, 0x11223303)
+    l.cepoch = vm.seek_in(c, 16, 4, 0x11223304)
+    let _ = try { vm.ic.pop()? }
+    for x in [l.cshape, l.cslot, l.cholder, l.cepoch] { if x == NONE { return l } }
+
+    vm.h.cells.push(.Undef)
+    l.cells = odd_one(was, vm.picture())
+    let _ = try { vm.h.cells.pop()? }
+    vm.int_atoms.push(1)
+    l.int_atoms = odd_one(was, vm.picture())
+    let _ = try { vm.int_atoms.pop()? }
+    vm.h.chars.push(1)
+    l.chars = odd_one(was, vm.picture())
+    let _ = try { vm.h.chars.pop()? }
+    vm.slots.push(1)
+    l.slots = odd_one(was, vm.picture())
+    let _ = try { vm.slots.pop()? }
+    if l.int_atoms < 8 || l.chars < 8 || l.slots < 8 { return l }
+    l.slots -= 8
+    l.int_atoms -= 8
+    l.chars -= 8
+    vm.h.free_texts.push(1)
+    l.free_texts = odd_one(was, vm.picture())
+    let _ = try { vm.h.free_texts.pop()? }
+    vm.h.young_texts.push(1)
+    l.young_texts = odd_one(was, vm.picture())
+    let _ = try { vm.h.young_texts.pop()? }
+    vm.h.text_kinds.push(1)
+    l.tkinds = odd_one(was, vm.picture())
+    let _ = try { vm.h.text_kinds.pop()? }
+    if l.free_texts < 8 || l.young_texts < 8 || l.tkinds < 8 { return l }
+    l.tkinds -= 8
+    l.free_texts -= 8
+    l.young_texts -= 8
+    vm.h.runs.push(1)
+    l.runs = odd_one(was, vm.picture())
+    let _ = try { vm.h.runs.pop()? }
+    vm.h.odd.push(1)
+    l.odd = odd_one(was, vm.picture())
+    let _ = try { vm.h.odd.pop()? }
+    vm.h.free_at ^= 1
+    l.free_at = odd_one(was, vm.picture())
+    vm.h.free_at ^= 1
+    vm.h.free_end ^= 1
+    l.free_end = odd_one(was, vm.picture())
+    vm.h.free_end ^= 1
+    vm.h.lists ^= 1
+    l.lists = odd_one(was, vm.picture())
+    vm.h.lists ^= 1
+    vm.h.gift ^= 1
+    l.gift = odd_one(was, vm.picture())
+    vm.h.gift ^= 1
+    vm.h.gift_to ^= 1
+    l.gift_to = odd_one(was, vm.picture())
+    vm.h.gift_to ^= 1
+    vm.h.grey_objs.push(1)
+    l.grey = odd_one(was, vm.picture())
+    let _ = try { vm.h.grey_objs.pop()? }
+    vm.h.grey_cells.push(1)
+    l.grey_cells = odd_one(was, vm.picture())
+    let _ = try { vm.h.grey_cells.pop()? }
+    vm.h.ready.push(1)
+    l.ready = odd_one(was, vm.picture())
+    let _ = try { vm.h.ready.pop()? }
+    vm.h.spare.push([])
+    l.spare = odd_one(was, vm.picture())
+    let _ = try { vm.h.spare.pop()? }
+    if l.ready < 8 || l.spare < 8 { return l }
+    l.ready -= 8
+    l.spare -= 8
+    vm.fent2.push(1)
+    l.fent2 = odd_one(was, vm.picture())
+    let _ = try { vm.fent2.pop()? }
+    if l.grey < 8 || l.grey_cells < 8 || l.fent2 < 8 { return l }
+    l.grey -= 8
+    l.grey_cells -= 8
+    l.fent2 -= 8
+    vm.h.free_cells.push(1)
+    l.free_cells = odd_one(was, vm.picture())
+    let _ = try { vm.h.free_cells.pop()? }
+    vm.h.cell_marks.push(1)
+    l.cell_marks = odd_one(was, vm.picture())
+    if l.cell_marks < 8 || vm.word(vm.word(here + l.cell_marks.to_u64() - 8) + (vm.h.cell_marks.len() - 1) / 8 * 8) >> ((vm.h.cell_marks.len() - 1) % 8 * 8) & 255 != 1 { return l }
+    let _ = try { vm.h.cell_marks.pop()? }
+    l.cell_marks -= 8
+    vm.h.obj_marks.push(1)
+    l.mark = odd_one(was, vm.picture())
+    if l.mark < 8 || vm.word(vm.word(here + l.mark.to_u64() - 8) + (vm.h.obj_marks.len() - 1) / 8 * 8) >> ((vm.h.obj_marks.len() - 1) % 8 * 8) & 255 != 1 { return l }
+    let _ = try { vm.h.obj_marks.pop()? }
+    l.mark -= 8
+    vm.jat.push(1)
+    l.jat = odd_one(was, vm.picture())
+    let _ = try { vm.jat.pop()? }
+    vm.fent.push(1)
+    l.fent = odd_one(was, vm.picture())
+    let _ = try { vm.fent.pop()? }
+    vm.protos.push(1)
+    l.protos = odd_one(was, vm.picture())
+    let _ = try { vm.protos.pop()? }
+    vm.poly.push(Cache { shape: 0, slot: 0, holder: 0, epoch: 0 })
+    l.poly = odd_one(was, vm.picture())
+    let _ = try { vm.poly.pop()? }
+    let s = new_shape(0x5a5a_1234)
+    vm.h.shapes.push(move s)
+    l.shapes = odd_one(was, vm.picture())
+    if l.shapes < 8 { return l }
+    l.shapes -= 8
+    let size = std.mem.size_of<Shape>()
+    l.sproto = vm.seek_in(vm.word(here + l.shapes.to_u64()) + (vm.h.shapes.len() - 1) * size, size, 4, 0x5a5a_1234)
+    let _ = try { vm.h.shapes.pop()? }
+    if l.sproto == NONE { return l }
+    vm.day[0] ^= 1
+    l.day = odd_one(was, vm.picture())
+    vm.day[0] ^= 1
+    let of = vm.day_of
+    vm.day_of = 1.0
+    let one = vm.picture()
+    vm.day_of = 2.0
+    l.day_of = odd_one(one, vm.picture())
+    vm.day_of = of
+    let local = vm.day_local
+    vm.day_local = false
+    let before = vm.picture()
+    vm.day_local = true
+    l.day_local = odd_one(before, vm.picture())
+    let there = vm.word(here + l.day_local.to_u64() / 8 * 8) >> (l.day_local % 8 * 8)
+    vm.day_local = false
+    let gone = vm.word(here + l.day_local.to_u64() / 8 * 8) >> (l.day_local % 8 * 8) ^ there
+    vm.day_local = local
+    // Which of four bytes it is.
+    while gone != 0 && gone & 255 == 0 {
+        gone >>= 8
+        l.day_local += 1
+    }
+    if l.day == 0 || l.day_of < 4 || l.day_local == 0 { return l }
+    // They differ in the upper half.
+    l.day_of -= 4
+    vm.varied.push(0)
+    l.varied = odd_one(was, vm.picture())
+    let _ = vm.varied.pop() ?? 0
+    if l.varied < 8 { return l }
+    l.varied -= 8
+    vm.h.far.push(0)
+    l.far = odd_one(was, vm.picture())
+    let _ = try { vm.h.far.pop()? }
+    vm.h.buffers.push([1, 2, 3, 4, 5, 6, 7, 8, 9])
+    l.buffers = odd_one(was, vm.picture())
+    if l.poly < 8 || l.far < 8 || l.buffers < 8 || std.mem.size_of<Vec<u8>>() != 24 { return l }
+    l.poly -= 8
+    l.far -= 8
+    l.buffers -= 8
+    let list = vm.word(here + l.buffers.to_u64()) + (vm.h.buffers.len() - 1) * 24
+    if vm.word(list + 8) != 9 || vm.word(vm.word(list)) != 0x0807_0605_0403_0201 { return l }
+    let _ = try { vm.h.buffers.pop()? }
+    if l.cells < 8 || l.runs < 8 || l.odd < 8 || l.free_at == 0 || l.free_end == 0 || l.lists == 0 || l.gift == 0 || l.gift_to == 0 || l.free_cells < 8 || l.jat < 8 || l.fent < 8 || l.protos < 8 { return l }
+    l.cells -= 8
+    l.runs -= 8
+    l.odd -= 8
+    l.free_cells -= 8
+    l.jat -= 8
+    l.fent -= 8
+    l.protos -= 8
+
+    vm.h.debt ^= 1
+    l.debt = odd_one(was, vm.picture())
+    vm.h.debt ^= 1
+    vm.h.limit ^= 1
+    l.limit = odd_one(was, vm.picture())
+    vm.h.limit ^= 1
+    vm.h.epoch ^= 1
+    l.epoch = odd_one(was, vm.picture())
+    vm.h.epoch ^= 1
+    vm.h.traps ^= 1
+    l.traps = odd_one(was, vm.picture())
+    vm.h.traps ^= 1
+    vm.global ^= 1
+    l.global = odd_one(was, vm.picture())
+    vm.global ^= 1
+    vm.most ^= 1
+    l.most = odd_one(was, vm.picture())
+    vm.most ^= 1
+    vm.due.limit ^= 1
+    l.due = odd_one(was, vm.picture())
+    vm.due.limit ^= 1
+    let home = vm.home
+    // The upper half of a small number is enough to tell.
+    vm.home = home + 1.0
+    l.home = odd_one(was, vm.picture()) / 8 * 8
+    vm.home = home
+    if l.debt == 0 || l.limit == 0 || l.epoch == 0 || l.traps == 0 || l.global == 0 || l.most == 0 || l.due == 0 || l.home == 0 { return l }
+    if odd_one(was, vm.picture()) != 0 { return l }
+    // With this many bytes between them, registers and frames of a call are found by shifting.
+    l.ok = l.frame < 128
+    l
+}
+
+// The code that goes in and out: `enter(jit, target)`, and what an exit jumps to with the place to go on at in eax.
+
+const ENTER: u64 = 32
+
+/// Gets everything machine code keeps at hand from the machine. Uses rax and rcx.
+@overflow(wrap)
+fn settle(mut s: Asm, l: Lay) {
+    s.load(R13, RBX, l.objs)
+    s.load(ICS, RBX, l.ic)
+    // From an object to its other half.
+    s.load(R15, RBX, l.rest)
+    s.rr(0, true, 0x2b, R15, R13)
+    s.load(RAX, RBX, l.mid)
+    s.rr(0, true, 0x2b, RAX, R13)
+    s.save(RBX, APART, RAX)
+    // The frame, its registers, and the end of all registers.
+    s.load(RBP, RBX, l.frames + 8)
+    s.rr(0, true, 0x69, RBP, RBP)
+    s.d(l.frame)
+    s.rm(0, true, 0x03, RBP, RBX, l.frames)
+    s.lea(RBP, RBP, 0 - l.frame)
+    s.load(REGS, RBP, l.fbase)
+    s.shift(true, 4, REGS, 4)
+    s.load(RAX, RBX, l.regs)
+    s.rr(0, true, 0x03, REGS, RAX)
+    s.load(RCX, RBX, l.regs + 8)
+    s.shift(true, 4, RCX, 4)
+    s.rr(0, true, 0x03, RAX, RCX)
+    s.save(RBX, 0, RAX)
+    // While machine code runs, nothing makes room for more frames.
+    s.load(RAX, RBX, l.frames + 16)
+    s.rm(0, true, 0x3b, RAX, RBX, l.most)
+    let few = s.jcc(CC_BE)
+    s.load(RAX, RBX, l.most)
+    s.land(few)
+    s.rr(0, true, 0x69, RAX, RAX)
+    s.d(l.frame)
+    s.rm(0, true, 0x03, RAX, RBX, l.frames)
+    s.lea(RAX, RAX, 0 - l.frame)
+    s.save(RBX, FEND, RAX)
+}
+
+fn forget_views(mut s: Asm) {
+    s.rr(0, false, 0x33, RAX, RAX)
+    s.save(RBX, 56, RAX)
+    for k in 0..18u32 { s.save(RBX, VIEWS + k * 24, RAX) }
+    for k in 0..2u32 { s.save(RBX, GLANCE + k * 24, RAX) }
+    // The others in a circle, from the last to the first.
+    s.set(RAX, 36 * 24)
+    let more = s.at()
+    s.rx(0, true, 0xc7, 0, RBX, RAX, 0, SIGHTS - 24)
+    s.d(0)
+    s.imm(false, 5, RAX, 24)
+    let round = s.jcc(CC_NE)
+    s.aim(round, more)
+}
+
+/// How many frames there are is only kept up in rbp until now. Uses rcx.
+@overflow(wrap)
+fn count_frames(mut s: Asm, l: Lay) {
+    s.mov(RCX, RBP)
+    s.rm(0, true, 0x2b, RCX, RBX, l.frames)
+    let (odd, twos) = (l.frame, 0u32)
+    while odd & 1 == 0 {
+        odd >>= 1
+        twos += 1
+    }
+    s.shift(true, 5, RCX, twos)
+    // The number that undoes a multiplication by `odd`.
+    let undo: u32 = 1
+    for _ in 0..5 { undo = undo * (2 - odd * undo) }
+    s.rr(0, false, 0x69, RCX, RCX)
+    s.d(undo)
+    s.rr(0, false, 0xff, 0, RCX)
+    s.save(RBX, l.frames + 8, RCX)
+}
+
+/// Where `do_one` begins, which was called with `ASK` and wants to know: one of the calls under way goes to a function that has this number
+/// near its beginning. 0 if there is none.
+@inline(never)
+@overflow(wrap)
+fn Vm.who(mut vm: Vm) -> u64 needs { Host } {
+    // mov rax, rbp; ret
+    let frame = Host.jit(vm.jit.land + WHO, mut vm.jit, 0)
+    for _ in 0..4 {
+        let back = Host.peek(frame + 8, 8)
+        if Host.peek(back - 5, 1) == 0xe8 {
+            let far = Host.peek(back - 4, 4)
+            let to = back + (if far >= 0x8000_0000 { far | 0xffff_ffff_0000_0000 } else { far })
+            for i in 4..40 { if Host.peek(to + i, 8) == ASK { return to } }
+        }
+        frame = Host.peek(frame, 8)
+    }
+    0
+}
+
+/// The interpreter does the instruction whose number is in eax, without machine code being left: comes back if it can go on behind it.
+@overflow(wrap)
+fn slow_stub(l: Lay, pops: u32) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    s.rm(0, true, 0x83, 7, RBX, STEP)
+    s.b(1)
+    let known = s.jcc(CC_A)
+    s.imm(true, 0, RSP, 8)
+    let out = s.jmp()
+    s.aim(out, LEAVE_AT.to_u32() - SLOW.to_u32())
+    s.land(known)
+    count_frames(mut s, l)
+    // Twice, for the stack to be as C wants it.
+    s.rm(0, true, 0xff, 6, RBX, l.frames)
+    s.rm(0, true, 0xff, 6, RBX, l.frames)
+    s.rr(0, false, 0x8b, RDX, RAX)
+    s.mov(RDI, RBX)
+    s.load(RSI, RBX, PROG)
+    s.rm(0, false, 0xff, 2, RBX, STEP)
+    s.b(0x58 | RDX)
+    s.b(0x58 | RDX)
+    s.rr(0, true, 0x85, RAX, RAX)
+    let away = s.jcc(CC_NE)
+    // Most of the time everything is where it was.
+    let moved: Vec<u32> = []
+    s.rm(0, true, 0x3b, RDX, RBX, l.frames)
+    moved.push(s.jcc(CC_NE))
+    s.rm(0, true, 0x3b, R13, RBX, l.objs)
+    moved.push(s.jcc(CC_NE))
+    s.rm(0, true, 0x3b, ICS, RBX, l.ic)
+    moved.push(s.jcc(CC_NE))
+    s.lea(RAX, R13, 0)
+    s.rr(0, true, 0x03, RAX, R15)
+    s.rm(0, true, 0x3b, RAX, RBX, l.rest)
+    moved.push(s.jcc(CC_NE))
+    s.load(RAX, RBP, l.fbase)
+    s.shift(true, 4, RAX, 4)
+    s.rm(0, true, 0x03, RAX, RBX, l.regs)
+    s.rr(0, true, 0x3b, RAX, REGS)
+    moved.push(s.jcc(CC_NE))
+    s.rm(0, true, 0x83, 7, RBX, 56)
+    s.b(0)
+    let views = s.jcc(CC_NE)
+    s.b(0xc3)
+    for p in moved { s.land(p) }
+    settle(mut s, l)
+    s.land(views)
+    forget_views(mut s)
+    s.b(0xc3)
+    s.land(away)
+    s.imm(true, 0, RSP, 8)
+    s.mov(RSI, RAX)
+    s.rr(0, false, 0x8b, RSI, RSI)
+    s.shift(true, 5, RAX, 33)
+    let leave = s.jcc(CC_E)
+    s.load(RCX, RBX, l.jat)
+    s.rx(0, false, 0x8b, RDX, RCX, RSI, 2, 0)
+    s.rr(0, false, 0x85, RDX, RDX)
+    let none = s.jcc(CC_E)
+    settle(mut s, l)
+    s.rm(0, true, 0x83, 7, RBX, 56)
+    s.b(0)
+    let clear = s.jcc(CC_E)
+    forget_views(mut s)
+    s.land(clear)
+    // lea rcx, [rip - here]
+    for x in [0x48u32, 0x8d, 0x0d] { s.b(x) }
+    let here = s.at() + 4
+    s.d(0 - (SLOW.to_u32() + here))
+    s.rr(0, true, 0x03, RDX, RCX)
+    s.rr(0, false, 0xff, 4, RDX)
+    s.land(leave)
+    s.land(none)
+    s.mov(RAX, RSI)
+    let end = s.jmp()
+    s.aim(end, LEAVE_AT.to_u32() + pops - SLOW.to_u32())
+    s.out
+}
+
+@overflow(wrap)
+fn Vm.jit_stubs(mut vm: Vm) needs { Host } {
+    let (l, s) = (vm.lay, Asm { out: [], hit: 0 })
+    for r in [RBX, RBP, REGS, R13, ICS, R15] {
+        if r >= 8 { s.b(0x41) }
+        s.b(0x50 | r & 7)
+    }
+    s.mov(RBX, RDI)
+    s.save(RBX, PROG, RDX)
+    settle(mut s, l)
+    s.rm(0, true, 0x83, 7, RBX, 56)
+    s.b(0)
+    let clear = s.jcc(CC_NE)
+    s.rr(0, false, 0xff, 4, RSI)
+    s.land(clear)
+    forget_views(mut s)
+    s.rr(0, false, 0xff, 4, RSI)
+    vm.settle_stub(ENTER_AT, LEAVE_AT, s.out)
+    let e = Asm { out: [], hit: 0 }
+    let to = e.jmp()
+    e.aim(to, (ENTER_AT - ENTER).to_u32())
+    vm.settle_stub(ENTER, LEAVE, e.out)
+    vm.settle_stub(VIEW, ENTER_AT, view_stub(l, false))
+    vm.settle_stub(VIEW_BYTES, NUMBER, view_stub(l, true))
+    vm.settle_stub(NUMBER, HEIR, number_stub(l))
+    vm.settle_stub(HEIR, DAY_OF, heir_stub(l))
+    vm.settle_stub(DAY_OF, SAME, day_stub(l))
+    vm.settle_stub(SAME, MOST, same_stub(l))
+    vm.settle_stub(MOST, MOST_OF, most_stub(l, true))
+    vm.settle_stub(MOST_OF, PICK, most_stub(l, false))
+    vm.settle_stub(PICK, STUBS, pick_stub())
+    let t = Asm { out: [], hit: 0 }
+    // How many frames there are is only kept up in rbp until now.
+    s = Asm { out: [], hit: 0 }
+    count_frames(mut s, l)
+    let pops = s.at()
+    for r in [R15, ICS, R13, REGS, RBP, RBX] {
+        if r >= 8 { s.b(0x41) }
+        s.b(0x58 | r & 7)
+    }
+    s.b(0xc3)
+    vm.settle_stub(LEAVE_AT, TOUCH, s.out)
+    let away = t.jmp()
+    t.aim(away, (LEAVE_AT - LEAVE).to_u32())
+    vm.settle_stub(LEAVE, MISS, t.out)
+    let m = Asm { out: [], hit: 0 }
+    m.rm(0, true, 0xff, 1, RBX, 48)
+    let on = m.jmp()
+    m.aim(on, (LEAVE - MISS).to_u32())
+    vm.settle_stub(MISS, POLY, m.out)
+    vm.poly = Vec.filled(POLY_SIZE * 2, Cache { shape: NONE, slot: 0, holder: NONE, epoch: 0 })
+    vm.settle_stub(POLY, TYPED_GET, poly_stub(l))
+    vm.settle_stub(TYPED_GET, TYPED_PUT, typed_stub(l, false))
+    vm.settle_stub(TYPED_PUT, POLL, typed_stub(l, true))
+    vm.settle_stub(POLL, SAME_TEXT, poll_stub(l))
+    vm.settle_stub(SAME_TEXT, NATIVE, text_stub(l))
+    vm.settle_stub(NATIVE, TABLE, native_stub(l))
+    vm.settle_stub(TABLE, VIEW, table_stub(l))
+    vm.settle_stub(TOUCH, TOUCH_CELL, touch_stub(l.grey, l.mark, RAX))
+    vm.settle_stub(TOUCH_CELL, GROW_FAR, touch_stub(l.grey_cells, l.cell_marks, RSI))
+    for (at, end, list, least) in [(GROW_FAR, GROW_ELEMS, l.far_slots, false), (GROW_ELEMS, GROW_FOR, l.elems, false), (GROW_FOR, GROW, l.elems, true)] {
+        let g = Asm { out: [], hit: 0 }
+        g.set(R8, list)
+        if !least { g.set(R9, 0) }
+        let on = g.jmp()
+        g.aim(on, (GROW - at).to_u32())
+        vm.settle_stub(at, end, g.out)
+    }
+    vm.settle_stub(GROW, RESUME, grow_stub(l))
+    vm.settle_stub(RESUME, BACK, resume_stub(l))
+    vm.settle_stub(BACK, WHO, back_stub(l))
+    vm.settle_stub(WHO, SLOW, [0x48, 0x89, 0xe8, 0xc3])
+    Host.poke(vm.jit.land + ASK_AT, 8, ASK)
+    vm.settle_stub(SLOW, JOIN, slow_stub(l, pops))
+    vm.settle_stub(JOIN, NEXT_RUN, join_stub(l))
+    vm.settle_stub(NEXT_RUN, KEPT, run_stub(l))
+    vm.settle_stub(KEPT, CUT, kept_stub(l))
+    vm.settle_stub(CUT, ORDER, cut_stub(l))
+    vm.settle_stub(ORDER, SAID, order_stub(l))
+    vm.settle_stub(SAID, CASE, said_stub(l))
+    vm.settle_stub(CASE, FIND, case_stub(l))
+    vm.settle_stub(FIND, VIEW_BYTES, find_stub(l))
+    vm.h.ready = []
+    for k in 0..SPARE_KINDS { vm.h.refill(k) }
+}
+
+/// Puts one of them in its place, which must be large enough.
+fn Vm.settle_stub(mut vm: Vm, at: u64, end: u64, code: Vec<u8>) needs { Host } {
+    if at + code.len() > end {
+        // Whoever made it longer is to see that.
+        Host.write(true, std.bytes.of_str("vein: ${code.len()} bytes of machine code do not fit at $at\n").view_of())
+        vm.lay.ok = false
+    } else { Host.put(vm.jit.land + at, code) }
+}
+
+const LEAVE: u64 = 192
+const MISS: u64 = 224
+const LUCK: u64 = 32
+const POLY: u64 = 256
+const POLL: u64 = 1728
+const TYPED_GET: u64 = 320
+const TYPED_PUT: u64 = 1024
+const SAME_TEXT: u64 = 1792
+const NATIVE: u64 = 2304
+
+fn nat_id(n: Nat) -> u32 {
+    let i: u32 = 0
+    while nat_of(i) != n { i += 1 }
+    i
+}
+
+/// Where the ASCII letters of the text at address `from` are: in it, if there are few, which its last byte tells.
+fn Asm.letters(mut s: Asm, l: Lay, to: u32, from: u32) {
+    s.is8(from, l.tascii + 23, 0)
+    let inside = s.jcc(8)
+    s.load(to, from, l.tascii)
+    let over = s.jmp()
+    s.land(inside)
+    s.lea(to, from, l.tascii)
+    s.land(over)
+}
+
+/// The address of the text whose number is in `r`.
+fn Asm.text_of(mut s: Asm, l: Lay, r: u32) {
+    s.rr(0, true, 0x69, r, r)
+    s.d(l.text)
+    s.rm(0, true, 0x03, r, RBX, l.texts)
+}
+
+/// Puts the text with the number in ecx behind that in eax: a new one's number is in eax then. "Below" if the interpreter must do it.
+fn join_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.rr(0, false, 0x8b, RSI, RAX)
+    s.text_of(l, RSI)
+    s.rr(0, false, 0x8b, RDI, RCX)
+    s.text_of(l, RDI)
+    s.load32(R10, RSI, l.tlen)
+    s.load32(R11, RDI, l.tlen)
+    s.rr(0, false, 0x85, R11, R11)
+    let first = s.jcc(CC_E)
+    s.rr(0, false, 0x85, R10, R10)
+    let second = s.jcc(CC_E)
+    s.lea(R8, R10, 0)
+    s.rr(0, true, 0x03, R8, R11)
+    s.imm(true, 7, R8, 536870888)
+    bad.push(s.jcc(CC_A))
+    s.load(RDX, RBX, l.free_texts + 8)
+    s.rr(0, true, 0x85, RDX, RDX)
+    bad.push(s.jcc(CC_E))
+    s.load(R9, RBX, l.young_texts + 8)
+    s.rm(0, true, 0x3b, R9, RBX, l.young_texts + 16)
+    bad.push(s.jcc(CC_AE))
+    s.imm(false, 7, R8, 24)
+    let long = s.jcc(CC_AE)
+    // Few letters are in the text itself. Neither may be of the wide kind or wait to be put together.
+    for (r, other) in [(RSI, false), (RDI, true)] {
+        let _ = other
+        s.is8(r, l.tkind, 0)
+        bad.push(s.jcc(CC_NE))
+        s.is32(r, l.tleft, NONE)
+        bad.push(s.jcc(CC_NE))
+    }
+    s.letters(l, RSI, RSI)
+    s.letters(l, RDI, RDI)
+    fresh_text(mut s, l)
+    s.load(RCX, RBX, l.texts)
+    s.rr(0, true, 0x69, RDX, RDX)
+    s.d(l.text)
+    s.rr(0, true, 0x03, RCX, RDX)
+    s.save32(RCX, l.tlen, R8)
+    s.put32(RCX, l.tatom, NONE)
+    s.put32(RCX, l.tleft, NONE)
+    // The last byte of 24 says how many there are.
+    s.imm(false, 1, R8, 128)
+    s.b(0x44)
+    s.b(0x88)
+    s.b(0x81)
+    s.d(l.tascii + 23)
+    s.lea(RCX, RCX, l.tascii)
+    for (from, count) in [(RSI, R10), (RDI, R11)] {
+        let again = s.at()
+        s.rx(0, false, 0x0fb6, RDX, from, R9, 0, 0)
+        s.b(0x88)
+        s.b(0x11)
+        s.imm(true, 0, RCX, 1)
+        s.imm(true, 0, R9, 1)
+        s.imm(false, 5, count, 1)
+        let more = s.jcc(CC_NE)
+        s.aim(more, again)
+        if from == RSI { s.rr(0, false, 0x33, R9, R9) }
+    }
+    let done = s.jmp()
+    s.land(long)
+    s.rr(0, false, 0x8b, RSI, RAX)
+    s.rr(0, false, 0x8b, RDI, RCX)
+    fresh_text(mut s, l)
+    s.load(RCX, RBX, l.texts)
+    s.rr(0, true, 0x69, RDX, RDX)
+    s.d(l.text)
+    s.rr(0, true, 0x03, RCX, RDX)
+    s.save32(RCX, l.tlen, R8)
+    s.save32(RCX, l.tleft, RSI)
+    s.save32(RCX, l.tright, RDI)
+    s.put32(RCX, l.tatom, NONE)
+    s.land(done)
+    s.rm(0, true, 0x81, 0, RBX, l.debt)
+    s.d(l.text)
+    s.land(first)
+    s.b(0xf8)
+    s.b(0xc3)
+    s.land(second)
+    s.rr(0, false, 0x8b, RAX, RCX)
+    s.b(0xf8)
+    s.b(0xc3)
+    for p in bad { s.land(p) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// Takes the last free text, of which there are rdx, and notes it as a new one, of which there are r9: its number is in eax and edx, and r9 is 0.
+fn fresh_text(mut s: Asm, l: Lay) {
+    s.imm(true, 5, RDX, 1)
+    s.save(RBX, l.free_texts + 8, RDX)
+    s.load(RAX, RBX, l.free_texts)
+    s.rx(0, false, 0x8b, RAX, RAX, RDX, 2, 0)
+    s.load(RDX, RBX, l.young_texts)
+    s.rx(0, false, 0x89, RAX, RDX, R9, 2, 0)
+    s.imm(true, 0, R9, 1)
+    s.save(RBX, l.young_texts + 8, R9)
+    s.load(RDX, RBX, l.tkinds)
+    s.rx(0, false, 0xc6, 0, RDX, RAX, 0, 0)
+    s.b(1)
+    s.rr(0, false, 0x33, R9, R9)
+    s.rr(0, false, 0x8b, RDX, RAX)
+}
+
+/// Compares the texts with the numbers in eax and ecx, not the same: "equal" or not, and "below" if the interpreter must do it.
+fn text_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let (bad, no): (Vec<u32>, Vec<u32>) = ([], [])
+    s.text_of(l, RAX)
+    s.text_of(l, RCX)
+    s.load32(RDX, RAX, l.tlen)
+    s.rm(0, false, 0x3b, RDX, RCX, l.tlen)
+    no.push(s.jcc(CC_NE))
+    s.load32(RSI, RAX, l.tatom)
+    s.load32(RDI, RCX, l.tatom)
+    s.imm(false, 7, RSI, NONE)
+    let free = s.jcc(CC_E)
+    s.imm(false, 7, RDI, NONE)
+    let other = s.jcc(CC_E)
+    s.rr(0, false, 0x3b, RSI, RDI)
+    no.push(s.jmp())
+    s.land(free)
+    s.land(other)
+    for r in [RAX, RCX] {
+        s.is32(r, l.tleft, NONE)
+        bad.push(s.jcc(CC_NE))
+        s.is8(r, l.tkind, 0)
+        bad.push(s.jcc(CC_NE))
+    }
+    s.letters(l, RSI, RAX)
+    s.letters(l, RDI, RCX)
+    // From the end, eight at a time while there are as many.
+    let again = s.at()
+    s.imm(true, 7, RDX, 8)
+    let few = s.jcc(CC_B)
+    s.rx(0, true, 0x8b, RAX, RSI, RDX, 0, 0xffff_fff8)
+    s.rx(0, true, 0x3b, RAX, RDI, RDX, 0, 0xffff_fff8)
+    no.push(s.jcc(CC_NE))
+    s.imm(true, 5, RDX, 8)
+    let back = s.jmp()
+    s.aim(back, again)
+    s.land(few)
+    let next = s.at()
+    s.rr(0, false, 0x85, RDX, RDX)
+    let done = s.jcc(CC_E)
+    s.rx(0, false, 0x0fb6, RAX, RSI, RDX, 0, 0xffff_ffff)
+    s.rx(0, false, 0x3a, RAX, RDI, RDX, 0, 0xffff_ffff)
+    no.push(s.jcc(CC_NE))
+    s.imm(true, 5, RDX, 1)
+    let more = s.jmp()
+    s.aim(more, next)
+    s.land(done)
+    for p in no { s.land(p) }
+    // clc, which leaves "equal" alone; ret
+    s.b(0xf8)
+    s.b(0xc3)
+    for p in bad { s.land(p) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// The way to the code for a function of the language whose number is in edx, see below.
+fn pick_stub() -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    // Those with code of their own stand close together.
+    let (low, high) = (NONE, 0u32)
+    for i in 0..NATS.len().to_u32() {
+        if text_place(nat_of(i)) != 0 {
+            low = std.num.min(low, i)
+            high = i
+        }
+    }
+    s.imm(false, 7, RDX, low)
+    let before = s.jcc(CC_B)
+    s.imm(false, 7, RDX, high)
+    let after = s.jcc(CC_A)
+    for i in low..high + 1 {
+        let to = text_place(nat_of(i))
+        if to == 0 { continue }
+        s.imm(false, 7, RDX, i)
+        let there = s.jcc(CC_E)
+        s.aim(there, from_pick(to))
+    }
+    s.land(before)
+    s.land(after)
+    let rest = s.jmp()
+    s.aim(rest, from_pick(NATIVE))
+    s.out
+}
+
+@overflow(wrap)
+fn from_pick(to: u64) -> u32 { (to - PICK & 0xffff_ffff).to_u32() }
+
+/// The usual cases of some functions of the language: the number of the function is in edx, the address of the register with it in rdi,
+/// then come `this` and the arguments, whose number is in r9d. The result goes to rax and rdx; "below" if the interpreter must do it.
+fn native_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let (bad, whole, number): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+    s.imm(false, 7, R9, 1)
+    bad.push(s.jcc(CC_B))
+    s.imm(false, 7, RDX, nat_id(.Array_prototype_push))
+    let not_push = s.jcc(CC_NE)
+    s.imm(false, 7, R9, 1)
+    bad.push(s.jcc(CC_NE))
+    s.is8(RDI, 16, V_OBJ)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RSI, RDI, 24)
+    s.object_of(RSI, RSI)
+    s.is8(RSI, l.kind, K_ARRAY)
+    bad.push(s.jcc(CC_NE))
+    s.rm(0, false, 0xf6, 0, RSI, l.flags)
+    s.b((F_CLOSED | F_FROZEN).to_u32())
+    bad.push(s.jcc(CC_NE))
+    // An old one is to be written down first.
+    s.load32(RAX, RDI, 24)
+    s.load(RDX, RBX, l.mark)
+    s.rx(0, false, 0x80, 7, RDX, RAX, 0, 0)
+    s.b(OLD.to_u32())
+    bad.push(s.jcc(CC_E))
+    s.rx(0, true, 0x8b, RCX, RSI, R15, 0, l.elems + 8)
+    s.rx(0, true, 0x3b, RCX, RSI, R15, 0, l.elems + 16)
+    bad.push(s.jcc(CC_AE))
+    s.load(RAX, RDI, 32)
+    s.load(RDX, RDI, 40)
+    s.lea(R8, RCX, 1)
+    s.rx(0, true, 0x89, R8, RSI, R15, 0, l.elems + 8)
+    s.shift(true, 4, RCX, 4)
+    s.rx(0, true, 0x03, RCX, RSI, R15, 0, l.elems)
+    s.save(RCX, 0, RAX)
+    s.save(RCX, 8, RDX)
+    s.rm(0, true, 0x81, 0, RBX, l.debt)
+    s.d(16)
+    s.mov(RAX, R8)
+    whole.push(s.jmp())
+    s.land(not_push)
+    for (n, kind) in [(Nat.Map_prototype_get, l.map), (.Map_prototype_has, l.map), (.Set_prototype_has, l.set), (.WeakMap_prototype_get, l.weak)] {
+        s.imm(false, 7, RDX, nat_id(n))
+        let next = s.jcc(CC_NE)
+        s.set(R8, kind)
+        let there = s.jmp()
+        s.aim(there, (TABLE - NATIVE).to_u32())
+        s.land(next)
+    }
+    // Whether a string begins or ends with another, both of plain letters.
+    s.imm(false, 7, RDX, nat_id(.String_prototype_startsWith))
+    let begins = s.jcc(CC_E)
+    s.imm(false, 7, RDX, nat_id(.String_prototype_endsWith))
+    let not_ends = s.jcc(CC_NE)
+    s.land(begins)
+    s.imm(false, 7, R9, 1)
+    bad.push(s.jcc(CC_NE))
+    for (at, r) in [(16u32, RAX), (32, RCX)] {
+        s.is8(RDI, at, V_STR)
+        bad.push(s.jcc(CC_NE))
+        s.load32(r, RDI, at + 8)
+        s.text_of(l, r)
+        s.is32(r, l.tleft, NONE)
+        bad.push(s.jcc(CC_NE))
+        s.is8(r, l.tkind, 0)
+        bad.push(s.jcc(CC_NE))
+    }
+    s.load32(R8, RAX, l.tlen)
+    s.load32(R9, RCX, l.tlen)
+    s.rr(0, true, 0x2b, R8, R9)
+    let longer = s.jcc(CC_B)
+    s.letters(l, RSI, RAX)
+    s.letters(l, RDI, RCX)
+    s.imm(false, 7, RDX, nat_id(.String_prototype_startsWith))
+    let front = s.jcc(CC_E)
+    s.rr(0, true, 0x03, RSI, R8)
+    s.land(front)
+    let again = s.at()
+    s.rr(0, false, 0x85, R9, R9)
+    let same = s.jcc(CC_E)
+    s.rx(0, false, 0x0fb6, RAX, RSI, R9, 0, 0xffff_ffff)
+    s.rx(0, false, 0x3a, RAX, RDI, R9, 0, 0xffff_ffff)
+    let other = s.jcc(CC_NE)
+    s.imm(true, 5, R9, 1)
+    let more = s.jmp()
+    s.aim(more, again)
+    s.land(longer)
+    s.land(other)
+    s.set(RDX, 0)
+    let no = s.jmp()
+    s.land(same)
+    s.set(RDX, 1)
+    s.land(no)
+    s.set(RAX, V_BOOL)
+    s.b(0xf8)
+    s.b(0xc3)
+    s.land(not_ends)
+    // The rest begins with a number.
+    s.is8(RDI, 32, V_NUM)
+    bad.push(s.jcc(CC_NE))
+    s.rm(0xf2, false, 0x0f10, 0, RDI, 40)
+    s.imm(false, 7, RDX, nat_id(.String_prototype_charCodeAt))
+    let char = s.jcc(CC_E)
+    s.imm(false, 7, RDX, nat_id(.String_prototype_codePointAt))
+    let not_char = s.jcc(CC_NE)
+    s.land(char)
+    s.is8(RDI, 16, V_STR)
+    bad.push(s.jcc(CC_NE))
+    s.rr(0xf2, true, 0x0f2c, RCX, 0)
+    s.rr(0, false, 0x0f57, 1, 1)
+    s.rr(0xf2, true, 0x0f2a, 1, RCX)
+    s.rr(0x66, false, 0x0f2e, 0, 1)
+    bad.push(s.jcc(CC_NE))
+    bad.push(s.jcc(CC_P))
+    s.load32(RSI, RDI, 24)
+    s.text_of(l, RSI)
+    s.load32(R8, RSI, l.tlen)
+    s.rr(0, true, 0x3b, RCX, R8)
+    bad.push(s.jcc(CC_AE))
+    s.is32(RSI, l.tleft, NONE)
+    bad.push(s.jcc(CC_NE))
+    s.is8(RSI, l.tkind, 0)
+    let wide = s.jcc(CC_NE)
+    s.letters(l, RSI, RSI)
+    s.rx(0, false, 0x0fb6, RAX, RSI, RCX, 0, 0)
+    whole.push(s.jmp())
+    s.land(wide)
+    s.load(RSI, RSI, l.twide)
+    s.rx(0, false, 0x0fb7, RAX, RSI, RCX, 1, 0)
+    s.imm(false, 7, RDX, nat_id(.String_prototype_charCodeAt))
+    whole.push(s.jcc(CC_E))
+    // Half of a pair, perhaps.
+    s.rr(0, false, 0x8b, RCX, RAX)
+    s.imm(false, 4, RCX, 0xfc00)
+    s.imm(false, 7, RCX, 0xd800)
+    bad.push(s.jcc(CC_E))
+    whole.push(s.jmp())
+    s.land(not_char)
+    s.imm(false, 7, RDX, nat_id(.Math_round))
+    let not_round = s.jcc(CC_NE)
+    // One half more, and then the next whole number below. Not when that could be a zero, or too large.
+    // Only the first two registers are free here: in the others the code that asks keeps its numbers.
+    s.set64(RAX, 0x4300_0000_0000_0000)
+    s.rr(0x66, true, 0x0f6e, 1, RAX)
+    s.rr(0x66, false, 0x0f2e, 0, 1)
+    bad.push(s.jcc(CC_A))
+    s.set64(RAX, 0x3fe0_0000_0000_0000)
+    s.rr(0x66, true, 0x0f6e, 1, RAX)
+    s.rr(0x66, false, 0x0f2e, 0, 1)
+    bad.push(s.jcc(CC_B))
+    bad.push(s.jcc(CC_P))
+    s.rr(0xf2, false, 0x0f58, 0, 1)
+    s.rr(0xf2, true, 0x0f2c, RAX, 0)
+    whole.push(s.jmp())
+    s.land(not_round)
+    s.imm(false, 7, RDX, nat_id(.Math_trunc))
+    let not_trunc = s.jcc(CC_NE)
+    s.rr(0xf2, true, 0x0f2c, RAX, 0)
+    s.imm(true, 7, RAX, 1)
+    bad.push(s.jcc(0))
+    s.rr(0, true, 0x85, RAX, RAX)
+    whole.push(s.jcc(CC_NE))
+    s.load(RCX, RDI, 40)
+    s.rr(0, true, 0x85, RCX, RCX)
+    bad.push(s.jcc(8))
+    whole.push(s.jmp())
+    s.land(not_trunc)
+    for up in [false, true] {
+        s.imm(false, 7, RDX, nat_id(if up { .Math_ceil } else { .Math_floor }))
+        let next = s.jcc(CC_NE)
+        s.rr(0xf2, true, 0x0f2c, RAX, 0)
+        s.imm(true, 7, RAX, 1)
+        bad.push(s.jcc(0))
+        s.rr(0, false, 0x0f57, 1, 1)
+        s.rr(0xf2, true, 0x0f2a, 1, RAX)
+        s.rr(0x66, false, 0x0f2e, if up { 0 } else { 1 }, if up { 1 } else { 0 })
+        let there = s.jcc(CC_BE)
+        s.imm(true, if up { 0 } else { 5 }, RAX, 1)
+        s.land(there)
+        s.rr(0, true, 0x85, RAX, RAX)
+        whole.push(s.jcc(CC_NE))
+        // Zero, of which there are two.
+        s.load(RCX, RDI, 40)
+        s.rr(0, true, 0x85, RCX, RCX)
+        bad.push(s.jcc(8))
+        whole.push(s.jmp())
+        s.land(next)
+    }
+    s.imm(false, 7, RDX, nat_id(.Math_abs))
+    let not_abs = s.jcc(CC_NE)
+    s.load(RDX, RDI, 40)
+    s.shift(true, 4, RDX, 1)
+    s.shift(true, 5, RDX, 1)
+    number.push(s.jmp())
+    s.land(not_abs)
+    s.imm(false, 7, RDX, nat_id(.Math_sqrt))
+    let not_sqrt = s.jcc(CC_NE)
+    s.rr(0xf2, false, 0x0f51, 0, 0)
+    s.rr(0x66, true, 0x0f7e, 0, RDX)
+    number.push(s.jmp())
+    s.land(not_sqrt)
+    bad.push(s.jmp())
+    for p in bad { s.land(p) }
+    s.b(0xf9)
+    s.b(0xc3)
+    for p in whole { s.land(p) }
+    s.rr(0, false, 0x0f57, 0, 0)
+    s.rr(0xf2, true, 0x0f2a, 0, RAX)
+    s.rr(0x66, true, 0x0f7e, 0, RDX)
+    for p in number { s.land(p) }
+    s.set(RAX, V_NUM)
+    s.b(0xf8)
+    s.b(0xc3)
+    s.out
+}
+
+/// Looks something up in a Map, a WeakMap or a Set: its kind is in r8d, the rest as above. See `Heap.look`.
+fn table_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.is8(RDI, 16, V_OBJ)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RSI, RDI, 24)
+    s.object_of(RSI, RSI)
+    s.load8(RAX, RSI, l.kind)
+    s.rr(0, false, 0x3b, RAX, R8)
+    bad.push(s.jcc(CC_NE))
+    s.mov(R8, RDX)
+    s.rx(0, true, 0x8b, RSI, RSI, R15, 0, l.table)
+    s.rr(0, true, 0x85, RSI, RSI)
+    bad.push(s.jcc(CC_E))
+    s.load(R10, RSI, l.thash + 8)
+    s.imm(true, 5, R10, 1)
+    let empty = s.jcc(CC_B)
+    // The hash goes to rax, what is to be equal to r9.
+    s.load8(RCX, RDI, 32)
+    s.load(R9, RDI, 40)
+    s.imm(false, 7, RCX, V_OBJ)
+    let not_obj = s.jcc(CC_NE)
+    s.rr(0, false, 0x8b, R9, R9)
+    s.set64(RAX, 0x2_0000_0000)
+    s.rr(0, true, 0x03, RAX, R9)
+    let one = s.jmp()
+    s.land(not_obj)
+    s.imm(false, 7, RCX, V_STR)
+    let not_str = s.jcc(CC_NE)
+    s.rr(0, false, 0x8b, R9, R9)
+    s.text_of(l, R9)
+    s.is8(R9, l.tkind, 0)
+    bad.push(s.jcc(CC_NE))
+    s.load32(R9, R9, l.tatom)
+    s.imm(false, 7, R9, NONE)
+    bad.push(s.jcc(CC_E))
+    s.set64(RAX, 0x1_0000_0000)
+    s.rr(0, true, 0x03, RAX, R9)
+    let two = s.jmp()
+    s.land(not_str)
+    s.imm(false, 7, RCX, V_NUM)
+    bad.push(s.jcc(CC_NE))
+    s.mov(RAX, R9)
+    s.shift(true, 4, RAX, 1)
+    let not_zero = s.jcc(CC_NE)
+    s.set(R9, 0)
+    s.land(not_zero)
+    s.set64(RDX, 0xffe0_0000_0000_0000)
+    s.rr(0, true, 0x3b, RAX, RDX)
+    bad.push(s.jcc(CC_A))
+    s.mov(RAX, R9)
+    s.land(one)
+    s.land(two)
+    s.mov(RDX, RAX)
+    s.shift(true, 5, RDX, 32)
+    s.rr(0, true, 0x33, RAX, RDX)
+    s.set64(RDX, 0x9e37_79b9_7f4a_7c15)
+    s.rr(0, true, 0x0faf, RAX, RDX)
+    s.mov(RDX, RAX)
+    s.shift(true, 5, RDX, 29)
+    s.rr(0, true, 0x33, RAX, RDX)
+    s.load(R11, RSI, l.thash)
+    let again = s.at()
+    s.rr(0, true, 0x23, RAX, R10)
+    s.rx(0, false, 0x8b, RDX, R11, RAX, 2, 0)
+    s.imm(false, 7, RDX, NONE)
+    let none = s.jcc(CC_E)
+    s.imm(true, 0, RAX, 1)
+    s.shift(true, 4, RDX, 4)
+    s.load(RDI, RSI, l.tkeys)
+    s.rr(0, true, 0x03, RDI, RDX)
+    s.rm(0, false, 0x38, RCX, RDI, 0)
+    let miss = s.jcc(CC_NE)
+    s.imm(false, 7, RCX, V_STR)
+    let text = s.jcc(CC_E)
+    s.imm(false, 7, RCX, V_NUM)
+    let number = s.jcc(CC_E)
+    s.rm(0, false, 0x3b, R9, RDI, 8)
+    let found = s.jcc(CC_E)
+    let back = s.jmp()
+    s.aim(back, again)
+    s.land(number)
+    s.rm(0, true, 0x3b, R9, RDI, 8)
+    let found2 = s.jcc(CC_E)
+    s.land(miss)
+    let back2 = s.jmp()
+    s.aim(back2, again)
+    s.land(text)
+    s.load32(RDI, RDI, 8)
+    s.text_of(l, RDI)
+    s.rm(0, false, 0x3b, R9, RDI, l.tatom)
+    let back3 = s.jcc(CC_NE)
+    s.aim(back3, again)
+    s.is8(RDI, l.tkind, 0)
+    bad.push(s.jcc(CC_NE))
+    s.land(found)
+    s.land(found2)
+    s.set(RAX, V_BOOL)
+    for (n, m) in [(Nat.Map_prototype_get, Nat.WeakMap_prototype_get)] {
+        s.imm(false, 7, R8, nat_id(n))
+        let get = s.jcc(CC_E)
+        s.imm(false, 7, R8, nat_id(m))
+        let get2 = s.jcc(CC_E)
+        s.set(RDX, 1)
+        s.b(0xf8)
+        s.b(0xc3)
+        s.land(get)
+        s.land(get2)
+        s.load(RDI, RSI, l.tvals)
+        s.rr(0, true, 0x03, RDI, RDX)
+        s.load(RAX, RDI, 0)
+        s.load(RDX, RDI, 8)
+        s.b(0xf8)
+        s.b(0xc3)
+        s.land(empty)
+        s.land(none)
+        s.set(RDX, 0)
+        s.set(RAX, V_UNDEF)
+        s.imm(false, 7, R8, nat_id(n))
+        let nothing = s.jcc(CC_E)
+        s.imm(false, 7, R8, nat_id(m))
+        let nothing2 = s.jcc(CC_E)
+        s.set(RAX, V_BOOL)
+        s.land(nothing)
+        s.land(nothing2)
+        s.b(0xf8)
+        s.b(0xc3)
+    }
+    for p in bad { s.land(p) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// A loop goes on with the generator at rsi, number in rax, whose `next` is object number rdx. r11 is where its registers are to be, r8
+/// the number of the first. What the loop knows of the new frame it has written already. If this is no generator stopped by machine code,
+/// or anything else is not as it should be, it comes back.
+@overflow(wrap)
+fn resume_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.is8(RSI, l.kind, l.gen)
+    bad.push(s.jcc(CC_NE))
+    s.rm(0, false, 0xf6, 0, RSI, l.flags)
+    s.b(F_DERIVED.to_u32())
+    bad.push(s.jcc(CC_NE))
+    s.object_of(RDX, RDX)
+    s.is8(RDX, l.kind, l.native)
+    bad.push(s.jcc(CC_NE))
+    s.is32(RDX, l.oa, nat_id(.Generator_prototype_next))
+    bad.push(s.jcc(CC_NE))
+    s.rx(0, true, 0x8b, RCX, RDX, R15, 0, l.num)
+    s.rm(0, true, 0x3b, RCX, RBX, l.home)
+    bad.push(s.jcc(CC_NE))
+    s.set64(RCX, 0x3ff8_0000_0000_0000)
+    s.rx(0, true, 0x3b, RCX, RSI, R15, 0, l.num)
+    bad.push(s.jcc(CC_NE))
+    s.load32(R9, RSI, l.ob)
+    s.imm(false, 7, R9, NONE)
+    bad.push(s.jcc(CC_E))
+    s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+    s.is8(RDI, 0, V_OBJ)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RCX, RDI, 8)
+    s.object_of(RDX, RCX)
+    s.rx(0, true, 0x8b, R10, RDX, R15, 0, l.num)
+    s.rm(0, true, 0x3b, R10, RBX, l.home)
+    bad.push(s.jcc(CC_NE))
+    s.load32(R10, RDX, l.oa)
+    s.lea(RDX, R11, 1100 * 16)
+    s.rm(0, true, 0x3b, RDX, RBX, 0)
+    bad.push(s.jcc(CC_A))
+    s.put(R11, 0 - 16u32, V_OBJ)
+    s.save(R11, 0 - 8u32, RCX)
+    s.lea(RBP, RBP, l.frame)
+    s.save32(RBP, l.ffun, R10)
+    s.save32(RBP, l.fme, RCX)
+    s.save(RBP, l.fbase, R8)
+    s.put8(RBP, l.fkind, 2)
+    s.put(RBP, l.fnt, V_UNDEF)
+    s.save32(RBP, l.fgen, RAX)
+    s.set64(RDX, 0x4000_0000_0000_0000)
+    s.rx(0, true, 0x89, RDX, RSI, R15, 0, l.num)
+    s.rx(0, true, 0x8b, RCX, RSI, R15, 0, l.elems + 8)
+    s.shift(true, 4, RCX, 4)
+    s.set(RDX, 16)
+    let again = s.at()
+    s.rr(0, true, 0x3b, RDX, RCX)
+    let done = s.jcc(CC_AE)
+    s.rx(0xf2, false, 0x0f10, 0, RDI, RDX, 0, 0)
+    s.rx(0, false, 0x0f16, 0, RDI, RDX, 0, 8)
+    s.rx(0, false, 0x0f11, 0, R11, RDX, 0, 0 - 16u32)
+    s.imm(true, 0, RDX, 16)
+    let round = s.jmp()
+    s.aim(round, again)
+    s.land(done)
+    s.mov(REGS, R11)
+    // The return address is not needed.
+    s.imm(true, 0, RSP, 8)
+    // lea rdx, [rip - here]
+    for x in [0x48u32, 0x8d, 0x15] { s.b(x) }
+    let here = s.at() + 4
+    s.d(0 - (RESUME.to_u32() + here))
+    s.rr(0, true, 0x03, RDX, R9)
+    s.rr(0, false, 0xff, 4, RDX)
+    for p in bad { s.land(p) }
+    s.b(0xc3)
+    s.out
+}
+
+/// What the promise at rsi, one nobody has changed, was kept with: to rax and rdx. Carry: it is something else, or not settled that way.
+fn kept_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.is8(RSI, l.kind, l.promise)
+    bad.push(s.jcc(CC_NE))
+    s.rm(0, false, 0xf6, 0, RSI, l.flags)
+    s.b(F_BARE.to_u32())
+    bad.push(s.jcc(CC_E))
+    s.is32(RSI, l.oa, 1)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RDX, RSI, l.shape)
+    s.rm(0, false, 0x3b, RDX, RBX, OWN_SHAPE)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RDX, RBX, l.epoch)
+    s.rm(0, false, 0x3b, RDX, RBX, OWN_EPOCH)
+    bad.push(s.jcc(CC_NE))
+    s.rm(0, true, 0x83, 7, RBX, l.home)
+    s.b(0)
+    bad.push(s.jcc(CC_NE))
+    s.load(RDX, RBX, OWN_AT)
+    s.rx(0, false, 0x80, 7, R13, RDX, 0, 0)
+    s.b(V_OBJ)
+    bad.push(s.jcc(CC_NE))
+    s.rx(0, false, 0x8b, RDX, R13, RDX, 0, 8)
+    s.rm(0, false, 0x3b, RDX, RBX, OWN_CTOR)
+    bad.push(s.jcc(CC_NE))
+    s.load(RAX, RSI, l.near)
+    s.load(RDX, RSI, l.near + 8)
+    s.b(0xf8)
+    s.b(0xc3)
+    for x in bad { s.land(x) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// Ends the running frame, whose caller was not machine code when it made it, with the value in rax and rdx.
+@overflow(wrap)
+fn back_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    s.load(RSI, RBX, l.regs)
+    s.load(RDI, RBP, l.fdst)
+    s.shift(true, 4, RDI, 4)
+    s.rr(0, true, 0x03, RDI, RSI)
+    s.save(RDI, 0, RAX)
+    s.save(RDI, 8, RDX)
+    s.load(RAX, RBP, l.fret)
+    s.lea(RBP, RBP, 0 - l.frame)
+    s.load(REGS, RBP, l.fbase)
+    s.shift(true, 4, REGS, 4)
+    s.rr(0, true, 0x03, REGS, RSI)
+    s.load(RCX, RBX, l.jat)
+    s.rx(0, false, 0x8b, RCX, RCX, RAX, 2, 0)
+    s.rr(0, false, 0x85, RCX, RCX)
+    let out = s.jcc(CC_E)
+    s.aim(out, (LEAVE - BACK).to_u32())
+    for x in [0x48u32, 0x8d, 0x15] { s.b(x) }
+    let here = s.at() + 4
+    s.d(0 - (BACK.to_u32() + here))
+    s.rr(0, true, 0x03, RDX, RCX)
+    s.rr(0, false, 0xff, 4, RDX)
+    s.out
+}
+
+/// More was taken than the limit allows, rax says how much: "below" if there is reason to stop. A limit of zero means that somebody wants
+/// to be asked now and then; the real one stands elsewhere.
+/// Writes down that something old, whose number is in `r`, refers to something new now. Carry: there is no room, the interpreter has to.
+/// Uses rdx.
+fn touch_stub(list: u32, marks: u32, r: u32) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    s.b(0x50 | RCX)
+    s.load(RCX, RBX, list + 8)
+    s.rm(0, true, 0x3b, RCX, RBX, list + 16)
+    let full = s.jcc(CC_AE)
+    s.load(RDX, RBX, list)
+    s.rx(0, false, 0x89, r, RDX, RCX, 2, 0)
+    s.rm(0, true, 0xff, 0, RBX, list + 8)
+    s.load(RDX, RBX, marks)
+    s.rx(0, false, 0xc6, 0, RDX, r, 0, 0)
+    s.b(TOUCHED.to_u32())
+    s.b(0x58 | RCX)
+    s.b(0xf8)
+    s.b(0xc3)
+    s.land(full)
+    s.b(0x58 | RCX)
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// Goes on to the next stretch of free places: the first of it goes to rax. Carry: none is left. Uses rcx.
+fn run_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    s.load(RCX, RBX, l.runs + 8)
+    s.imm(true, 5, RCX, 1)
+    let none = s.jcc(CC_B)
+    s.save(RBX, l.runs + 8, RCX)
+    s.load(RAX, RBX, l.runs)
+    s.rx(0, true, 0x8b, RCX, RAX, RCX, 3, 0)
+    s.rr(0, false, 0x8b, RAX, RCX)
+    s.shift(true, 5, RCX, 32)
+    s.save(RBX, l.free_at, RAX)
+    s.save(RBX, l.free_end, RCX)
+    s.b(0xf8)
+    s.land(none)
+    s.b(0xc3)
+    s.out
+}
+
+/// Makes more room in a list of values of the object at rsi, which is r8 bytes into its other half: for r9 of them at least. The list
+/// changes places with one of those kept for that. Carry: there is none, the interpreter has to. Uses r8, r9.
+fn grow_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let all = [RAX, RCX, RDX, RSI, RDI, 10, 11]
+    for r in all {
+        if r >= 8 { s.b(0x41) }
+        s.b(0x50 | r & 7)
+    }
+    s.rr(0, true, 0x03, RSI, R15)
+    s.rr(0, true, 0x03, RSI, R8)
+    s.load(RAX, RSI, 16)
+    s.lea(RDX, RAX, 1)
+    // A list that has outgrown the small ones gets four times as much, for not to be copied over and over.
+    s.imm(false, 7, R8, l.elems)
+    let few = s.jcc(CC_NE)
+    s.imm(true, 7, RAX, 16)
+    let small = s.jcc(CC_B)
+    s.imm(true, 7, RAX, 32)
+    let many = s.jcc(CC_A)
+    s.rx(0, true, 0x8d, RDX, RAX, RAX, 1, 1)
+    s.rr(0, true, 0x03, RDX, RAX)
+    s.land(few)
+    s.land(small)
+    s.land(many)
+    s.rr(0, true, 0x3b, RDX, R9)
+    let more = s.jcc(CC_AE)
+    s.mov(RDX, R9)
+    s.land(more)
+    s.rr(0, false, 0x33, RCX, RCX)
+    let (bad, go): (Vec<u32>, Vec<u32>) = ([], [])
+    for k in 0..SPARE_KINDS.to_u32() {
+        s.imm(true, 7, RDX, 4 << k)
+        go.push(s.jcc(CC_BE))
+        s.lea(RCX, RCX, 1)
+    }
+    bad.push(s.jmp())
+    for x in go { s.land(x) }
+    s.load(RDI, RBX, l.ready)
+    s.rx(0, false, 0x8b, RAX, RDI, RCX, 2, 0)
+    s.imm(false, 5, RAX, 1)
+    let dry = s.jcc(CC_B)
+    // Where that one is: 64 of a kind, 24 bytes each.
+    s.mov(R11, RCX)
+    s.shift(true, 4, R11, 6)
+    s.rr(0, true, 0x03, R11, RAX)
+    s.rx(0, true, 0x8d, R11, R11, R11, 1, 0)
+    s.shift(true, 4, R11, 3)
+    s.rm(0, true, 0x03, R11, RBX, l.spare)
+    s.rm(0, true, 0x3b, RDX, R11, 16)
+    bad.push(s.jcc(CC_A))
+    s.rx(0, false, 0x89, RAX, RDI, RCX, 2, 0)
+    s.load(RCX, RSI, 8)
+    s.shift(true, 4, RCX, 4)
+    s.load(RDI, RSI, 0)
+    s.load(R10, R11, 0)
+    let again = s.at()
+    s.imm(true, 5, RCX, 16)
+    let over = s.jcc(CC_B)
+    for d in [0u32, 8] {
+        s.rx(0, true, 0x8b, RDX, RDI, RCX, 0, d)
+        s.rx(0, true, 0x89, RDX, R10, RCX, 0, d)
+    }
+    let on = s.jmp()
+    s.aim(on, again)
+    s.land(over)
+    s.load(RAX, RSI, 16)
+    s.load(RDX, R11, 16)
+    s.save(RSI, 0, R10)
+    s.save(RSI, 16, RDX)
+    s.save(R11, 0, RDI)
+    s.save(R11, 16, RAX)
+    for good in [true, false] {
+        if !good {
+            // Which kind there are no more of.
+            s.land(dry)
+            s.lea(RCX, RCX, 1)
+            s.save(RBX, DRY, RCX)
+            for x in bad { s.land(x) }
+        }
+        for k in 0..7u64 {
+            let r = all[6 - k]
+            if r >= 8 { s.b(0x41) }
+            s.b(0x58 | r & 7)
+        }
+        s.b(if good { 0xf8 } else { 0xf9 })
+        s.b(0xc3)
+    }
+    s.out
+}
+
+fn poll_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    s.rm(0, true, 0x83, 7, RBX, l.limit)
+    s.b(0)
+    let real = s.jcc(CC_NE)
+    s.rm(0, true, 0x3b, RAX, RBX, l.due)
+    let full = s.jcc(CC_A)
+    s.rm(0, true, 0x83, 5, RBX, 8)
+    s.b(1)
+    let empty = s.jcc(CC_E)
+    s.b(0xf8)
+    s.b(0xc3)
+    s.land(empty)
+    s.put(RBX, 8, FUEL)
+    s.land(real)
+    s.land(full)
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// Looks for what is known of the layout in ecx and the name in edx: "equal" and its address in r10 if there is something.
+fn poly_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    s.rr(0, false, 0x69, RAX, RCX)
+    s.d(POLY_A)
+    s.rr(0, false, 0x69, R10, RDX)
+    s.d(POLY_B)
+    s.rr(0, false, 0x33, RAX, R10)
+    s.shift(false, 5, RAX, 20)
+    s.shift(false, 4, RAX, 5)
+    s.load(R10, RBX, l.poly)
+    s.rr(0, true, 0x03, R10, RAX)
+    s.rm(0, false, 0x3b, RCX, R10, l.cshape)
+    let no = s.jcc(CC_NE)
+    s.rm(0, false, 0x3b, RDX, R10, 16 + l.cshape)
+    s.land(no)
+    s.b(0xc3)
+    s.out
+}
+
+/// Takes a look at the typed array with number eax, which must be of kind edx, and notes what is found at r10. "Below" if it is none
+/// to work on directly. Leaves rcx alone. With `bytes` a DataView, whatever edx says.
+fn view_stub(l: Lay, bytes: bool) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.rr(0, false, 0x8b, R11, RAX)
+    s.object_of(RSI, RAX)
+    s.is8(RSI, l.kind, if bytes { l.view } else { l.typed })
+    bad.push(s.jcc(CC_NE))
+    if !bytes {
+        s.rm(0, false, 0x3b, RDX, RSI, l.oa)
+        bad.push(s.jcc(CC_NE))
+    }
+    s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+    s.is8(RDI, 0, V_OBJ)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RDI, RDI, 8)
+    s.object_of(RDI, RDI)
+    s.load32(RDI, RDI, l.oa)
+    s.load(RAX, RBX, l.far)
+    s.rx(0, true, 0x83, 7, RAX, RDI, 3, 0)
+    s.b(0)
+    bad.push(s.jcc(CC_NE))
+    s.rx(0, true, 0x8d, RDI, RDI, RDI, 1, 0)
+    s.shift(true, 4, RDI, 3)
+    s.rm(0, true, 0x03, RDI, RBX, l.buffers)
+    s.is8(RSI, l.high, 0)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RAX, RSI, l.ob)
+    // How many bytes there are behind the beginning, and how many numbers that makes.
+    s.load(R8, RDI, 8)
+    s.rr(0, true, 0x2b, R8, RAX)
+    bad.push(s.jcc(CC_B))
+    s.rm(0, true, 0x03, RAX, RDI, 0)
+    if !bytes { for (from, size) in [(3u32, 1u32), (5, 1), (8, 1)] {
+        s.imm(false, 7, RDX, from)
+        let less = s.jcc(CC_B)
+        s.shift(true, 5, R8, size)
+        s.land(less)
+    } }
+    // 16 bits are kinds 3 and 4, 32 are 5 to 7, 64 is 8.
+    s.rx(0xf2, true, 0x0f2c, RDI, RSI, R15, 0, l.num)
+    s.rr(0, true, 0x3b, RDI, R8)
+    let fits = s.jcc(CC_BE)
+    s.mov(RDI, R8)
+    s.land(fits)
+    // Number 0 is no typed array: that stands for nothing.
+    s.save(R10, 0, R11)
+    s.save(R10, 8, RAX)
+    s.save(R10, 16, RDI)
+    s.put(RBX, 56, 1)
+    s.b(0xf8)
+    s.b(0xc3)
+    for p in bad { s.land(p) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// Reads or writes a number of a typed array: the object's address is in rsi, the place in rcx, the number in xmm1. "Below" if it can not.
+fn typed_stub(l: Lay, put: bool) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let bad: Vec<u32> = []
+    s.rr(0, true, 0x85, RCX, RCX)
+    bad.push(s.jcc(8))
+    s.rr(0, false, 0x0f57, 0, 0)
+    s.rr(0xf2, true, 0x0f2a, 0, RCX)
+    s.rx(0x66, false, 0x0f2e, 0, RSI, R15, 0, l.num)
+    bad.push(s.jcc(CC_AE))
+    // Its buffer, which no other thread may have.
+    s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+    s.is8(RDI, 0, V_OBJ)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RDI, RDI, 8)
+    s.object_of(RDI, RDI)
+    s.load32(RDI, RDI, l.oa)
+    s.load(RAX, RBX, l.far)
+    s.rx(0, true, 0x83, 7, RAX, RDI, 3, 0)
+    s.b(0)
+    bad.push(s.jcc(CC_NE))
+    s.rx(0, true, 0x8d, RDI, RDI, RDI, 1, 0)
+    s.shift(true, 4, RDI, 3)
+    s.rm(0, true, 0x03, RDI, RBX, l.buffers)
+    // Where the view begins.
+    s.load8(RAX, RSI, l.high)
+    s.shift(true, 4, RAX, 32)
+    s.load32(RDX, RSI, l.ob)
+    s.rr(0, true, 0x0b, RAX, RDX)
+    s.load32(RDX, RSI, l.oa)
+    for (t, size) in [(1u32, 0u32), (8, 3), (5, 2), (0, 0), (3, 1), (4, 1), (6, 2), (7, 2), (2, 0)] {
+        if put && t == 2 { continue }
+        s.imm(false, 7, RDX, t)
+        let next = s.jcc(CC_NE)
+        if size != 0 { s.shift(true, 4, RCX, size) }
+        s.rr(0, true, 0x03, RCX, RAX)
+        s.lea(RDX, RCX, 1 << size)
+        s.rm(0, true, 0x3b, RDX, RDI, 8)
+        bad.push(s.jcc(CC_A))
+        s.rm(0, true, 0x03, RCX, RDI, 0)
+        if t == 8 { s.rm(0xf2, false, if put { 0x0f11 } else { 0x0f10 }, 1, RCX, 0) } else if t == 7 {
+            if put {
+                s.rr(0xf2, false, 0x0f5a, 0, 1)
+                s.rm(0xf3, false, 0x0f11, 0, RCX, 0)
+            } else {
+                s.rr(0, false, 0x0f57, 1, 1)
+                s.rm(0xf3, false, 0x0f5a, 1, RCX, 0)
+            }
+        } else if put {
+            s.rr(0xf2, true, 0x0f2c, RAX, 1)
+            s.imm(true, 7, RAX, 1)
+            bad.push(s.jcc(0))
+            if size == 0 { s.rm(0, false, 0x88, RAX, RCX, 0) } else if size == 1 { s.rm(0x66, false, 0x89, RAX, RCX, 0) } else { s.save32(RCX, 0, RAX) }
+        } else {
+            match t {
+                0 => s.rm(0, true, 0x0fbe, RAX, RCX, 0)
+                1 | 2 => s.load8(RAX, RCX, 0)
+                3 => s.rm(0, true, 0x0fbf, RAX, RCX, 0)
+                4 => s.rm(0, false, 0x0fb7, RAX, RCX, 0)
+                5 => s.rm(0, true, 0x63, RAX, RCX, 0)
+                _ => s.load32(RAX, RCX, 0)
+            }
+            s.rr(0, false, 0x0f57, 1, 1)
+            s.rr(0xf2, true, 0x0f2a, 1, RAX)
+        }
+        // clc; ret
+        s.b(0xf8)
+        s.b(0xc3)
+        s.land(next)
+    }
+    for p in bad { s.land(p) }
+    // stc; ret
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// Goes on in machine code. Gives where the interpreter takes over.
+@inline(never)
+fn Vm.jit_run(mut vm: Vm, mut p: Prog, to: u32) -> u64 needs { Host } fails { Thrown } {
+    // It looks up functions and instructions without asking whether the tables have them.
+    if vm.fent.len() < p.funs.len() || vm.jat.len() <= p.code.len() { vm.jit_room(p) }
+    // Room for frames is only made here: code that puts functions in wants some even if it makes none.
+    if vm.frames.len() + 40 > vm.frames.cap() { vm.frames.reserve(200) }
+    if vm.jit.step == 0 {
+        vm.jit.step = 1
+        let at = vm.do_one(mut p, Host.peek(vm.jit.land + ASK_AT, 8))
+        if at != 0 { vm.jit.step = at }
+    }
+    let ip = Host.go(vm.jit.land + ENTER, mut vm.jit, vm.jit.land + to.to_u64(), mut p.mark)
+    // Never so. But the program can have changed: machine code has its address.
+    if ip == ASK { ip = vm.do_one(mut p, ip) }
+    if vm.jit.luck == 0 || vm.jit.again != 0 { vm.jit_again(p) }
+    if vm.jit.more != 0 {
+        let fun = (vm.jit.more - 1).to_u32()
+        vm.jit.more = 0
+        // It has no more tries than before.
+        let n = vm.heat[fun.to_u64()]
+        // If one object of it has its own code already, it was others that were called so often.
+        vm.jit_fun(p, fun, if vm.better(fun) { 2 } else { 1 })
+        vm.heat[fun.to_u64()] = n
+    }
+    if vm.jit.dry != 0 {
+        vm.h.refill(vm.jit.dry - 1)
+        vm.jit.dry = 0
+    }
+    if vm.jit.thrown != 0 {
+        vm.jit.thrown = 0
+        fail Thrown {}
+    }
+    ip
+}
+
+/// Looks what the code made for loops of a function left too often for.
+fn Vm.learn_flaws(mut vm: Vm, fun: u32) needs { Host } {
+    let (at, keys, epoch, traps) = vm.sites.get(fun) ?? return
+    let keys = keys.clone()
+    for n in 0..keys.len() {
+        if keys[n] == NONE || Host.peek(at + n * 4, 4) < (if keys[n] >> 30 == 1 { FEW } else { TOO_OFTEN / 8 }).to_u64() { continue }
+        Host.poke(at + n * 4, 4, 0)
+        // Nothing was guessed wrong before the loop if some prototype is another one since: compiled anew it will be right.
+        if keys[n] >> 30 == 2 && (epoch != vm.h.epoch || traps != vm.h.traps) { continue }
+        let was = vm.flaws.get(keys[n]) ?? 0
+        if was < 15 { vm.flaws.insert(keys[n], was + 1) }
+    }
+}
+
+/// Compiles the running function anew because a loop in it was left too often.
+@inline(never)
+fn Vm.jit_loops(mut vm: Vm, p: Prog) needs { Host } {
+    let fun = (vm.jit.again & 0xffff_ffff).to_u32() - 1
+    vm.jit.again = 0
+    let me = vm.frames[vm.frames.len() - 1].me
+    let done = vm.redone.get(fun) ?? 0
+    if done >= 8 || vm.frames[vm.frames.len() - 1].fun != fun || !vm.better(fun) { return }
+    vm.redone.insert(fun, done + 1)
+    let n = vm.heat[fun.to_u64()]
+    vm.jit_fun(p, fun, if Host.peek(vm.jit.land + COUNTS + WHOSE + fun.to_u64() * 4, 4) == me.to_u64() { 1 } else { 2 })
+    vm.heat[fun.to_u64()] = n
+}
+
+/// Compiles the running function anew, with what the interpreter has seen since; the last time without guessing.
+@inline(never)
+fn Vm.jit_again(mut vm: Vm, p: Prog) needs { Host } {
+    if vm.jit.again >> 32 != 0 { return vm.jit_loops(p) }
+    vm.jit.luck = LUCK
+    let top = vm.frames.len() - 1
+    // The one that has learned something may have called another since.
+    if vm.jit.again != 0 && top != 0 && vm.frames[top].fun.to_u64() + 1 != vm.jit.again { top -= 1 }
+    vm.jit.again = 0
+    let fun = vm.frames[top].fun
+    if vm.heat[fun.to_u64()] >= HOT_CALLS + 1 && vm.heat[fun.to_u64()] < HOT_CALLS + TRIES {
+        let n = vm.heat[fun.to_u64()]
+        let last = n + 2 >= HOT_CALLS + TRIES
+        vm.jit_fun(p, fun, if last || !vm.better(fun) { 0 } else if Host.peek(vm.jit.land + COUNTS + WHOSE + fun.to_u64() * 4, 4) == vm.frames[top].me.to_u64() { 1 } else { 2 })
+        vm.heat[fun.to_u64()] = n + 1
+    }
+}
+
+/// Counts a call of a function, and compiles it when it was called often.
+@inline
+fn Vm.jit_call(mut vm: Vm, mut p: Prog, fun: u32) needs { Host } {
+    let f = fun.to_u64()
+    if f >= vm.heat.len() { vm.jit_heat(p) }
+    let n = vm.heat[f]
+    if n < HOT_CALLS { vm.heat[f] = n + 1 } else if n == HOT_CALLS { vm.jit_fun(p, fun, 0) }
+}
+
+@inline(never)
+fn Vm.jit_heat(mut vm: Vm, p: Prog) { while vm.heat.len() < p.funs.len() { vm.heat.push(0) } }
+
+@inline(never)
+fn Vm.jit_room(mut vm: Vm, p: Prog) {
+    room(mut vm.fent, p.funs.len(), 1000)
+    room(mut vm.fent2, p.funs.len(), 1000)
+    room(mut vm.jat, p.code.len() + 1, 20000)
+    room(mut vm.varied, p.code.len() / 32 + 1, 1000)
+}
+
+/// Makes a list of zeros at least so long. There is a place for every instruction of the library, so it is not copied for each new function.
+fn room(mut v: Vec<u32>, size: u64, spare: u64) {
+    let n = v.len()
+    if n == 0 { v = Vec.filled<u32>(size + spare, 0) } else if n < size { v.append_move(Vec.filled<u32>(size - n + spare + n / 4, 0)) }
+}
+
+/// A loop in the running function has gone round for some time.
+@inline(never)
+fn Vm.jit_loop(mut vm: Vm, mut p: Prog) needs { Host } {
+    let fun = vm.frames[vm.frames.len() - 1].fun
+    if fun.to_u64() >= vm.heat.len() { vm.jit_heat(p) }
+    if vm.heat[fun.to_u64()] <= HOT_CALLS {
+        let only = if fun.to_u64() < vm.only.len() { vm.only[fun.to_u64()] } else { NONE }
+        vm.jit_fun(p, fun, if only == vm.frames[vm.frames.len() - 1].me { 1 } else if only == MANY { 2 } else { 0 })
+    } else if vm.better(fun) {
+        // There is code, but for one object of the function, and this is another: a loop in it would be interpreted to its end.
+        let count = vm.jit.land + COUNTS + fun.to_u64() * 4
+        let whose = Host.peek(count + WHOSE, 4).to_u32()
+        if whose != NONE && whose != vm.frames[vm.frames.len() - 1].me {
+            // From here on there is one code for all: what there may be for the others can only be entered with a call.
+            Host.poke(count + PLAINER, 4, 1)
+            let n = vm.heat[fun.to_u64()]
+            vm.jit_fun(p, fun, 2)
+            vm.heat[fun.to_u64()] = n
+        }
+    }
+}
+
+/// Gives the memory back, at the end.
+pub fn Vm.jit_free(mut vm: Vm) needs { Host } {
+    vm.jit_off()
+    if vm.jit.land > 1 { let _ = Host.ccall(Host.symbol("", "munmap"), [vm.jit.land, REGION]) }
+    vm.jit.land = 1
+}
+
+/// Forgets all machine code, as if none had been made yet, and gives what grows most room to grow in.
+pub fn Vm.at_rest(mut vm: Vm) {
+    vm.jit = Jit.new()
+    vm.lay = Lay.new()
+    vm.jat = []
+    vm.fent = []
+    vm.fent2 = []
+    // Frames that are gone still hold addresses of machine code.
+    if vm.frames.len() == 0 { vm.frames = [] }
+    vm.heat = []
+    vm.paper = []
+    vm.poly = []
+    vm.flaws = Map.new()
+    vm.sites = Map.new()
+    vm.redone = Map.new()
+    // Different in every run; `Runtime.ready` sets them.
+    vm.seed = 0
+    vm.start = 0
+    // What threads share lies in memory of the process.
+    vm.hub = 0
+    vm.h.objs.reserve(1000000)
+    vm.h.rest.reserve(1000000)
+    vm.h.mid.reserve(1000000)
+    vm.h.roots.reserve(1000000)
+    vm.h.dicts.reserve(1000000)
+    vm.h.texts.reserve(1000000)
+    vm.h.cells.reserve(1000000)
+    vm.h.cell_marks.reserve(1000000)
+    vm.h.obj_marks.reserve(1000000)
+    vm.h.odd.reserve(1000000)
+    vm.h.text_marks.reserve(1000000)
+    vm.h.text_kinds.reserve(1000000)
+    // And for the code of what will be loaded: moving these lists later would cost their size once more.
+    vm.ic.reserve(700000)
+}
+
+/// `%%jit(false)`: only interpret from now on.
+fn n_X_jit(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    if !vm.truthy(vm.arg(a, 0)) { vm.jit_off() }
+    .Undef
+}
+
+/// Forgets all machine code, for good: a debugger wants to stop at every statement.
+pub fn Vm.jit_off(mut vm: Vm) {
+    vm.jit.on = 0
+    for i in 0..vm.jat.len() { vm.jat[i] = 0 }
+    for i in 0..vm.fent.len() { vm.fent[i] = 0 }
+    for i in 0..vm.fent2.len() { vm.fent2[i] = 0 }
+    for i in 0..vm.h.objs.len() { if vm.h.objs[i].kind is .Gen { vm.h.objs[i].b = NONE } }
+}
+
+/// Some object with properties for others has changed since an instruction found its property in one: where is it now? Gives the note as
+/// it would be written now, or as it was if that is hard to say.
+fn Vm.look_again(mut vm: Vm, key: u32, k: Cache) -> Cache {
+    if k.holder == NONE || k.epoch == vm.h.epoch || vm.home != 0.0 || k.shape >= IC_CALL && k.shape != IC_STRING { return k }
+    let at = if k.shape == IC_STRING { vm.protos[P_STRING] } else { vm.h.shapes[k.shape.to_u64()].proto }
+    for _ in 0..12 {
+        if at == NONE || !vm.cacheable(at) { return k }
+        let slot = vm.h.find(at, key)
+        if slot != NONE {
+            if (slot >> 24).to_u8() & P_ACCESSOR != 0 { return k }
+            return Cache { shape: k.shape, slot: slot & 0xffffff, holder: at, epoch: vm.h.epoch }
+        }
+        at = vm.h.proto(at)
+    }
+    k
+}
+
+/// What machine code can take for granted about where an instruction finds a property, unless a comparison fails.
+fn Vm.look_at(mut vm: Vm, op: Op, k: Cache, plain: bool, ip: u32) -> Found {
+    let none = Found { shape: NONE, to: NONE, slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false }
+    if op is .Get && k.shape == IC_STRING && !plain && vm.home == 0.0 && k.epoch == vm.h.epoch && k.holder < 0x1ff_ffff { return Found { shape: k.shape, to: NONE, slot: k.slot, holder: k.holder, family: 0, grown: 0, sure: false, asked: false } }
+    if op is .GetLen && !plain && k.shape != NONE && k.shape >= IC_GETTER && k.epoch == vm.h.epoch && k.holder < OF_ITS_OWN {
+        // Of typed arrays, where it is a getter, while that is the one it always was.
+        let pair = vm.h.slot(k.holder.to_u64(), k.slot.to_u64())
+        if pair is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Accessor && vm.h.slot(q.to_u64(), 0) is .Obj(g) && vm.h.objs[g.to_u64()].kind is .Func && vm.h.objs[g.to_u64()].a == vm.len_fun {
+            vm.h.pinned.push(k.shape & (IC_GETTER - 1))
+            return Found { shape: k.shape & (IC_GETTER - 1), to: NONE, slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false }
+        }
+        return none
+    }
+    if op is .Get && !plain && k.shape != NONE && k.shape >= IC_GETTER && k.shape < IC_GETTER * 2 && k.epoch == vm.h.epoch && k.holder < OF_ITS_OWN && vm.home == 0.0 {
+        // The other parts of typed arrays: which one is told by `to`, and `grown` says that it is no ordinary property.
+        let pair = vm.h.slot(k.holder.to_u64(), k.slot.to_u64())
+        if pair is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Accessor && vm.h.slot(q.to_u64(), 0) is .Obj(g) && vm.h.objs[g.to_u64()].kind is .Func && vm.h.objs[g.to_u64()].high > MARK_PART {
+            vm.h.pinned.push(k.shape & (IC_GETTER - 1))
+            return Found { shape: k.shape & (IC_GETTER - 1), to: (vm.h.objs[g.to_u64()].high - MARK_PART).to_u32(), slot: 0, holder: NONE, family: 0, grown: NONE, sure: false, asked: false }
+        }
+        return none
+    }
+    if op is .GetSuper {
+        if plain || k.shape >= IC_CALL || k.epoch != vm.h.epoch || k.holder == NONE || vm.home != 0.0 || k.holder > 0x1ff_ffff { return none }
+        vm.h.pinned.push(k.shape)
+        vm.keep_number(k.holder)
+        return Found { shape: k.shape, to: NONE, slot: k.slot, holder: k.holder, family: 0, grown: 0, sure: false, asked: false }
+    }
+    if op is .InstanceOf {
+        // For values of this layout and this one function (`holder`, of the layout in `family`, with the prototype `to` in `slot`) it is always `grown`.
+        if plain || k.shape >= IC_CALL || k.epoch != vm.h.epoch || k.holder == NONE || vm.home != 0.0 { return none }
+        let o = k.holder.to_u64()
+        let (s, at) = (vm.h.objs[o].shape, vm.h.find(k.holder, A_PROTOTYPE))
+        if !(vm.h.objs[o].kind is .Func) || at == NONE || at >> 24 & P_ACCESSOR.to_u32() != 0 { return none }
+        let want = if vm.h.slot(o, (at & 0xffffff).to_u64()) is .Obj(q) { q } else { return none }
+        if vm.h.shapes[s.to_u64()].dict { vm.h.shapes[s.to_u64()].seen = true }
+        vm.h.pinned.push(k.shape)
+        vm.h.pinned.push(s)
+        vm.keep_number(k.holder)
+        vm.keep_number(want)
+        return Found { shape: k.shape, to: want, slot: at & 0xffffff, holder: k.holder, family: s, grown: k.slot, sure: false, asked: false }
+    }
+    if op is .Object | .Array | .Closure | .Rest {
+        // Only for the second compiler: the layout they begin with.
+        if plain || vm.home != 0.0 { return none }
+        let root = vm.h.roots[vm.protos[if op is .Object { P_OBJECT } else if op is .Array | .Rest { P_ARRAY } else { P_FUNCTION }].to_u64()]
+        if root == NONE || vm.h.shapes[root.to_u64()].dict { return none }
+        vm.h.pinned.push(root)
+        return Found { shape: root, to: root, slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false }
+    }
+    if plain || k.shape >= IC_CALL { return none }
+    let s = k.shape.to_u64()
+    if op is .GetGlobal {
+        // Only for the second compiler: the first one looks at the note itself. In `family` the layout, in `to` the global object.
+        if vm.home != 0.0 || vm.global == 0 || vm.h.objs[vm.global.to_u64()].shape != k.shape { return none }
+        vm.h.pinned.push(k.shape)
+        return Found { shape: NONE, to: vm.global, slot: k.slot, holder: if k.holder == NONE { vm.global } else { k.holder }, family: k.shape, grown: 0, sure: false, asked: false }
+    }
+    if op is .IterInit | .PushAll {
+        if k.epoch != vm.h.epoch || vm.iter_epoch != vm.h.epoch { return none }
+        vm.h.pinned.push(k.shape)
+        return Found { shape: k.shape, to: NONE, slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false }
+    }
+    // Whether it had more than one layout here is told by `grown`.
+    let many: u32 = if k.epoch == IC_VARIED || vm.varies(ip.to_u64()) { 1 } else { 0 }
+    match op {
+        .CopyProps => {
+            // A plain object with nothing but ordinary properties, into a new one: `to` is the layout that begins with.
+            let root = vm.h.roots[vm.protos[P_OBJECT].to_u64()]
+            let n = vm.h.shapes[s].count
+            if vm.home != 0.0 || root == NONE || vm.h.shapes[s].dict || vm.h.shapes[s].proto != vm.protos[P_OBJECT] || n.to_u64() > NEAR || n == 0 { return none }
+            vm.h.pinned.push(k.shape)
+            vm.h.pinned.push(root)
+            Found { shape: k.shape, to: root, slot: n, holder: NONE, family: 0, grown: vm.h.shapes[s].family, sure: false, asked: false }
+        }
+        .Get => {
+            if k.holder != NONE && (k.epoch != vm.h.epoch || k.holder > 0x1ff_ffff) { return none }
+            vm.h.pinned.push(k.shape)
+            Found { shape: k.shape, to: NONE, slot: k.slot, holder: k.holder, family: if k.holder == NONE { vm.h.family_at(k.shape, k.slot) } else { 0 }, grown: many, sure: k.holder == NONE && many == 0 && vm.h.family_at(k.shape, k.slot) != 0, asked: false }
+        }
+        .Set | .Def => {
+            if k.holder == NONE {
+                if op is .Def { return none }
+                vm.h.pinned.push(k.shape)
+                return Found { shape: k.shape, to: NONE, slot: k.slot, holder: NONE, family: vm.h.family_at(k.shape, k.slot), grown: many, sure: many == 0 && vm.h.family_at(k.shape, k.slot) != 0, asked: false }
+            }
+            if op is .Set && k.epoch != vm.h.epoch || vm.h.shapes[s].dict { return none }
+            vm.h.pinned.push(k.holder)
+            Found { shape: k.shape, to: k.holder, slot: vm.h.shapes[s].count, holder: NONE, family: 0, grown: if vm.h.shapes[k.holder.to_u64()].family != vm.h.shapes[s].family { vm.h.shapes[k.holder.to_u64()].family } else { 0 }, sure: false, asked: false }
+        }
+        .Make => {
+            if vm.home != 0.0 || vm.h.roots[vm.protos[P_OBJECT].to_u64()] != k.shape { return none }
+            vm.h.pinned.push(k.holder)
+            Found { shape: k.shape, to: k.holder, slot: 0, holder: NONE, family: 0, grown: vm.h.shapes[k.holder.to_u64()].family, sure: false, asked: false }
+        }
+        _ => none
+    }
+}
+
+/// The same for an instruction that stands there once for each of several layouts; with none it is for whatever else there is.
+fn Vm.look_at_arm(mut vm: Vm, k: Cache, plain: bool) -> Found {
+    if plain || k.shape == NONE { return none_found() }
+    vm.h.pinned.push(k.shape)
+    Found { shape: k.shape, to: NONE, slot: k.slot, holder: k.holder, family: if k.holder == NONE { vm.h.family_at(k.shape, k.slot) } else { 0 }, grown: 0, sure: false, asked: true }
+}
+
+/// The layouts that a name was found in anywhere, if a certain instruction has seen more than one and there are not too many.
+fn Vm.layouts_of(mut vm: Vm, key: u32, ic: u64) -> Vec<Cache> {
+    let list: Vec<Cache> = []
+    let k = vm.look_again(key, vm.ic[ic])
+    if k.shape >= IC_CALL || vm.home != 0.0 || k.epoch != IC_VARIED && !vm.varies(ic) { return list }
+    if k.holder == NONE || k.epoch == vm.h.epoch { list.push(k) }
+    for at in 0..POLY_SIZE {
+        if vm.poly[at * 2 + 1].shape != key { continue }
+        let k = vm.look_again(key, vm.poly[at * 2])
+        if k.shape >= IC_CALL || k.holder != NONE && (k.epoch != vm.h.epoch || k.holder > 0x1ff_ffff) { continue }
+        let f = if k.holder == NONE { vm.h.family_at(k.shape, k.slot) } else { 0 }
+        let had = false
+        for x in list { if x.shape == k.shape || f != 0 && x.holder == NONE && x.slot == k.slot && vm.h.family_at(x.shape, x.slot) == f { had = true } }
+        if had { continue }
+        if list.len() == ARMS { return [] }
+        list.push(k)
+    }
+    if list.len() < 2 { [] } else { list }
+}
+
+fn none_found() -> Found { Found { shape: NONE, to: NONE, slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false } }
+
+/// What `new` of a function always finds: the layout of the function, where in it the prototype is, and which.
+fn Vm.look_new(mut vm: Vm, p: Prog, fun: u32, o: u32, none: u32) -> Found {
+    let i = o.to_u64()
+    if !(vm.h.objs[i].kind is .Func) || vm.h.objs[i].a != fun || vm.h.rest[i].num != 0.0 || p.funs[fun.to_u64()].flags & (FN_ARROW | FN_METHOD | FN_ASYNC | FN_GEN | none) != 0 { return none_found() }
+    let s = vm.h.objs[i].shape
+    let at = vm.h.find(o, A_PROTOTYPE)
+    if at == NONE || (at >> 24).to_u8() & P_ACCESSOR != 0 { return none_found() }
+    // One with a layout of its own gets another number with the next change, once somebody relies on it.
+    if vm.h.shapes[s.to_u64()].dict { vm.h.shapes[s.to_u64()].seen = true }
+    let slot = at & 0xffffff
+    if vm.h.slot(i, slot.to_u64()) is .Obj(q) && q < 0x100_0000 && vm.h.roots[q.to_u64()] != NONE && vm.h.find(q, A_CONSTRUCTOR) != NONE {
+        if vm.h.objs[i].flags & F_KEPT == 0 { vm.h.heavy.push(o) }
+        vm.h.objs[i].flags |= F_KEPT
+        vm.h.pinned.push(s)
+        let first = vm.h.roots[q.to_u64()]
+        vm.h.pinned.push(first)
+        return Found { shape: s, to: q, slot, holder: NONE, family: 0, grown: first, sure: false, asked: false }
+    }
+    none_found()
+}
+
+/// Whether an object is that function, and one that `new` can be said of.
+fn Vm.constructs(vm: Vm, p: Prog, o: u32, fun: u32) -> bool { vm.plain_fun(o) && vm.h.objs[o.to_u64()].a == fun && p.funs[fun.to_u64()].flags & (FN_ARROW | FN_METHOD | FN_ASYNC | FN_GEN) == 0 && p.funs[fun.to_u64()].params <= 30 }
+
+/// Whether a function has been compiled for one object of it.
+fn Vm.better(vm: Vm, fun: u32) -> bool needs { Host } { fun < 0x3_0000 && Host.peek(vm.jit.land + COUNTS + PLAINER + fun.to_u64() * 4, 4) != 0 }
+
+/// What an object of a function has around it.
+fn Vm.around(vm: Vm, p: Prog, me: u32) -> Vec<Around> {
+    let ups: Vec<Around> = []
+    let f = vm.h.objs[me.to_u64()].a.to_u64()
+    if p.funs[f].ups.len() != vm.h.rest[me.to_u64()].elems.len() { return [] }
+    for k in 0..p.funs[f].ups.len() {
+        let v = vm.h.rest[me.to_u64()].elems[k]
+        if v is .Cell(c) && c < 0x400_0000 {
+            let now = vm.h.cells[c.to_u64()]
+            ups.push(Around { cell: c, set: !(now is .Hole | .Later(_)), v: if p.funs[f].ups[k] & UP_ONCE != 0 && !(now is .Undef | .Later(_)) { now } else { .Hole } })
+        } else { ups.push(Around { cell: NONE, set: false, v: if v is .Cell(_) | .Later(_) { .Hole } else { v } }) }
+    }
+    ups
+}
+
+/// The number of an object is to be part of machine code: nothing else may ever get it.
+fn Vm.keep_number(mut vm: Vm, o: u32) {
+    if vm.h.objs[o.to_u64()].flags & F_KEPT == 0 { vm.h.heavy.push(o) }
+    vm.h.objs[o.to_u64()].flags |= F_KEPT
+}
+
+/// The instructions of a function with those of small ones it calls in between, see `Within`.
+struct Unfolded { code: Vec<Ins>, reals: Vec<u32>, ctx: Vec<u32>, within: Vec<Within>, begins: Vec<u32>, place: Vec<u32>, calls: Vec<u32>, regs: u32, inner: bool, arms: Map<u32, Cache> }
+
+/// What machine code does with a private name is what it does with any other; the rest is seen to where it is left.
+fn usual(i: Ins) -> Ins {
+    let j = i
+    j.op = match i.op {
+        .GetPriv => .Get
+        .SetPriv => .Set
+        .AddPriv => .Def
+        _ => i.op
+    }
+    j
+}
+
+fn Unfolded.add(mut u: Unfolded, i: Ins, real: u32, w: u32) {
+    u.code.push(usual(i))
+    u.reals.push(real)
+    u.ctx.push(w)
+    u.begins.push(NONE)
+    u.calls.push(NONE)
+}
+
+/// How many layouts an instruction is written down for one by one, and how many instructions there may be from where a method is
+/// looked up to where it is called.
+const ARMS: u64 = 4
+const REACH: u32 = 10
+
+/// The most instructions a function may have to be put in, and all of them together.
+const SMALL_FUN: u32 = 48
+const SMALL_FUNS: u64 = 900
+
+/// The object a method stands in, if that is known of a function, or NONE.
+fn Vm.home_of(vm: Vm, one: u32) -> u32 { if one == NONE { NONE } else { vm.h.objs[one.to_u64()].b } }
+
+/// Whether the instructions of a function can stand in another one; `homed` says that it is known where it stands itself.
+fn can_stand(p: Prog, fun: u32, args: u32, made: bool, homed: bool) -> bool {
+    let f = fun.to_u64()
+    if p.funs[f].flags & (FN_ASYNC | FN_GEN | FN_DERIVED | if made { 0 } else { FN_CLASS }) != 0 || p.funs[f].len > SMALL_FUN || p.funs[f].params > 8 || args > 12 || p.funs[f].handlers.len() != 0 { return false }
+    let start = p.funs[f].start
+    for k in 0..p.funs[f].len {
+        let i = p.code[(start + k).to_u64()]
+        // What a constructor returns may not be an object.
+        if made && i.op is .Ret { return false }
+        if jumps(i.op) && i.c <= start + k || !(i.op is .Ret | .RetUndef || homed && i.op is .Home || i.op is .ArgCount) && moved(i, 0) is .None { return false }
+    }
+    true
+}
+
+/// The same instruction with its registers further on, if it is one that can be anywhere.
+fn moved(i: Ins, by: u32) -> Option<Ins> {
+    let i = usual(i)
+    let (a, b, c) = (i.a, i.b, i.c)
+    match i.op {
+        .Jmp | .Nop | .Ask => {}
+        .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Big | .NewCell | .FreshCell | .GetUp | .CheckHole | .Closure | .Rest | .Keep | .Drop | .Gift | .GetGlobal | .Object | .Array | .Make | .Throw | .SelfThis => a += by
+        .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .Mov | .GetCell | .SetCell | .InitCell | .Lend | .Take | .Leave | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .Plus | .BitNot | .Typeof | .ToNumeric | .Inc | .Dec | .Get | .GetSuper | .GetLen | .Push | .Call | .CallArr | .New => {
+            a += by
+            b += by
+        }
+        .SetUp | .InitUp => b += by
+        .Set | .Def => {
+            a += by
+            c += by
+        }
+        .Add | .Sub | .Mul | .Div | .Mod | .Exp | .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor | .Lt | .Gt | .Le | .Ge | .Eq | .Ne | .SEq | .SNe | .In | .InstanceOf | .GetIdx | .SetIdx => {
+            a += by
+            b += by
+            c += by
+        }
+        _ => return .None
+    }
+    .Some(Ins { op: i.op, a, b, c })
+}
+
+/// Which object a call will find most likely: what the variable around holds that it calls, or what it always was.
+fn Vm.callee_at(vm: Vm, p: Prog, start: u32, ip: u32, ups: [Around]) -> u32 {
+    let i = p.code[ip.to_u64()]
+    let k = ip
+    while k > start {
+        k -= 1
+        let x = p.code[k.to_u64()]
+        if x.a != i.b || jumps(x.op) || x.op is .Set | .SetIdx | .SetUp | .InitUp | .Ret | .RetUndef | .Nop { continue }
+        if x.op is .GetUp && x.b.to_u64() < ups.len() && ups[x.b.to_u64()].v is .Obj(o) && vm.plain_fun(o) { return o }
+        break
+    }
+    let n = vm.ic[ip.to_u64() + 1]
+    if n.shape >= IC_CALL && n.shape < IC_ODD && n.slot != NONE && vm.plain_fun(n.slot) && vm.h.objs[n.slot.to_u64()].a == n.shape - IC_CALL { n.slot } else { NONE }
+}
+
+/// What `new` was always said of at an instruction, if everything about that is known.
+fn Vm.maker_at(mut vm: Vm, p: Prog, ip: u32) -> u32 {
+    let n = vm.ic[ip.to_u64() + 1]
+    if n.shape < IC_CALL || n.shape >= IC_ODD || n.slot == NONE || vm.home != 0.0 || n.shape - IC_CALL >= p.funs.len().to_u32() { return NONE }
+    if vm.look_new(p, n.shape - IC_CALL, n.slot, FN_DERIVED).shape == NONE { NONE } else { n.slot }
+}
+
+fn Vm.plain_fun(vm: Vm, o: u32) -> bool { vm.h.objs[o.to_u64()].kind is .Func && vm.h.rest[o.to_u64()].num == 0.0 && vm.home == 0.0 }
+
+/// The call that is instruction `ip` and was written down at `here`: puts in the function if it is a small one. It is object `one` if that
+/// is known.
+fn Vm.unfold_call(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, i: Ins, ip: u32, here: u64, one: u32) {
+    let (off, deep) = (u.within[w.to_u64()].off, u.within[w.to_u64()].deep)
+    let start = p.funs[u.within[w.to_u64()].fun.to_u64()].start
+    let made = i.op is .New
+    let args = if !(i.op is .CallArr) { i.c } else if vm.ic[ip.to_u64() + 1].epoch == 0 { NONE } else { vm.ic[ip.to_u64() + 1].epoch - 1 }
+    if args > 12 { return }
+    let o = if one != NONE { one } else if made { vm.maker_at(p, ip) } else { vm.callee_at(p, start, ip, u.within[w.to_u64()].ups) }
+    if made && o == NONE { return }
+    let g: u32 = 0
+    if o != NONE {
+        vm.keep_number(o)
+        if !made { u.calls[here] = o }
+        g = vm.h.objs[o.to_u64()].a
+    } else {
+        // Different objects, but of the same function.
+        let n = vm.ic[ip.to_u64() + 1].shape
+        if n < IC_CALL || n >= IC_ODD || n - IC_CALL >= p.funs.len().to_u32() { return }
+        g = n - IC_CALL
+    }
+    if deep >= 6 || u.code.len() > SMALL_FUNS + p.funs[u.within[0].fun.to_u64()].len.to_u64() || !can_stand(p, g, args, made, vm.home_of(o) != NONE) { return }
+    let again = false
+    let x = w.to_u64()
+    loop {
+        if u.within[x].fun == g { again = true }
+        if x == 0 { break }
+        x = u.within[x].up.to_u64()
+    }
+    let much = off + i.b + 1 + std.num.max(p.funs[g.to_u64()].regs, args + 2)
+    if again || much > 4000 { return }
+    let n = u.within.len().to_u32()
+    u.begins[here] = n
+    u.code[here].c = args
+    u.regs = std.num.max(u.regs, much)
+    u.within.push(Within { up: w, deep: deep + 1, off: off + i.b + 1, fun: g, me: o, ups: if o != NONE { vm.around(p, o) } else { [] }, call: here.to_u32(), args, dst: i.a + off, end: 0, made, params: p.funs[g.to_u64()].params })
+    vm.unfold(p, mut u, n)
+    u.within[n.to_u64()].end = u.code.len().to_u32()
+}
+
+/// How far it is to the call of what instruction `ip` looks up, if nothing leads into or out of what is between them; else 0.
+fn Vm.to_call(vm: Vm, p: Prog, start: u32, len: u32, ip: u32) -> u32 {
+    let r = p.code[ip.to_u64()].a
+    for n in 1..REACH {
+        if ip + n >= start + len { return 0 }
+        let i = p.code[(ip + n).to_u64()]
+        if i.op is .Call {
+            if i.b != r { return 0 }
+            for k in start..start + len { if jumps(p.code[k.to_u64()].op) && p.code[k.to_u64()].c > ip && p.code[k.to_u64()].c <= ip + n { return 0 } }
+            return n
+        }
+        if !(i.op is .Mov | .Ask | .Undef | .Null | .True | .False | .Num | .Int | .Str | .GetUp | .GetCell | .Get | .Add | .Sub | .Mul | .AddN | .SubN) || i.a == r { return 0 }
+    }
+    0
+}
+
+/// Instruction `ip` looks something up in objects of several layouts: writes it down for each of them, together with the call if what it
+/// finds is called right after. False if it did nothing.
+fn Vm.unfold_arms(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut place: Vec<u32>, mut hops: Vec<(u64, u32)>) -> bool {
+    let (off, start, len) = (u.within[w.to_u64()].off, p.funs[u.within[w.to_u64()].fun.to_u64()].start, p.funs[u.within[w.to_u64()].fun.to_u64()].len)
+    let i = p.code[ip.to_u64()]
+    if u.code.len() > SMALL_FUNS + len.to_u64() { return false }
+    let list = vm.layouts_of(i.c, ip.to_u64() + 1)
+    if list.len() == 0 { return false }
+    let n = vm.to_call(p, start, len, ip)
+    let away: Vec<u64> = []
+    let g = usual(i)
+    for x in 0..list.len() + 1 {
+        let last = x == list.len()
+        let from = u.code.len()
+        let k = if last { Cache { shape: NONE, slot: 0, holder: NONE, epoch: 0 } } else { list[x] }
+        if !last {
+            u.arms.insert(from.to_u32(), k)
+            u.add(Ins { op: .JNotLike, a: g.b + off, b: 0, c: NONE }, ip, w)
+        }
+        u.arms.insert(u.code.len().to_u32(), k)
+        u.add(moved(i, off) ?? i, ip, w)
+        for m in 1..n + 1 {
+            let here = u.code.len()
+            if last { place.push(here.to_u32()) }
+            let q = p.code[(ip + m).to_u64()]
+            u.add(moved(q, off) ?? q, ip + m, w)
+            if m != n { continue }
+            // What is called is known by now: that is why.
+            let one = if !last && k.holder != NONE && vm.h.slot(k.holder.to_u64(), k.slot.to_u64()) is .Obj(o) && vm.plain_fun(o) { o } else { NONE }
+            if !last { vm.unfold_call(p, mut u, w, q, ip + m, here, one) }
+        }
+        if last { break }
+        away.push(u.code.len())
+        // Whoever leaves here has done all of it, and must not do it twice.
+        u.add(Ins { op: .Jmp, a: 0, b: 0, c: NONE }, ip + n + 1, w)
+        hops.push((from, u.code.len().to_u32()))
+    }
+    let end = u.code.len().to_u32()
+    for k in away { hops.push((k, end)) }
+    true
+}
+
+/// Instead of a layout, for a `GetGlobal` that is to get the global object itself.
+const THE_GLOBAL: u32 = 1
+
+/// Instruction `ip` always found a getter in what its object inherits from, or in always the same object: writes down the call of that, for objects of this layout. False
+/// if it did nothing.
+fn Vm.unfold_getter(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut hops: Vec<(u64, u32)>) -> bool {
+    let k = vm.ic[ip.to_u64() + 1]
+    if k.shape < IC_GETTER || k.shape >= IC_GETTER * 2 || k.epoch != vm.h.epoch || k.holder == NONE || vm.home != 0.0 { return false }
+    let (off, fun) = (u.within[w.to_u64()].off, u.within[w.to_u64()].fun.to_u64())
+    if u.code.len() > SMALL_FUNS + p.funs[fun].len.to_u64() { return false }
+    let only = if k.holder >= OF_ITS_OWN { k.holder & ~OF_ITS_OWN } else { NONE }
+    if only == NONE { if vm.h.objs[k.holder.to_u64()].flags & F_PROTO == 0 { return false } } else {
+        if vm.h.objs[only.to_u64()].shape != k.shape & (IC_GETTER - 1) { return false }
+        k.holder = only
+    }
+    // Whoever puts another one there makes a new pair, and that is a change everybody hears of.
+    let pair = vm.h.slot(k.holder.to_u64(), k.slot.to_u64())
+    let one = if pair is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Accessor && vm.h.slot(q.to_u64(), 0) is .Obj(g) && vm.plain_fun(g) { g } else { return false }
+    // Typed arrays have a way of their own.
+    if vm.h.objs[one.to_u64()].high > MARK_PART || p.funs[vm.h.objs[one.to_u64()].a.to_u64()].flags & FN_CLASS != 0 { return false }
+    let (i, r) = (p.code[ip.to_u64()], p.funs[fun].regs)
+    let global = i.op is .GetGlobal
+    if !global { i = usual(i) }
+    let whose = if global { r + 1 } else { i.b } + off
+    let begin = u.code.len()
+    if only != NONE {
+        vm.keep_number(only)
+        // Code can be the same in every realm, but that object is the global one only in the first.
+        if global { u.arms.insert(begin.to_u32(), Cache { shape: THE_GLOBAL, slot: 0, holder: only, epoch: 0 }) }
+        u.add(if global { Ins { op: .GetGlobal, a: whose, b: i.b, c: 0 } } else { Ins { op: .JNotObj, a: whose, b: only, c: NONE } }, ip, w)
+    }
+    let from = u.code.len()
+    u.arms.insert(from.to_u32(), Cache { shape: k.shape & (IC_GETTER - 1), slot: k.slot, holder: k.holder, epoch: k.epoch })
+    u.add(Ins { op: .JNotLike, a: whose, b: 0, c: NONE }, ip, w)
+    vm.keep_number(one)
+    u.add(Ins { op: .Fixed, a: r + off, b: one, c: 0 }, ip, w)
+    if !global { u.add(Ins { op: .Mov, a: r + off + 1, b: whose, c: 0 }, ip, w) }
+    let call = Ins { op: .Call, a: i.a, b: r, c: 0 }
+    let here = u.code.len()
+    u.add(moved(call, off) ?? call, ip, w)
+    u.regs = std.num.max(u.regs, off + r + 3)
+    vm.unfold_call(p, mut u, w, call, ip, here, one)
+    let away = u.code.len()
+    u.add(Ins { op: .Jmp, a: 0, b: 0, c: NONE }, ip + 1, w)
+    hops.push((from, u.code.len().to_u32()))
+    if only != NONE && !global { hops.push((begin, u.code.len().to_u32())) }
+    // Whatever else there is.
+    u.arms.insert(u.code.len().to_u32(), Cache { shape: NONE, slot: 0, holder: NONE, epoch: 0 })
+    u.add(moved(i, off) ?? i, ip, w)
+    hops.push((away, u.code.len().to_u32()))
+    true
+}
+
+/// Instruction `ip` always called the same `call.bind(f)`: writes down the call of `f`. False if it did nothing.
+fn Vm.unfold_uncurried(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut hops: Vec<(u64, u32)>) -> bool {
+    let k = vm.ic[ip.to_u64() + 1]
+    if k.shape != IC_NATIVE || k.slot == NONE || vm.home != 0.0 || u.code.len() > SMALL_FUNS + p.funs[u.within[w.to_u64()].fun.to_u64()].len.to_u64() { return false }
+    let f = vm.uncurried(k.slot)
+    if f == NONE || !vm.plain_fun(f) || p.funs[vm.h.objs[f.to_u64()].a.to_u64()].flags & FN_CLASS != 0 { return false }
+    let off = u.within[w.to_u64()].off
+    let i = p.code[ip.to_u64()]
+    let from = u.code.len()
+    vm.keep_number(k.slot)
+    vm.keep_number(f)
+    u.add(Ins { op: .JNotObj, a: i.b + off, b: k.slot, c: NONE }, ip, w)
+    // Nobody looks at the `this` that stands here.
+    u.add(Ins { op: .Fixed, a: i.b + 1 + off, b: f, c: 0 }, ip, w)
+    let call = Ins { op: .Call, a: i.a, b: i.b + 1, c: i.c - 1 }
+    let here = u.code.len()
+    u.add(moved(call, off) ?? call, ip, w)
+    u.calls[here] = f
+    vm.unfold_call(p, mut u, w, call, ip, here, f)
+    let away = u.code.len()
+    u.add(Ins { op: .Jmp, a: 0, b: 0, c: NONE }, ip + 1, w)
+    hops.push((from, u.code.len().to_u32()))
+    u.add(moved(i, off) ?? i, ip, w)
+    hops.push((away, u.code.len().to_u32()))
+    true
+}
+
+/// Instruction `ip` always called the same `f.bind(x)`: writes down the call of `f`. False if it did nothing.
+fn Vm.unfold_bound(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut hops: Vec<(u64, u32)>) -> bool {
+    let k = vm.ic[ip.to_u64() + 1]
+    if k.shape != IC_NATIVE || k.slot == NONE || vm.home != 0.0 || u.code.len() > SMALL_FUNS + p.funs[u.within[w.to_u64()].fun.to_u64()].len.to_u64() { return false }
+    let r = k.slot.to_u64()
+    if !(vm.h.objs[r].kind is .Bound) || vm.h.rest[r].elems.len() != 2 { return false }
+    let f = if vm.h.rest[r].elems[0] is .Obj(f) && vm.plain_fun(f) { f } else { return false }
+    if p.funs[vm.h.objs[f.to_u64()].a.to_u64()].flags & FN_CLASS != 0 { return false }
+    let off = u.within[w.to_u64()].off
+    let i = p.code[ip.to_u64()]
+    let from = u.code.len()
+    let this = match vm.h.rest[r].elems[1] {
+        .Obj(o) => {
+            vm.keep_number(o)
+            Ins { op: .Fixed, a: i.b + 1 + off, b: o, c: 0 }
+        }
+        .Undef => Ins { op: .Undef, a: i.b + 1 + off, b: 0, c: 0 }
+        .Null => Ins { op: .Null, a: i.b + 1 + off, b: 0, c: 0 }
+        _ => return false
+    }
+    vm.keep_number(k.slot)
+    vm.keep_number(f)
+    u.add(Ins { op: .JNotObj, a: i.b + off, b: k.slot, c: NONE }, ip, w)
+    // Whoever leaves before the call is done calls that function instead, with the same `this`.
+    u.add(Ins { op: .Fixed, a: i.b + off, b: f, c: 0 }, ip, w)
+    u.add(this, ip, w)
+    vm.unfold_other(p, mut u, w, ip, mut hops, Ins { op: .Call, a: i.a, b: i.b, c: i.c }, f, [from])
+    true
+}
+
+/// Instruction `ip` always called `Function.prototype.call`, of a function that is known: writes down the call of that one. False if it
+/// did nothing.
+fn Vm.unfold_told(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut hops: Vec<(u64, u32)>) -> bool {
+    let k = vm.ic[ip.to_u64() + 1]
+    if k.shape != IC_NATIVE || k.slot == NONE || vm.home != 0.0 || u.code.len() > SMALL_FUNS + p.funs[u.within[w.to_u64()].fun.to_u64()].len.to_u64() { return false }
+    let q = k.slot.to_u64()
+    if !(vm.h.objs[q].kind is .Native) || vm.h.rest[q].num != 0.0 || !(nat_of(vm.h.objs[q].a) is .Function_prototype_call) { return false }
+    let i = p.code[ip.to_u64()]
+    let f = vm.told_at(p, p.funs[u.within[w.to_u64()].fun.to_u64()].start, ip, i.b + 1, u.within[w.to_u64()].ups)
+    if f == NONE || p.funs[vm.h.objs[f.to_u64()].a.to_u64()].flags & FN_CLASS != 0 { return false }
+    let off = u.within[w.to_u64()].off
+    let from = u.code.len()
+    vm.keep_number(k.slot)
+    vm.keep_number(f)
+    u.add(Ins { op: .JNotObj, a: i.b + off, b: k.slot, c: NONE }, ip, w)
+    u.add(Ins { op: .JNotObj, a: i.b + 1 + off, b: f, c: NONE }, ip, w)
+    if i.c == 0 {
+        u.add(Ins { op: .Undef, a: i.b + 2 + off, b: 0, c: 0 }, ip, w)
+        u.regs = std.num.max(u.regs, i.b + off + 4)
+    }
+    vm.unfold_other(p, mut u, w, ip, mut hops, Ins { op: .Call, a: i.a, b: i.b + 1, c: if i.c == 0 { 0 } else { i.c - 1 } }, f, [from, from + 1])
+    true
+}
+
+/// Which function a register holds at an instruction, if it was looked up shortly before, always in objects that inherit it; or NONE.
+fn Vm.told_at(vm: Vm, p: Prog, start: u32, ip: u32, r: u32, ups: [Around]) -> u32 {
+    let k = ip
+    while k > start && ip - k < 40 {
+        k -= 1
+        let x = p.code[k.to_u64()]
+        if jumps(x.op) { break }
+        if x.a != r || x.op is .Set | .SetIdx | .SetUp | .InitUp | .Nop { continue }
+        if x.op is .GetUp && x.b.to_u64() < ups.len() && ups[x.b.to_u64()].v is .Obj(o) && vm.plain_fun(o) { return o }
+        if x.op is .Get {
+            let n = vm.ic[k.to_u64() + 1]
+            if n.shape < IC_CALL && n.holder != NONE && n.epoch == vm.h.epoch && vm.h.slot(n.holder.to_u64(), n.slot.to_u64()) is .Obj(o) && vm.plain_fun(o) { return o }
+        }
+        break
+    }
+    NONE
+}
+
+/// Writes down `call`, which is what instruction `ip` comes to if none of the questions before it, whose places are `asked`, says no; and
+/// behind that the instruction as it is.
+fn Vm.unfold_other(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut hops: Vec<(u64, u32)>, call: Ins, f: u32, asked: [u64]) {
+    let off = u.within[w.to_u64()].off
+    let i = p.code[ip.to_u64()]
+    let here = u.code.len()
+    u.add(moved(call, off) ?? call, ip, w)
+    u.calls[here] = f
+    vm.unfold_call(p, mut u, w, call, ip, here, f)
+    let away = u.code.len()
+    u.add(Ins { op: .Jmp, a: 0, b: 0, c: NONE }, ip + 1, w)
+    for k in asked { hops.push((k, u.code.len().to_u32())) }
+    u.add(moved(i, off) ?? i, ip, w)
+    hops.push((away, u.code.len().to_u32()))
+}
+
+fn Vm.unfold(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32) {
+    let (fun, off, deep) = (u.within[w.to_u64()].fun, u.within[w.to_u64()].off, u.within[w.to_u64()].deep)
+    let f = fun.to_u64()
+    let (start, len) = (p.funs[f].start, p.funs[f].len)
+    let place: Vec<u32> = []
+    // Jumps to the end of what is put in.
+    let ends: Vec<u64> = []
+    // And others whose way is known.
+    let hops: Vec<(u64, u32)> = []
+    let from = u.code.len()
+    let done = 0u32
+    let calls = false
+    if w != 0 { for k in 0..len { if p.code[(start + k).to_u64()].op is .Call | .CallArr { calls = true } } }
+    for k in 0..len {
+        if k < done { continue }
+        let ip = start + k
+        let i = p.code[ip.to_u64()]
+        place.push(u.code.len().to_u32())
+        if u.inner && i.op is .GetGlobal && vm.unfold_getter(p, mut u, w, ip, mut hops) { continue }
+        if u.inner && i.op is .Get | .GetPriv {
+            if vm.unfold_getter(p, mut u, w, ip, mut hops) { continue }
+            let was = place.len()
+            if vm.unfold_arms(p, mut u, w, ip, mut place, mut hops) {
+                done = k + 1 + (place.len() - was).to_u32()
+                continue
+            }
+        }
+        if w != 0 && i.op is .Ret | .RetUndef {
+            let dst = u.within[w.to_u64()].dst
+            // It has no frame of its own that could tell a list this one got from one it gives.
+            if i.op is .Ret && calls && !(k != 0 && p.code[(ip - 1).to_u64()].op is .Gift) { u.add(Ins { op: .Ask, a: 0, b: 0, c: 0 }, ip, w) }
+            if u.within[w.to_u64()].made { u.add(Ins { op: .Mov, a: dst, b: off, c: 0 }, ip, w) } else if i.op is .Ret { u.add(Ins { op: .Mov, a: dst, b: i.a + off, c: 0 }, ip, w) } else { u.add(Ins { op: .Undef, a: dst, b: 0, c: 0 }, ip, w) }
+            if k + 1 < len {
+                ends.push(u.code.len())
+                u.add(Ins { op: .Jmp, a: 0, b: 0, c: NONE }, ip, w)
+            }
+            continue
+        }
+        if u.inner && i.op is .Call && (i.c != 0 && vm.unfold_uncurried(p, mut u, w, ip, mut hops) || vm.unfold_bound(p, mut u, w, ip, mut hops) || vm.unfold_told(p, mut u, w, ip, mut hops)) { continue }
+        if w != 0 && i.op is .ArgCount {
+            u.add(Ins { op: .Int, a: i.a + off, b: u.within[w.to_u64()].args, c: 0 }, ip, w)
+            continue
+        }
+        if i.op is .Home && vm.home_of(u.within[w.to_u64()].me) != NONE {
+            let home = vm.home_of(u.within[w.to_u64()].me)
+            vm.keep_number(home)
+            u.add(Ins { op: .Fixed, a: i.a + off, b: home, c: 0 }, ip, w)
+            continue
+        }
+        let here = u.code.len()
+        u.add(if w == 0 { i } else { moved(i, off) ?? i }, ip, w)
+        if i.op is .Call | .CallArr | .New && u.inner { vm.unfold_call(p, mut u, w, i, ip, here, NONE) }
+    }
+    for k in from..u.code.len() {
+        if u.ctx[k] != w || !jumps(u.code[k].op) || u.code[k].c == NONE { continue }
+        u.code[k].c = start_of(u, p) + place[(u.code[k].c - start).to_u64()]
+    }
+    let end = u.code.len().to_u32()
+    for k in ends { u.code[k].c = start_of(u, p) + end }
+    for (k, to) in hops { u.code[k].c = start_of(u, p) + to }
+    if w == 0 { u.place = place }
+}
+
+fn start_of(u: Unfolded, p: Prog) -> u32 { p.funs[u.within[0].fun.to_u64()].start }
+
+/// Compiles a function: for every object of it (0), or better, for the one that is running (1), or as well as can be for all (2).
+@overflow(wrap)
+@inline(never)
+fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
+    let often = vm.heat[fun.to_u64()] == HOT_CALLS
+    let f = fun.to_u64()
+    let plain = vm.heat[f] >= HOT_CALLS + TRIES - 1
+    let first = vm.heat[f] <= HOT_CALLS
+    vm.heat[f] = HOT_CALLS + 1
+    if vm.jit.on == 0 { return }
+    if !vm.jit_start() {
+        vm.jit.on = 0
+        return
+    }
+    let len = p.funs[f].len
+    // Whoever goes on with a generator only asks for so much room.
+    if p.funs[f].flags & FN_GEN != 0 && p.funs[f].regs > 1000 { return }
+    if len == 0 || len > 30000 || vm.jit.used + len.to_u64() * 400 > COUNTS { return }
+    vm.jit_room(p)
+    let start = p.funs[f].start
+    // The one it is for may have called another since.
+    let top = vm.frames.len() - 1
+    if top != 0 && vm.frames[top].fun != fun && vm.frames[top - 1].fun == fun { top -= 1 }
+    let me = vm.frames[top].me
+    let mine = me != NONE && vm.frames[top].fun == fun && vm.plain_fun(me)
+    // A generator that a loop asks goes on without looking whether there is room for all that would be put into it. The code of a module is
+    // one as well, but no loop has that.
+    let paused = p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN && p.files[p.funs[f].file.to_u64()].fun != fun
+    let calm = !plain && fun < 0x3_0000 && len < 4000 && !paused
+    let one = kind == 1 && mine && calm
+    let best = one || kind == 2 && calm && vm.home == 0.0
+    let count = vm.jit.land + COUNTS + fun.to_u64() * 4
+    let plainer = if fun < 0x3_0000 { Host.peek(count + PLAINER, 4).to_u32() } else { 0 }
+    // Code for all may stand beside that for one: what was there for all only leads to it.
+    let beside = best && !one && plainer > 1
+    if one {
+        vm.keep_number(me)
+        Host.poke(count, 4, OFTEN * 2)
+    } else if calm && first { Host.poke(count, 4, OFTEN) }
+    let u = Unfolded { code: [], reals: [], ctx: [], within: [], begins: [], place: [], calls: [], regs: p.funs[f].regs, inner: best, arms: Map.new() }
+    // Around the only object of this function is always the same.
+    let ups = if one || kind != 2 && mine && f < vm.only.len() && vm.only[f] == me { vm.around(p, me) } else { [] }
+    u.within.push(Within { up: 0, deep: 0, off: 0, fun, me: if one { me } else { NONE }, ups, call: 0, args: 0, dst: 0, end: 0, made: false, params: p.funs[f].params })
+    vm.unfold(p, mut u, 0)
+    let olds: Vec<u32> = []
+    if best { for k in 0..len.to_u64() { olds.push(vm.jat[start.to_u64() + k]) } }
+    let old = if one { vm.fent2[f] } else { 0 }
+    let looks: Vec<Found> = []
+    let many: Vec<bool> = []
+    let makes: Vec<u32> = []
+    let texts: Vec<u32> = []
+    let notes: Vec<u32> = []
+    let grew: Vec<bool> = []
+    let callees: Vec<u32> = []
+    let nats: Vec<(u32, u32)> = []
+    let bounds: Vec<u32> = []
+    let steps: Vec<(u32, u32)> = []
+    let kinds: Vec<u32> = []
+    let supers: Vec<Super> = []
+    let places: Vec<Spot> = []
+    let size = u.code.len()
+    for k in 0..size {
+        // The same object for good, once it was asked for.
+        if u.code[k].op is .ImportMeta {
+            let file = p.funs[u.within[u.ctx[k].to_u64()].fun.to_u64()].file.to_u64()
+            if file < vm.metas.len() && vm.metas[file] is .Obj(o) {
+                vm.keep_number(o)
+                u.code[k] = Ins { op: .Fixed, a: u.code[k].a, b: o, c: 0 }
+            }
+        }
+        let i = u.code[k]
+        let k2 = vm.ic[u.reals[k].to_u64() + 1]
+        let armed = u.arms.contains(k.to_u32())
+        let arm = u.arms.get(k.to_u32()) ?? k2
+        if armed { k2 = arm } else if i.op is .Get | .GetSuper { k2 = vm.look_again(i.c, k2) }
+        // Whatever is learned about these from now on is no news.
+        if i.op is .Closure && i.b.to_u64() < vm.only.len() && vm.only[i.b.to_u64()] == MANY || i.op is .Call | .Add && k2.shape != NONE && k2.shape < IC_GETTER || i.op is .GetIdx | .SetIdx && (k2.shape == IC_NAME || k2.shape == IC_LETTER) { vm.ic[u.reals[k].to_u64() + 1].epoch = 1000 }
+        let own = i.op is .GetGlobal && vm.h.atoms.names[i.b.to_u64()].starts_with("%")
+        let note = k2.shape
+        let known = NONE
+        let made = none_found()
+        if i.op is .Call && k2.shape >= IC_CALL && k2.shape < IC_ODD && k2.slot != NONE && vm.plain_fun(k2.slot) && vm.h.objs[k2.slot.to_u64()].a == k2.shape - IC_CALL {
+            vm.keep_number(k2.slot)
+            known = k2.slot
+        }
+        if u.calls[k] != NONE {
+            known = u.calls[k]
+            note = IC_CALL + vm.h.objs[known.to_u64()].a
+        }
+        if i.op is .New && !plain && k2.shape >= IC_CALL && k2.shape < IC_ODD && k2.slot != NONE && vm.home == 0.0 {
+            made = vm.look_new(p, k2.shape - IC_CALL, k2.slot, FN_DERIVED)
+            if made.shape != NONE { known = k2.slot }
+        }
+        let up = Super { n: 0, fun: NONE, obj: NONE, nt: NONE, shape: NONE, look: none_found() }
+        if i.op is .New | .SuperCall | .SuperAll && made.shape == NONE && !plain && mine && k2.shape >= IC_CALL && k2.shape < IC_ODD && k2.slot != NONE && vm.constructs(p, k2.slot, k2.shape - IC_CALL) {
+            let g = k2.shape - IC_CALL
+            let derived = p.funs[g.to_u64()].flags & FN_DERIVED != 0
+            if i.op is .New {
+                if derived {
+                    vm.keep_number(k2.slot)
+                    known = k2.slot
+                    up = Super { n: i.c, fun: g, obj: known, nt: known, shape: NONE, look: none_found() }
+                }
+            } else if k2.holder != NONE && k2.epoch <= 20 && u.ctx[k] == 0 && vm.h.objs[k2.holder.to_u64()].kind is .Func {
+                let s = vm.h.objs[me.to_u64()].shape
+                let look = if derived { none_found() } else { vm.look_new(p, vm.h.objs[k2.holder.to_u64()].a, k2.holder, 0) }
+                if (derived || look.shape != NONE) && !vm.h.shapes[s.to_u64()].dict && vm.h.shapes[s.to_u64()].proto == k2.slot {
+                    vm.keep_number(k2.slot)
+                    vm.keep_number(k2.holder)
+                    vm.h.pinned.push(s)
+                    up = Super { n: k2.epoch, fun: g, obj: k2.slot, nt: k2.holder, shape: s, look }
+                }
+            }
+        }
+        let nat = NONE
+        if i.op is .Call && k2.shape == IC_NATIVE && k2.slot != NONE && vm.home == 0.0 && vm.h.objs[k2.slot.to_u64()].kind is .Native && vm.h.rest[k2.slot.to_u64()].num == 0.0 {
+            vm.keep_number(k2.slot)
+            nat = vm.h.objs[k2.slot.to_u64()].a
+        }
+        if i.op is .Call && i.c != 0 && k2.shape == IC_NATIVE && k2.slot != NONE && vm.home == 0.0 && vm.h.objs[k2.slot.to_u64()].kind is .Bound {
+            let (q, _) = vm.really(k2.slot)
+            if q != NONE {
+                vm.keep_number(k2.slot)
+                nat = vm.h.objs[q.to_u64()].a | FURTHER
+            }
+        }
+        let bound = 0u32
+        if nat == NONE && i.op is .Call && known == NONE && k2.shape == IC_NATIVE && k2.slot != NONE && vm.home == 0.0 && vm.h.objs[k2.slot.to_u64()].kind is .Bound {
+            let r = k2.slot.to_u64()
+            let n = vm.h.rest[r].elems.len()
+            if n >= 2 && n <= 8 && i.c <= 12 && vm.h.rest[r].elems[0] is .Obj(f) && vm.h.objs[f.to_u64()].kind is .Func {
+                vm.keep_number(k2.slot)
+                bound = (n - 1).to_u32()
+                known = k2.slot
+            }
+        }
+        bounds.push(bound)
+        if (i.op is .IterNext || i.op is .PairNext && k2.epoch == vm.h.epoch && vm.iter_epoch == vm.h.epoch) && note >= IC_TABLE && note <= IC_SIGNS && k2.slot != NONE {
+            vm.keep_number(k2.slot)
+            steps.push((k2.slot, k2.holder))
+        } else { steps.push((NONE, 0)) }
+        nats.push(if nat != NONE { (nat, k2.slot) } else { (NONE, NONE) })
+        supers.push(up)
+        notes.push(note)
+        grew.push(i.op is .SetIdx && note == IC_MIXED && k2.slot == IC_GREW || i.op is .Call && k2.shape == IC_NATIVE && k2.epoch == IC_MOST)
+        callees.push(known)
+        let look = if armed && i.op is .GetGlobal && arm.shape == THE_GLOBAL { Found { shape: THE_GLOBAL, to: arm.holder, slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false } } else if armed { vm.look_at_arm(arm, plain) } else if own { Found { shape: 0, to: vm.own_native(i.b), slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false } } else if made.shape != NONE { made } else { vm.look_at(i.op, k2, plain, u.reals[k] + 1) }
+        if i.op is .JNotLike {
+            look.asked = false
+            // Before a getter: it is all that is asked.
+            look.sure = k + 1 < size && u.code[k + 1].op is .Fixed
+        }
+        // From here on it is like any other property of what an object inherits from.
+        if i.op is .GetSuper && look.shape != NONE { u.code[k].op = .Get }
+        looks.push(look)
+        places.push(Spot { cold: false, last: 0, gate: NONE, head: 0, met: false, into: [], again: false, tail: [], fixed: false, must: [] })
+        // These strings are never collected.
+        texts.push(if i.op is .Str { vm.h.atom_str(i.b) } else if i.op is .Big { vm.h.atom_big(i.b) } else { NONE })
+        if (best || i.op is .Typeof || jumps(i.op)) && kinds.len() == 0 { for a in [A_UNDEFINED, A_BOOLEAN, A_NUMBER, A_STRING, A_OBJECT, A_FUNCTION] { kinds.push(vm.h.atom_str(a)) } }
+        // The functions made in one that is called often are many, too.
+        if often && i.op is .Closure {
+            vm.count_one(p, i.b, NONE - 2)
+            vm.count_one(p, i.b, NONE - 2)
+        }
+        let made = NONE
+        if i.op is .Late {
+            let row = (i.c >> 14).to_u64()
+            let f2 = p.nests[row].funs[(i.c & 0x3fff).to_u64() - p.nests[row].caught.len() - 1]
+            // Once decided that stays: machine code does not count.
+            if vm.eager.contains(f2) || wanted(p, i.c) {
+                vm.eager.insert(f2)
+                if often {
+                    vm.count_one(p, f2, NONE - 2)
+                    vm.count_one(p, f2, NONE - 2)
+                }
+                if f2.to_u64() < vm.only.len() && vm.only[f2.to_u64()] == MANY { made = f2 }
+            }
+        }
+        makes.push(made)
+        many.push(made != NONE || i.op is .Closure && i.b.to_u64() < vm.only.len() && vm.only[i.b.to_u64()] == MANY)
+    }
+    let Unfolded { code, reals, ctx, within, begins, place, regs, .. } = move u
+    // What earlier code for loops here did not get along with; and what the registers have right now, if this function runs.
+    let flaws: Vec<u8> = []
+    let peeks: Vec<bool> = []
+    if best {
+        vm.learn_flaws(fun)
+        for k in 0..size { flaws.push((vm.flaws.get(reals[k]) ?? 0).to_u8()) }
+        if vm.frames[top].fun == fun {
+            let base = vm.frames[top].base
+            for r in 0..p.funs[f].regs.to_u64() { peeks.push(if vm.regs[base + r] is .Num(x) { small(x) } else { false }) }
+        }
+        // How often that is done has an end, and then what there is has to stay good.
+        let asked = (vm.redone.get(fun) ?? 0) >= 4
+        for k in 0..size {
+            let n = vm.flaws.get(reals[k] | HOISTED) ?? 0
+            let gone = vm.flaws.get(reals[k] | ODD_GONE) ?? 0
+            flaws[k] |= (std.num.min(n, 3) << 4 | std.num.min(gone, 1) << 6 | (if asked || (vm.flaws.get(reals[k] | ODD_NEW) ?? 0) != 0 { 128 } else { 0 })).to_u8()
+        }
+    }
+    // Only what is written to of it takes memory.
+    if vm.paper.cap() == 0 { vm.paper = Vec.with_capacity_u8(0x20_0000) }
+    vm.name_tags()
+    let j = Comper { code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, supers, kinds }
+    for k in 0..size {
+        // Where the code of functions called begins, once their arguments are all there.
+        let n = notes_fun(j.notes[k])
+        if n != NONE && vm.twinned != 0 && j.callees[k] != NONE && j.code[k].op is .Call {
+            n = vm.twin_at(j.reals[k] + 1, n)
+            j.notes[k] = IC_CALL + n
+        }
+        j.direct.push(if n != NONE && j.code[k].op is .Call && n.to_u64() < vm.fent2.len() && p.funs[n.to_u64()].flags & FN_CLASS == 0 { if n == fun { 1 } else { vm.fent2[n.to_u64()] } } else { 0 })
+    }
+    let entry = j.compile(p, fun)
+    // How long it becomes is known only now, with all that was put into it: past the end are the counters. From then on there is no more.
+    if vm.jit.used + j.s.out.len() + 64 > COUNTS {
+        vm.jit.used = COUNTS
+        return
+    }
+    let at = vm.jit.land + vm.jit.used
+    Host.put(at, j.s.out)
+    let size_of_it = j.s.out.len()
+    vm.paper = std.mem.take(mut j.s.out)
+    if best { vm.sites.remove(fun) }
+    if j.tallies.len() != 0 { vm.sites.insert(fun, (at + (size_of_it - j.tallies.len() * 4), j.tallies.clone(), j.epoch, j.traps)) }
+    // Code made before jumps straight to what there was. Its first bytes are the ones `called` writes, and whoever needs the rest of it
+    // goes behind them.
+    let was = vm.fent2[f]
+    let behind: u32 = 0
+    if beside {
+        // Whoever comes this way has said already what kind of call it is, and for `new` the bytes at the beginning would undo that.
+        let ordinary = Asm { out: [], hit: 0 }
+        called(mut ordinary, vm.lay)
+        behind = ordinary.at()
+        was = plainer + behind
+    }
+    if was != 0 {
+        let hop = Asm { out: [], hit: 0 }
+        let to = hop.jmp()
+        hop.aim(to, vm.jit.used.to_u32() + j.entry + behind - was)
+        Host.put(vm.jit.land + was.to_u64(), hop.out)
+    }
+    vm.jit.used = (vm.jit.used + size_of_it + 63) / 64 * 64
+    if beside { return }
+    if fun < 0x3_0000 {
+        // Once more for the same object: what there is for others stays.
+        let there = if !best { 0 } else if one && plainer > 1 { plainer } else if one && vm.fent2[f] != 0 { vm.fent2[f] } else { 1 }
+        Host.poke(count + PLAINER, 4, there.to_u64())
+        Host.poke(count + WHOSE, 4, if one { me.to_u64() } else { NONE.to_u64() })
+    }
+    for k in 0..len.to_u64() { vm.jat[start.to_u64() + k] = 0 }
+    if best { for (k, to) in j.doors { vm.jat[j.reals[k.to_u64()].to_u64()] = j.org + to } } else {
+        for k in 0..size { if j.want[k] { vm.jat[j.reals[k].to_u64()] = j.org + j.at[k] } }
+        for (k, to) in j.backs { vm.jat[j.reals[k.to_u64()].to_u64()] = j.org + to }
+    }
+    if p.funs[f].flags & FN_CLASS == 0 { vm.fent[f] = j.org + entry }
+    vm.fent2[f] = j.org + j.entry
+}
+
+/// Notes that an instruction got something else than what machine code is good at.
+@inline
+fn Vm.odd(mut vm: Vm, ip: u64) { vm.ic[ip].shape = IC_ODD }
+
+/// Counts how often the interpreter had to do an instruction that machine code could do had it known what is known now. After some
+/// times its function is compiled anew.
+/// The same for `o[k]` with something that is no list, if `k` is a name or a small number, and for a letter of a string.
+fn Vm.note_name(mut vm: Vm, ip: u64, v: Value, k: Value) {
+    let was = vm.ic[ip].shape
+    if v is .Str(_) && k is .Num(_) && (was == NONE || was == IC_ODD) { vm.ic[ip] = Cache { shape: IC_LETTER, slot: 0, holder: NONE, epoch: 0 } } else if v is .Obj(o) && (was == NONE || was == IC_ODD) && (k is .Sym(_) || (k is .Str(_) || k is .Num(n) && n >= 0.0 && n < 1024.0) && vm.h.objs[o.to_u64()].kind is .Plain | .Func | .Native | .Global | .Error) {
+        vm.ic[ip] = Cache { shape: IC_NAME, slot: 0, holder: NONE, epoch: 0 }
+    } else if !(v is .Obj(_)) || !(k is .Num(_)) {
+        // One whose names are symbols keeps what it learned.
+        if was < IC_ODD || was > IC_LETTER { if !(k is .Sym(_)) || was == NONE { vm.odd(ip) } }
+    } else if was != IC_NAME && !(v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Typed) { vm.ic[ip].shape = IC_MIXED }
+    if vm.ic[ip].shape == IC_NAME || vm.ic[ip].shape == IC_LETTER { vm.news(ip) }
+}
+
+@inline
+fn Vm.news(mut vm: Vm, ip: u64) {
+    let n = vm.ic[ip].epoch
+    if n < 1000 {
+        vm.ic[ip].epoch = n + 1
+        if n == 60 { vm.jit.again = vm.frames[vm.frames.len() - 1].fun.to_u64() + 1 }
+    }
+}
+
+/// The same for the kind of a typed array, while it is always the same.
+@inline
+fn Vm.note_kind(mut vm: Vm, ip: u64, t: u32) {
+    if vm.ic[ip].shape == NONE { vm.ic[ip].shape = IC_TYPED + t } else if vm.ic[ip].shape != IC_TYPED + t { vm.ic[ip].shape = IC_MIXED }
+}
+
+/// The same for `new`, of functions that machine code can make objects for.
+fn Vm.note_new(mut vm: Vm, p: Prog, v: Value) {
+    let k = vm.ic[vm.ip]
+    if k.shape == IC_MIXED { return }
+    if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Func && vm.realm == 0 { vm.note_call(vm.ip, vm.h.objs[o.to_u64()].a, o) } else { vm.ic[vm.ip].shape = IC_MIXED }
+}
+
+/// The same for `super`, where what `new` was said of counts, too.
+fn Vm.note_super(mut vm: Vm, ip: u64, up: u32, nt: Value, n: u32) {
+    let k = vm.ic[ip]
+    if k.shape == IC_MIXED { return }
+    let now = if nt is .Obj(o) && vm.h.objs[up.to_u64()].kind is .Func { Cache { shape: IC_CALL + vm.h.objs[up.to_u64()].a, slot: up, holder: o, epoch: n } } else { Cache { shape: IC_MIXED, slot: 0, holder: NONE, epoch: 0 } }
+    if k.shape != NONE && (k.shape != now.shape || k.slot != now.slot || k.holder != now.holder || k.epoch != now.epoch) { now.shape = IC_MIXED }
+    vm.ic[ip] = now
+}
+
+/// The function that one of the machine's own names stands for, if it is the machine's own and so always the same.
+fn Vm.own_native(mut vm: Vm, atom: u32) -> u32 {
+    let at = vm.h.find(vm.hidden, atom)
+    if vm.home != 0.0 || at == NONE { return NONE }
+    if vm.h.slot(vm.hidden.to_u64(), (at & 0xffffff).to_u64()) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Native {
+        vm.keep_number(o)
+        return o
+    }
+    NONE
+}
+
+/// What `do_native` is to know of a function that is no program's: its number, and whether everything stands one place further on.
+/// NONE if it calls something in turn, or is not of the first realm, or machine code can do most of what it is for.
+fn Vm.short_id(vm: Vm, o: u32) -> u32 {
+    if vm.home != 0.0 || o == NONE { return NONE }
+    let (q, further) = if vm.h.objs[o.to_u64()].kind is .Bound { (vm.really(o).0, FURTHER) } else { (o, 0u32) }
+    if q == NONE || !(vm.h.objs[q.to_u64()].kind is .Native) || vm.h.rest[q.to_u64()].num != 0.0 { return NONE }
+    let id = nat_of(vm.h.objs[q.to_u64()].a)
+    if quick(id) || id is .Function_prototype_call | .Function_prototype_apply | .Reflect_apply | .Generator_prototype_next | .Generator_prototype_throw | .Generator_prototype_return { return NONE }
+    vm.h.objs[q.to_u64()].a | further
+}
+
+/// The same for functions that are no program's.
+fn Vm.note_native(mut vm: Vm, ip: u64, v: Value) {
+    let k = vm.ic[ip]
+    if k.shape == IC_MIXED { return }
+    let o = if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Native | .Bound { o } else { NONE }
+    if o == NONE || k.shape != NONE && k.shape != IC_NATIVE { vm.ic[ip].shape = IC_MIXED } else if k.shape == NONE {
+        vm.ic[ip] = Cache { shape: IC_NATIVE, slot: o, holder: vm.short_id(o), epoch: 0 }
+    } else if k.slot != o { vm.ic[ip].slot = NONE }
+}
+
+/// Whether it is always `Math.max` or `Math.min` that a call of `apply` gives a list to.
+fn Vm.note_most(mut vm: Vm, ip: u64, f: Value) {
+    if vm.ic[ip].shape != IC_NATIVE { return }
+    let most = f is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Native && nat_of(vm.h.objs[q.to_u64()].a) is .Math_max | .Math_min
+    vm.ic[ip].epoch |= if most { IC_MOST } else { IC_MOST * 2 }
+}
+
+/// How many arguments a call with a list has, while it is always as many: one more than that beside the function it calls.
+fn Vm.note_count(mut vm: Vm, ip: u64, n: u32) {
+    let k = vm.ic[ip]
+    if k.shape < IC_CALL || k.shape >= IC_ODD || k.epoch == n + 1 { return }
+    vm.ic[ip].epoch = if k.epoch == 0 { n + 1 } else { NONE }
+}
+
+/// The function an instruction calls, and as which object, while they are always the same.
+@inline
+fn Vm.note_call(mut vm: Vm, ip: u64, fun: u32, o: u32) {
+    let k = vm.ic[ip]
+    if k.shape == IC_CALL + fun { if k.slot != o { vm.ic[ip].slot = NONE } } else if k.shape == NONE { vm.ic[ip] = Cache { shape: IC_CALL + fun, slot: o, holder: NONE, epoch: 0 } } else { vm.ic[ip].shape = IC_MIXED }
+}

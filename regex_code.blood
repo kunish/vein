@@ -1,0 +1,900 @@
+/// Regular expressions as machine code: what `regex.blood` compiles to a small program, compiled once more. One code is for texts of
+/// bytes, one for texts of units. It reads the text where it lies.
+///
+/// While it runs, rsi is the text, r8 its length, rdi the position, rbx where this attempt began, r9 the slots, r10 the end of what there
+/// is to go back to, r11 where that has no more room, rbp the tables of characters; rax, rcx, rdx and r12 are for anything.
+/// An entry to go back to is 16 bytes: the address that knows what to do with it, a position, and one more number.
+namespace vein
+
+/// The area behind the slots: what the looks around keep, and then the entries.
+const RX_LOOKS: u32 = 2048
+/// Where the machine's address is kept.
+const RX_VM: u32 = 2040
+const RX_STACK: u32 = 4096
+const RX_AREA: u64 = 0x80_0000
+/// How much room is left when an instruction asks for it once, for all it adds.
+const RX_SPARE: u64 = 64
+const RX_MOST: u32 = 0x4000_0000
+
+/// Where jumps go that know only the instruction of the program they lead to.
+struct Hop { from: u32, to: u32 }
+
+struct Rc {
+    s: Asm
+    /// Two bytes for each unit.
+    two: bool
+    /// Where the code of each instruction begins.
+    at: Vec<u32>
+    hops: Vec<Hop>
+    /// Jumps to what goes back, and to what gives up as there is no more room.
+    fails: Vec<u32>
+    full: Vec<u32>
+    /// Jumps to what gives a slot its old value again.
+    olds: Vec<u32>
+    /// Code that stands apart: `Rc.apart` writes it.
+    later: Vec<(u32, u32, u32)>
+    sets: Vec<[u64; 4]>
+    /// Where a table's address is needed.
+    uses_sets: bool
+    /// Whether there may be anything to go back to.
+    some: bool
+    ok: bool
+}
+
+/// What a character can be: those below 256, and of the others all, none, or those in the ranges of a class.
+@derive(Copy)
+struct Fit { low: [u64; 4], high: u32, class: u32 }
+
+const HIGH_NONE: u32 = 0
+const HIGH_ALL: u32 = 1
+const HIGH_LINE: u32 = 2
+const HIGH_CLASS: u32 = 3
+/// Just the one whose number stands in `class`.
+const HIGH_ONE: u32 = 4
+
+fn set_has(s: [u64; 4], c: u32) -> bool { s[(c >> 6).to_u64()] >> (c & 63).to_u64() & 1 != 0 }
+
+fn Rc.fit(j: Rc, r: Regex, i: Ri) -> Fit {
+    let f = Fit { low: [0; 4], high: HIGH_NONE, class: 0 }
+    for c in 0u32..256 { if fits(r, i, c) { f.low[(c >> 6).to_u64()] |= 1u64 << (c & 63).to_u64() } }
+    match i.op {
+        .Char => if i.a >= 256 {
+            f.high = HIGH_ONE
+            f.class = i.a
+        }
+        .Any => f.high = HIGH_LINE
+        .All => f.high = HIGH_ALL
+        .Class => {
+            let k = i.a.to_u64()
+            let n = r.classes[k].ranges.len()
+            if n != 0 && r.classes[k].ranges[n - 1].1 > 256 {
+                f.high = HIGH_CLASS
+                f.class = i.a
+                for (a, b) in r.classes[k].ranges { if a <= 256 && b >= 0x1_0000 { f.high = HIGH_ALL } }
+            }
+        }
+        _ => {}
+    }
+    let _ = j
+    f
+}
+
+/// The same for what `begins` found.
+fn fit_of(to: [u64; 5]) -> Fit { Fit { low: [to[0], to[1], to[2], to[3]], high: if to[4] != 0 { HIGH_ALL } else { HIGH_NONE }, class: 0 } }
+
+fn neg(x: u32) -> u32 { std.u32.wrapping_sub(0, x) }
+
+/// How many characters matter below 256: a text of bytes has only ASCII.
+fn Rc.top(j: Rc) -> u32 { if j.two { 256 } else { 128 } }
+
+fn Rc.fail(mut j: Rc, cc: u32) {
+    let at = j.s.jcc(cc)
+    j.fails.push(at)
+}
+
+fn Rc.fail_now(mut j: Rc) {
+    let at = j.s.jmp()
+    j.fails.push(at)
+}
+
+fn Rc.go(mut j: Rc, to: u32) {
+    let from = j.s.jmp()
+    j.hops.push(Hop { from, to })
+}
+
+fn Rc.go_if(mut j: Rc, cc: u32, to: u32) {
+    let from = j.s.jcc(cc)
+    j.hops.push(Hop { from, to })
+}
+
+/// The character at position `r`, or `back` before it, in eax.
+fn Rc.unit(mut j: Rc, r: u32, back: u32) {
+    if j.two { j.s.rx(0, false, 0x0fb7, RAX, RSI, r, 1, neg(back * 2)) } else { j.s.rx(0, false, 0x0fb6, RAX, RSI, r, 0, neg(back)) }
+}
+
+/// A table with the characters of a set: its number.
+fn Rc.set_at(mut j: Rc, s: [u64; 4]) -> u32 {
+    j.uses_sets = true
+    for k in 0..j.sets.len() { if j.sets[k] == s { return k.to_u32() } }
+    j.sets.push(s)
+    j.sets.len().to_u32() - 1
+}
+
+/// Tests whether eax, which is below 256, is in the table: not zero if so.
+fn Rc.test_set(mut j: Rc, k: u32) {
+    j.s.rx(0, false, 0xf6, 0, RBP, RAX, 0, k / 8 * 256)
+    j.s.b(1u32 << (k % 8))
+}
+
+/// Collects jumps for when the character in eax is not one of these. Uses rcx.
+fn Rc.want(mut j: Rc, r: Regex, f: Fit, mut no: Vec<u32>) {
+    let top = j.top()
+    let count = 0u32
+    let (first, last, gap_from, gap_to, gaps) = (NONE, 0u32, 0u32, 0u32, 0u32)
+    for c in 0..top {
+        if set_has(f.low, c) {
+            count += 1
+            if first == NONE { first = c }
+            last = c
+        }
+    }
+    let was = true
+    for c in 0..top {
+        let now = set_has(f.low, c)
+        if was && !now {
+            gaps += 1
+            gap_from = c
+        }
+        if !now { gap_to = c }
+        was = now
+    }
+    let ends: Vec<u32> = []
+    if j.two {
+        if f.high == HIGH_ALL && count == top { return }
+        if f.high == HIGH_NONE && count == 0 {
+            no.push(j.s.jmp())
+            return
+        }
+        if f.high == HIGH_NONE && count > 1 && last - first + 1 != count {
+            j.s.imm(false, 7, RAX, 256)
+            no.push(j.s.jcc(CC_AE))
+        } else if f.high == HIGH_ONE {
+            j.s.imm(false, 7, RAX, f.class)
+            no.push(j.s.jcc(CC_NE))
+            return
+        } else if f.high != HIGH_NONE {
+            j.s.imm(false, 7, RAX, 256)
+            let below = j.s.jcc(CC_B)
+            if f.high == HIGH_LINE {
+                j.s.rm(0, false, 0x8d, RCX, RAX, neg(0x2028u32))
+                j.s.imm(false, 7, RCX, 1)
+                no.push(j.s.jcc(CC_BE))
+                ends.push(j.s.jmp())
+            } else if f.high == HIGH_ALL { ends.push(j.s.jmp()) } else {
+                let n: u32 = 0
+                for (a, b) in r.classes[f.class.to_u64()].ranges {
+                    if b <= 256 || a >= 0x1_0000 { continue }
+                    n += 1
+                    if n > 12 { j.ok = false }
+                    let low = std.num.max(a, 256u32)
+                    j.s.rm(0, false, 0x8d, RCX, RAX, neg(low))
+                    j.s.imm(false, 7, RCX, b - 1 - low)
+                    ends.push(j.s.jcc(CC_BE))
+                }
+                no.push(j.s.jmp())
+            }
+            j.s.land(below)
+        }
+    }
+    if count == 0 { no.push(j.s.jmp()) } else if count == top && !(j.two && f.high == HIGH_NONE) {} else if count == 1 {
+        j.s.imm(false, 7, RAX, first)
+        no.push(j.s.jcc(CC_NE))
+    } else if last - first + 1 == count {
+        j.s.rm(0, false, 0x8d, RCX, RAX, neg(first))
+        j.s.imm(false, 7, RCX, last - first)
+        no.push(j.s.jcc(CC_A))
+    } else if gaps == 1 {
+        j.s.rm(0, false, 0x8d, RCX, RAX, neg(gap_from))
+        j.s.imm(false, 7, RCX, gap_to - gap_from)
+        no.push(j.s.jcc(CC_BE))
+    } else {
+        let k = j.set_at(f.low)
+        j.test_set(k)
+        no.push(j.s.jcc(CC_E))
+    }
+    for e in ends { j.s.land(e) }
+}
+
+/// One character that fits, in the instruction's direction; or it goes back.
+fn Rc.one(mut j: Rc, r: Regex, i: Ri) {
+    let f = j.fit(r, i)
+    if i.back {
+        j.s.rr(0, false, 0x85, RDI, RDI)
+        j.fail(CC_E)
+    } else {
+        j.s.rr(0, false, 0x3b, RDI, R8)
+        j.fail(CC_AE)
+    }
+    j.unit(RDI, if i.back { 1 } else { 0 })
+    let no: Vec<u32> = []
+    j.want(r, f, mut no)
+    for x in no { j.fails.push(x) }
+    j.s.imm(false, if i.back { 5 } else { 0 }, RDI, 1)
+}
+
+/// Makes sure there is room for what one instruction adds.
+fn Rc.room(mut j: Rc) {
+    j.some = true
+    j.s.rr(0, true, 0x3b, R10, R11)
+    let at = j.s.jcc(CC_AE)
+    j.full.push(at)
+}
+
+/// The address in the code that is `lea`d here, for `aim` to say.
+fn Rc.address(mut j: Rc, r: u32) -> u32 {
+    j.s.b(if r >= 8 { 0x4c } else { 0x48 })
+    j.s.b(0x8d)
+    j.s.b(5 | (r & 7) << 3)
+    j.s.d(0)
+    j.s.at() - 4
+}
+
+/// Adds an entry for the present position. Gives where its address is to be written.
+fn Rc.entry(mut j: Rc) -> u32 {
+    let where_ = j.address(RAX)
+    j.s.save(R10, 0, RAX)
+    j.s.save32(R10, 8, RDI)
+    j.s.imm(true, 0, R10, 16)
+    where_
+}
+
+fn Rc.choice(mut j: Rc, to: u32) {
+    let from = j.entry()
+    j.hops.push(Hop { from, to })
+}
+
+/// Adds an entry that gives slot `k` its present value again.
+fn Rc.keep(mut j: Rc, k: u32) {
+    let where_ = j.address(RAX)
+    j.olds.push(where_)
+    j.s.save(R10, 0, RAX)
+    j.s.load32(RAX, R9, k * 4)
+    j.s.save32(R10, 8, RAX)
+    j.s.put32(R10, 12, k)
+    j.s.imm(true, 0, R10, 16)
+}
+
+/// Compares eax with the characters that end lines: collects jumps for when it is one.
+fn Rc.line_end(mut j: Rc, mut yes: Vec<u32>) {
+    j.s.imm(false, 7, RAX, 10)
+    yes.push(j.s.jcc(CC_E))
+    j.s.imm(false, 7, RAX, 13)
+    yes.push(j.s.jcc(CC_E))
+    if j.two {
+        j.s.rm(0, false, 0x8d, RCX, RAX, neg(0x2028u32))
+        j.s.imm(false, 7, RCX, 1)
+        yes.push(j.s.jcc(CC_BE))
+    }
+}
+
+/// What a match going on at `pc` can go on with, if that is known.
+fn follow(r: Regex, pc: u32) -> Option<[u64; 5]> {
+    let (to, seen): ([u64; 5], Vec<u32>) = ([0; 5], [])
+    if r.begins(pc, false, mut to, mut seen) { .Some(to) } else { .None }
+}
+
+fn apart(a: [u64; 5], b: [u64; 5]) -> bool {
+    for k in 0..5 { if a[k] & b[k] != 0 { return false } }
+    true
+}
+
+/// Goes to `other` unless the next character is one of these.
+fn Rc.peek(mut j: Rc, r: Regex, to: [u64; 5], other: u32) {
+    j.s.rr(0, false, 0x3b, RDI, R8)
+    j.go_if(CC_AE, other)
+    j.unit(RDI, 0)
+    let no: Vec<u32> = []
+    j.want(r, fit_of(to), mut no)
+    for from in no { j.hops.push(Hop { from, to: other }) }
+}
+
+/// Whether what follows an instruction can come back to it from elsewhere.
+fn targets(r: Regex) -> Vec<bool> {
+    let t = Vec.filled(r.code.len() + 1, false)
+    for k in 0..r.code.len() {
+        let i = r.code[k]
+        match i.op {
+            .Split => {
+                t[i.a.to_u64()] = true
+                t[i.b.to_u64()] = true
+            }
+            .Jump => t[i.a.to_u64()] = true
+            .Look | .Next => t[i.b.to_u64()] = true
+            .Loop => {
+                t[(i.d & 0x7fff_ffff).to_u64()] = true
+                t[k + 1] = true
+            }
+            .Run => t[k + 2] = true
+            _ => {}
+        }
+    }
+    t
+}
+
+/// The code for a regular expression, for texts of bytes or of units, or nothing if it has something this can not do. `area` is where the
+/// slots and all that lie.
+fn regex_code(r: Regex, two: bool, area: u64, l: Lay) -> Option<Vec<u8>> {
+    let uni = r.flags & (R_U | R_V) != 0
+    if two && uni || r.slots > 64 || r.code.len() > 4000 { return .None }
+    let looks = 0u32
+    for i in r.code {
+        if i.op is .Look { looks += 1 }
+        if two && i.icase && i.op is .Back | .BackName { return .None }
+    }
+    if looks > 60 { return .None }
+    let j = Rc { s: Asm { out: [], hit: 0 }, two, at: [], hops: [], fails: [], full: [], olds: [], later: [], sets: [], uses_sets: false, some: false, ok: true }
+    let sticky = r.flags & R_Y != 0
+    // rdi is the machine, rsi the number of the text and above it where to begin.
+    j.s.b(0x53)
+    j.s.b(0x55)
+    j.s.b(0x41)
+    j.s.b(0x54)
+    j.s.mov(RBX, RSI)
+    j.s.shift(true, 5, RBX, 32)
+    j.s.rr(0, false, 0x8b, RAX, RSI)
+    j.s.rr(0, true, 0x69, RAX, RAX)
+    j.s.d(l.text)
+    j.s.rm(0, true, 0x03, RAX, RDI, l.texts)
+    j.s.load32(R8, RAX, l.tlen)
+    if two { j.s.load(RSI, RAX, l.twide) } else { j.s.letters(l, RSI, RAX) }
+    j.s.set64(R9, area)
+    j.s.save(R9, RX_VM, RDI)
+    j.s.lea(R11, R9, (RX_AREA - RX_SPARE * 16).to_u32())
+    let table = j.address(RBP)
+    let first_entry = j.address(RAX)
+    j.s.save(R9, RX_STACK, RAX)
+    // Where the next attempt begins.
+    let next = j.s.at()
+    let (never, found): (Vec<u32>, Vec<u32>) = ([], [])
+    if r.anchored {
+        j.s.rr(0, false, 0x85, RBX, RBX)
+        never.push(j.s.jcc(CC_NE))
+    } else if !sticky && (r.first != 0x10000 || r.choosy) {
+        let starts = Fit { low: [0; 4], high: HIGH_NONE, class: 0 }
+        if r.first != 0x10000 {
+            if r.first < 256 { starts.low[(r.first >> 6).to_u64()] = 1u64 << (r.first & 63).to_u64() }
+        } else {
+            starts.low = r.starts
+            starts.high = HIGH_ALL
+        }
+        let (count, one) = (0u32, 0u32)
+        for c in 0..j.top() {
+            if set_has(starts.low, c) {
+                count += 1
+                one = c
+            }
+        }
+        j.s.rr(0, false, 0x3b, RBX, R8)
+        never.push(j.s.jcc(CC_AE))
+        if !two && count == 1 {
+            // Sixteen at a time.
+            j.s.set(RAX, one * 0x0101_0101)
+            for x in [0x66u32, 0x0f, 0x6e, 0xc0, 0x66, 0x0f, 0x70, 0xc0, 0x00] { j.s.b(x) }
+            let round = j.s.at()
+            j.s.lea(RCX, RBX, 16)
+            j.s.rr(0, true, 0x3b, RCX, R8)
+            let short = j.s.jcc(CC_A)
+            // movdqu xmm1, [rsi+rbx]; pcmpeqb xmm1, xmm0; pmovmskb eax, xmm1
+            for x in [0xf3u32, 0x0f, 0x6f, 0x0c, 0x1e, 0x66, 0x0f, 0x74, 0xc8, 0x66, 0x0f, 0xd7, 0xc1] { j.s.b(x) }
+            j.s.rr(0, false, 0x85, RAX, RAX)
+            let hit = j.s.jcc(CC_NE)
+            j.s.mov(RBX, RCX)
+            let again = j.s.jmp()
+            j.s.aim(again, round)
+            j.s.land(hit)
+            j.s.rr(0, false, 0x0fbc, RAX, RAX)
+            j.s.rr(0, true, 0x03, RBX, RAX)
+            found.push(j.s.jmp())
+            j.s.land(short)
+        }
+        if two && r.first != 0x10000 && r.first >= 256 {
+            let round = j.s.at()
+            j.unit(RBX, 0)
+            j.s.imm(false, 7, RAX, r.first)
+            found.push(j.s.jcc(CC_E))
+            j.s.imm(false, 0, RBX, 1)
+            j.s.rr(0, false, 0x3b, RBX, R8)
+            let again = j.s.jcc(CC_B)
+            j.s.aim(again, round)
+        } else {
+            let round = j.s.at()
+            j.unit(RBX, 0)
+            let no: Vec<u32> = []
+            j.want(r, starts, mut no)
+            found.push(j.s.jmp())
+            for x in no { j.s.land(x) }
+            j.s.imm(false, 0, RBX, 1)
+            j.s.rr(0, false, 0x3b, RBX, R8)
+            let again = j.s.jcc(CC_B)
+            j.s.aim(again, round)
+        }
+        never.push(j.s.jmp())
+    }
+    for x in found { j.s.land(x) }
+    j.s.rr(0, false, 0x8b, RDI, RBX)
+    for k in 0..(r.slots + 1) / 2 { j.s.put(R9, k * 8, NONE) }
+    j.s.lea(R10, R9, RX_STACK + 16)
+    let aims = targets(r)
+    // Which look an end belongs to.
+    let ends: Vec<(u32, u32, bool)> = []
+    let looked = 0u32
+    let pc: u64 = 0
+    while pc < r.code.len() {
+        let i = r.code[pc]
+        j.at.push(j.s.at())
+        match i.op {
+            .Char if !two && !i.icase && !i.back && i.a < 128 => {
+                let n: u64 = 1
+                while n < 32 && pc + n < r.code.len() && !aims[pc + n] && r.code[pc + n].op is .Char && !r.code[pc + n].icase && !r.code[pc + n].back && r.code[pc + n].a < 128 { n += 1 }
+                if n == 1 {
+                    j.s.rr(0, false, 0x3b, RDI, R8)
+                    j.fail(CC_AE)
+                } else {
+                    j.s.lea(RCX, RDI, n.to_u32())
+                    j.s.rr(0, true, 0x3b, RCX, R8)
+                    j.fail(CC_A)
+                }
+                let k: u64 = 0
+                while k < n {
+                    if n - k >= 4 {
+                        j.s.rx(0, false, 0x81, 7, RSI, RDI, 0, k.to_u32())
+                        for q in 0..4 { j.s.b(r.code[pc + k + q].a) }
+                        k += 4
+                    } else if n - k >= 2 {
+                        j.s.rx(0x66, false, 0x81, 7, RSI, RDI, 0, k.to_u32())
+                        for q in 0..2 { j.s.b(r.code[pc + k + q].a) }
+                        k += 2
+                    } else {
+                        j.s.rx(0, false, 0x80, 7, RSI, RDI, 0, k.to_u32())
+                        j.s.b(r.code[pc + k].a)
+                        k += 1
+                    }
+                    j.fail(CC_NE)
+                }
+                j.s.imm(false, 0, RDI, n.to_u32())
+                // Nobody jumps to those in between.
+                for _ in 1..n { j.at.push(0) }
+                pc += n
+                continue
+            }
+            .Char | .Any | .All | .Class => j.one(r, i)
+            .Split => {
+                let (a, b) = (follow(r, i.a), follow(r, i.b))
+                let sure = false
+                if a is .Some(x) {
+                    j.peek(r, x, i.b)
+                    if b is .Some(y) { sure = apart(x, y) }
+                }
+                if !sure {
+                    j.room()
+                    j.choice(i.b)
+                }
+                if i.a.to_u64() != pc + 1 { j.go(i.a) }
+            }
+            .Jump => if i.a.to_u64() != pc + 1 { j.go(i.a) }
+            .Save => {
+                if j.some {
+                    j.room()
+                    j.keep(i.a)
+                }
+                j.s.save32(R9, i.a * 4, RDI)
+            }
+            .Clear => {
+                if i.b - i.a > 32 { return .None }
+                if j.some { j.room() }
+                for k in i.a..i.b {
+                    if j.some {
+                        j.s.is32(R9, k * 4, NONE)
+                        let gone = j.s.jcc(CC_E)
+                        j.keep(k)
+                        j.s.put32(R9, k * 4, NONE)
+                        j.s.land(gone)
+                    } else { j.s.put32(R9, k * 4, NONE) }
+                }
+            }
+            .Start => {
+                j.s.rr(0, false, 0x85, RDI, RDI)
+                if i.multi {
+                    let yes: Vec<u32> = [j.s.jcc(CC_E)]
+                    j.unit(RDI, 1)
+                    j.line_end(mut yes)
+                    j.fail_now()
+                    for x in yes { j.s.land(x) }
+                } else { j.fail(CC_NE) }
+            }
+            .End => {
+                j.s.rr(0, false, 0x3b, RDI, R8)
+                if i.multi {
+                    let yes: Vec<u32> = [j.s.jcc(CC_E)]
+                    j.unit(RDI, 0)
+                    j.line_end(mut yes)
+                    j.fail_now()
+                    for x in yes { j.s.land(x) }
+                } else { j.fail(CC_NE) }
+            }
+            .Word => {
+                let words: [u64; 4] = [0; 4]
+                for c in 0u32..128 { if is_word(c) { words[(c >> 6).to_u64()] |= 1u64 << (c & 63).to_u64() } }
+                let k = j.set_at(words)
+                j.s.rr(0, false, 0x33, RCX, RCX)
+                j.s.rr(0, false, 0x33, RDX, RDX)
+                for side in 0..2 {
+                    if side == 0 { j.s.rr(0, false, 0x85, RDI, RDI) } else { j.s.rr(0, false, 0x3b, RDI, R8) }
+                    let none: Vec<u32> = [j.s.jcc(CC_E)]
+                    j.unit(RDI, if side == 0 { 1 } else { 0 })
+                    if two {
+                        j.s.imm(false, 7, RAX, 256)
+                        none.push(j.s.jcc(CC_AE))
+                    }
+                    j.test_set(k)
+                    j.s.rr(0, false, 0x0f95, 0, if side == 0 { RCX } else { RDX })
+                    for x in none { j.s.land(x) }
+                }
+                j.s.rr(0, false, 0x3b, RCX, RDX)
+                j.fail(if i.a == 0 { CC_E } else { CC_NE })
+            }
+            .Back | .BackName => {
+                if i.back || i.icase { return .None }
+                let g = i.a
+                if i.op is .BackName { for (n, k) in r.names { if n == r.backs[i.a.to_u64()] { g = k } } }
+                j.s.load32(RAX, R9, g * 8)
+                j.s.load32(RDX, R9, g * 8 + 4)
+                let done: Vec<u32> = []
+                j.s.imm(false, 7, RAX, NONE)
+                done.push(j.s.jcc(CC_E))
+                j.s.imm(false, 7, RDX, NONE)
+                done.push(j.s.jcc(CC_E))
+                j.s.rr(0, false, 0x2b, RDX, RAX)
+                done.push(j.s.jcc(CC_E))
+                j.s.rx(0, true, 0x8d, RCX, RDI, RDX, 0, 0)
+                j.s.rr(0, true, 0x3b, RCX, R8)
+                j.fail(CC_A)
+                let round = j.s.at()
+                let scale = if two { 1u32 } else { 0 }
+                j.s.rx(0, false, if two { 0x0fb7 } else { 0x0fb6 }, RCX, RSI, RAX, scale, 0)
+                j.s.rx(if two { 0x66 } else { 0 }, false, if two { 0x3b } else { 0x3a }, RCX, RSI, RDI, scale, 0)
+                j.fail(CC_NE)
+                j.s.imm(false, 0, RAX, 1)
+                j.s.imm(false, 0, RDI, 1)
+                j.s.imm(false, 5, RDX, 1)
+                let again = j.s.jcc(CC_NE)
+                j.s.aim(again, round)
+                for x in done { j.s.land(x) }
+            }
+            .Look => {
+                let at = RX_LOOKS + looked * 16
+                looked += 1
+                let saves = false
+                for k in pc + 1..i.b.to_u64() { if r.code[k].op is .Save | .Clear { saves = true } }
+                ends.push((i.b - 1, at, saves))
+                j.s.save(R9, at, R10)
+                j.s.save32(R9, at + 8, RDI)
+                j.room()
+                if i.a == 1 {
+                    // Nothing matched: that is as it should be.
+                    let where_ = j.entry()
+                    j.later.push((where_, at, i.b))
+                }
+            }
+            .LookEnd => {
+                let (at, saves, no) = (0u32, false, false)
+                for (k, x, y) in ends {
+                    if k.to_u64() == pc {
+                        at = x
+                        saves = y
+                    }
+                }
+                if at == 0 { return .None }
+                for q in r.code { if q.op is .Look && q.b.to_u64() == pc + 1 && q.a == 1 { no = true } }
+                if no {
+                    // What it did to the slots is undone, and then it goes back.
+                    let old = j.address(RDX)
+                    j.olds.push(old)
+                    let round = j.s.at()
+                    j.s.imm(true, 5, R10, 16)
+                    j.s.rm(0, true, 0x3b, R10, R9, at)
+                    j.fail(CC_E)
+                    j.s.rm(0, true, 0x3b, RDX, R10, 0)
+                    let other = j.s.jcc(CC_NE)
+                    j.s.aim(other, round)
+                    j.s.load32(RAX, R10, 8)
+                    j.s.load32(RCX, R10, 12)
+                    j.s.rx(0, false, 0x89, RAX, R9, RCX, 2, 0)
+                    let again = j.s.jmp()
+                    j.s.aim(again, round)
+                } else {
+                    j.s.load(RCX, R9, at)
+                    if saves {
+                        // Only what gives slots their old values stays.
+                        let old = j.address(RDX)
+                        j.olds.push(old)
+                        j.s.mov(RAX, RCX)
+                        let round = j.s.at()
+                        j.s.rr(0, true, 0x3b, RAX, R10)
+                        let done = j.s.jcc(CC_AE)
+                        j.s.rm(0, true, 0x3b, RDX, RAX, 0)
+                        let other = j.s.jcc(CC_NE)
+                        j.s.save(RCX, 0, RDX)
+                        j.s.load(R12, RAX, 8)
+                        j.s.save(RCX, 8, R12)
+                        j.s.imm(true, 0, RCX, 16)
+                        j.s.land(other)
+                        j.s.imm(true, 0, RAX, 16)
+                        let again = j.s.jmp()
+                        j.s.aim(again, round)
+                        j.s.land(done)
+                    }
+                    j.s.mov(R10, RCX)
+                    j.s.load32(RDI, R9, at + 8)
+                }
+            }
+            .Match => {
+                // Where the groups are is written down where everybody looks for it.
+                j.s.load(RDX, R9, RX_VM)
+                j.s.load(RDX, RDX, l.slots)
+                for k in 0..r.groups {
+                    j.s.load(RAX, R9, k * 8)
+                    j.s.save(RDX, k * 8, RAX)
+                }
+                j.s.set(RAX, 1)
+                j.leave()
+            }
+            .Zero => {
+                if j.some {
+                    j.room()
+                    j.keep(i.a)
+                    j.keep(i.a + 1)
+                }
+                j.s.put32(R9, i.a * 4, 0)
+                j.s.put32(R9, i.a * 4 + 4, NONE)
+            }
+            .Loop => {
+                let (k, out, lazy) = (i.a * 4, i.d & 0x7fff_ffff, i.d >> 31 == 1)
+                if i.b >= RX_MOST { return .None }
+                j.room()
+                j.s.load32(RCX, R9, k)
+                let body: Vec<u32> = []
+                if i.b != 0 {
+                    j.s.imm(false, 7, RCX, i.b)
+                    body.push(j.s.jcc(CC_B))
+                }
+                if i.c < RX_MOST {
+                    j.s.imm(false, 7, RCX, i.c)
+                    j.go_if(CC_AE, out)
+                }
+                if lazy {
+                    let more = j.entry()
+                    j.go(out)
+                    j.s.land(more)
+                } else {
+                    let (a, b) = (follow(r, pc.to_u32() + 1), follow(r, out))
+                    let sure = false
+                    if a is .Some(x) {
+                        j.peek(r, x, out)
+                        if b is .Some(y) { sure = apart(x, y) }
+                    }
+                    if !sure { j.choice(out) }
+                }
+                for x in body { j.s.land(x) }
+                j.keep(i.a)
+                j.keep(i.a + 1)
+                j.s.rm(0, false, 0x83, 0, R9, k)
+                j.s.b(1)
+                j.s.save32(R9, k + 4, RDI)
+            }
+            .Next => {
+                let k = i.a * 4
+                j.s.rm(0, false, 0x3b, RDI, R9, k + 4)
+                j.go_if(CC_NE, i.b)
+                j.s.is32(R9, k, r.code[i.b.to_u64()].b)
+                j.fail(CC_A)
+                j.go(i.b)
+            }
+            .Run => {
+                let body = r.code[pc + 1]
+                if body.back || i.b >= RX_MOST { return .None }
+                if i.d == 1 {
+                    if i.b > 4 { return .None }
+                    for _ in 0..i.b { j.one(r, body) }
+                    if i.b < i.c {
+                        j.room()
+                        let more = j.entry()
+                        j.s.put32(R10, 0xffff_fffc, i.b)
+                        j.go(pc.to_u32() + 2)
+                        j.s.land(more)
+                        let round = j.s.at()
+                        j.one(r, body)
+                        let last: Vec<u32> = []
+                        if i.c < RX_MOST {
+                            j.s.load32(RCX, R10, 12)
+                            j.s.imm(false, 0, RCX, 1)
+                            j.s.imm(false, 7, RCX, i.c)
+                            last.push(j.s.jcc(CC_AE))
+                            j.s.save32(R10, 12, RCX)
+                        } else if follow(r, pc.to_u32() + 2) is .Some(x) {
+                            // On at once to where what follows can begin.
+                            j.s.rr(0, false, 0x3b, RDI, R8)
+                            j.fail(CC_AE)
+                            j.unit(RDI, 0)
+                            let no: Vec<u32> = []
+                            j.want(r, fit_of(x), mut no)
+                            for q in no { j.s.aim(q, round) }
+                        }
+                        j.s.save32(R10, 8, RDI)
+                        j.s.imm(true, 0, R10, 16)
+                        for x in last { j.s.land(x) }
+                    }
+                } else {
+                    j.s.rr(0, false, 0x8b, RDX, RDI)
+                    let end = R8
+                    if i.c < RX_MOST {
+                        end = R12
+                        j.s.lea(R12, RDI, i.c)
+                        j.s.rr(0, true, 0x3b, R12, R8)
+                        j.s.rr(0, true, 0x0f47, R12, R8)
+                    }
+                    let check = j.s.jmp()
+                    let round = j.s.at()
+                    j.unit(RDI, 0)
+                    let no: Vec<u32> = []
+                    let f = j.fit(r, body)
+                    j.want(r, f, mut no)
+                    j.s.imm(false, 0, RDI, 1)
+                    j.s.land(check)
+                    j.s.rr(0, false, 0x3b, RDI, end)
+                    let again = j.s.jcc(CC_B)
+                    j.s.aim(again, round)
+                    for x in no { j.s.land(x) }
+                    if i.b != 0 {
+                        j.s.imm(false, 0, RDX, i.b)
+                        j.s.rr(0, false, 0x3b, RDI, RDX)
+                        j.fail(CC_B)
+                    }
+                    if i.d != 2 && i.b < i.c {
+                        j.s.rr(0, false, 0x3b, RDI, RDX)
+                        j.go_if(CC_E, pc.to_u32() + 2)
+                        j.room()
+                        let less = j.entry()
+                        j.s.save32(R10, 0xffff_fffc, RDX)
+                        j.go(pc.to_u32() + 2)
+                        // One less, or as many as it takes for what follows to begin.
+                        j.s.land(less)
+                        j.s.load32(RDX, R10, 12)
+                        let some = j.s.at()
+                        j.s.imm(false, 5, RDI, 1)
+                        if follow(r, pc.to_u32() + 2) is .Some(x) {
+                            j.unit(RDI, 0)
+                            let bad: Vec<u32> = []
+                            j.want(r, fit_of(x), mut bad)
+                            let fine = j.s.jmp()
+                            for q in bad { j.s.land(q) }
+                            j.s.rr(0, false, 0x3b, RDI, RDX)
+                            let more = j.s.jcc(CC_NE)
+                            j.s.aim(more, some)
+                            j.fail_now()
+                            j.s.land(fine)
+                        }
+                        j.s.rr(0, false, 0x3b, RDI, RDX)
+                        j.go_if(CC_E, pc.to_u32() + 2)
+                        j.s.save32(R10, 8, RDI)
+                        j.s.imm(true, 0, R10, 16)
+                    }
+                }
+                // The body is part of this.
+                j.at.push(0)
+                pc += 1
+            }
+        }
+        pc += 1
+    }
+    // Gives a slot its old value again.
+    for x in j.olds { j.s.land(x) }
+    j.s.load32(RAX, R10, 8)
+    j.s.load32(RCX, R10, 12)
+    j.s.rx(0, false, 0x89, RAX, R9, RCX, 2, 0)
+    for x in j.fails { j.s.land(x) }
+    j.s.imm(true, 5, R10, 16)
+    j.s.load32(RDI, R10, 8)
+    j.s.rm(0, false, 0xff, 4, R10, 0)
+    for (where_, at, to) in j.later {
+        j.s.land(where_)
+        j.s.load32(RDI, R9, at + 8)
+        j.go(to)
+    }
+    // The attempt has come to nothing.
+    j.s.land(first_entry)
+    if !sticky && !r.anchored {
+        j.s.rr(0, false, 0x3b, RBX, R8)
+        never.push(j.s.jcc(CC_AE))
+        j.s.imm(false, 0, RBX, 1)
+        let again = j.s.jmp()
+        j.s.aim(again, next)
+    }
+    for x in never { j.s.land(x) }
+    j.s.rr(0, false, 0x33, RAX, RAX)
+    j.leave()
+    for x in j.full { j.s.land(x) }
+    j.s.set(RAX, 2)
+    j.leave()
+    for h in j.hops { j.s.aim(h.from, j.at[h.to.to_u64()]) }
+    j.s.land(table)
+    for k in 0..(j.sets.len() + 7) / 8 {
+        for c in 0u32..256 {
+            let x = 0u32
+            for q in 0..8u64 { if k * 8 + q < j.sets.len() && set_has(j.sets[k * 8 + q], c) { x |= 1u32 << q.to_u32() } }
+            j.s.b(x)
+        }
+    }
+    if j.ok { .Some(j.s.out.clone()) } else { .None }
+}
+
+fn Rc.leave(mut j: Rc) {
+    j.s.b(0x41)
+    j.s.b(0x5c)
+    j.s.b(0x5d)
+    j.s.b(0x5b)
+    j.s.b(0xc3)
+}
+
+/// What is known of a regular expression's code: how much it was used, and where the code is, 0 if there is none yet, 1 if there can be none.
+@derive(Copy)
+pub struct Rhot { pub used: u32, pub one: u64, pub two: u64 }
+
+const RX_HOT: u32 = 12
+
+/// The first match of expression `r` in text `s` at or after `from`, its positions in `slots`.
+pub fn Vm.find_match(mut vm: Vm, r: u64, s: u32, from: u32) -> bool needs { Host } {
+    vm.h.flat(s)
+    let t = s.to_u64()
+    if vm.regex_hot.len() <= r { while vm.regex_hot.len() < vm.regexes.len() { vm.regex_hot.push(Rhot { used: 0, one: 0, two: 0 }) } }
+    let two = vm.h.texts[t].is_wide
+    let at = if two { vm.regex_hot[r].two } else { vm.regex_hot[r].one }
+    if at == 0 { at = vm.regex_heat(r, two, vm.h.texts[t].len - from) }
+    if at > 1 && from <= vm.h.texts[t].len {
+        let n = vm.regexes[r].groups.to_u64() * 2
+        while vm.slots.len() < n { vm.slots.push(NONE) }
+        let hit = Host.jit(at, mut vm.jit, from.to_u64() << 32 | s.to_u64())
+        if hit == 0 { return false }
+        if hit == 1 { return true }
+    }
+    vm.look_through(s)
+    search(vm.regexes[r], vm.units, from, mut vm.slots, mut vm.trail)
+}
+
+@inline(never)
+fn Vm.regex_heat(mut vm: Vm, r: u64, two: bool, len: u32) -> u64 needs { Host } {
+    vm.regex_hot[r].used += 1 + len / 200
+    // Finding out where everything is costs more than a few searches do.
+    if vm.regex_hot[r].used < if vm.jit.land > 1 { RX_HOT } else { RX_HOT * 20 } || vm.jit.on == 0 { return 0 }
+    let at: u64 = 1
+    if vm.jit_start() && vm.regex_room() {
+        if regex_code(vm.regexes[r], two, vm.regex_area, vm.lay) is .Some(code) {
+            if vm.jit.used + code.len() + 64 < COUNTS {
+                at = vm.jit.land + vm.jit.used
+                Host.put(at, code)
+                vm.jit.used = (vm.jit.used + code.len() + 63) / 64 * 64
+            }
+        }
+    }
+    if two { vm.regex_hot[r].two = at } else { vm.regex_hot[r].one = at }
+    at
+}
+
+/// Memory for slots and entries: only what is used of it is there.
+fn Vm.regex_room(mut vm: Vm) -> bool needs { Host } {
+    if vm.regex_area == 0 {
+        let (at, _) = Host.ccall(Host.symbol("", "mmap"), [0, RX_AREA, 3, 0x4022, 0xffff_ffff_ffff_ffff, 0])
+        vm.regex_area = if at == 0 || at > 0x7fff_ffff_ffff { 1 } else { at }
+    }
+    vm.regex_area > 1
+}

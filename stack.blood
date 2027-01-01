@@ -1,0 +1,412 @@
+/// The `stack` of errors. Making one only notes the calls that led there, in a cell kept as the property's
+/// value; they are put into words when someone reads it.
+namespace vein
+
+/// What one noted call takes up: function, position, the function object, `this`, how it was called.
+const NOTE: u64 = 5
+const HOW_NEW: u32 = 1
+/// In place of how many to leave out: none, and no limit but the largest.
+pub const ALL_CALLS: u64 = 0xffffffff
+const HOW_ASYNC: u32 = 2
+/// Not a call: one of the promises that `Promise.all` waits for. The name and the number stand where function and position do.
+const HOW_ONE_OF: u32 = 16
+/// A call inside WebAssembly: the text of the place and the name stand where function and position do, and the url.
+const HOW_WASM: u32 = 32
+
+/// Notes the running calls as the `stack` of `e`, leaving out the first `skip`.
+pub fn Vm.set_stack(mut vm: Vm, mut p: Prog, e: u32, skip: u64) {
+    let limit: u64 = 10
+    let ctor = vm.quiet_get(.Obj(vm.protos[P_ERROR]), A_CONSTRUCTOR)
+    if ctor is .Obj(_) {
+        let key = vm.h.atoms.intern("stackTraceLimit")
+        let v = vm.quiet_get(ctor, key)
+        if skip == ALL_CALLS { limit = 200 } else if v is .Num(x) { limit = if x > 0.0 { std.num.min(x.to_u64(), 200) } else { 0 } } else if vm.main != 0 {
+            let at = vm.h.find(e, A_STACK)
+            if at != NONE { vm.h.put(e, A_STACK, .Undef, P_HIDDEN) }
+            return
+        }
+    }
+    let name = vm.quiet_text(.Obj(e), A_NAME)
+    let msg = vm.quiet_text(.Obj(e), A_MESSAGE)
+    let head = if vm.h.objs[e.to_u64()].kind is .Error { if msg == "" { name } else if name == "" { msg } else { "$name: $msg" } } else { vm.plain_head(mut p, e, name, msg) }
+    let list: Vec<Value> = [vm.s(head)]
+    let i = vm.frames.len()
+    let ip = vm.ip
+    let shown: u64 = 0
+    let left = if skip == ALL_CALLS { 0 } else { skip }
+    let from = NONE
+    while i != 0 && shown < limit {
+        i -= 1
+        let f = vm.frames[i]
+        if f.fun.to_u64() < p.funs.len() && passes_on(p, f.fun) && !(f.nt is .Obj(x) && x == f.me) {
+            // Between a class and what it extends there may be some that only pass it on: V8 does not even call them.
+            ip = f.ret
+            continue
+        }
+        if left != 0 { left -= 1 } else if f.fun.to_u64() < p.funs.len() && ip != 0 {
+            list.push(.Num(f.fun.to_f64()))
+            list.push(.Num(p.pos[ip - 1].to_f64()))
+            list.push(if f.me == NONE { .Undef } else { .Obj(f.me) })
+            let this = vm.regs[f.base]
+            if this is .Cell(c) { this = vm.h.cells[c.to_u64()] }
+            list.push(if f.kind is .New || this is .Hole | .Cell(_) { .Undef } else { this })
+            list.push(.Num(if f.kind is .New { HOW_NEW.to_f64() } else { 0.0 }))
+            if !vm.inner_file(p, p.funs[f.fun.to_u64()].file) {
+                if shown == 0 {
+                    let k = vm.h.atoms.intern("%where")
+                    vm.h.put(e, k, .Num(f.fun.to_f64() * 4294967296.0 + p.pos[ip - 1].to_f64()), P_HIDDEN)
+                }
+                shown += 1
+            }
+        }
+        // What pumps the queue of jobs may be below the function it woke.
+        if f.gen != NONE { from = f.gen }
+        ip = f.ret
+    }
+    // Below the bottom call may be async functions waiting for it.
+    let hops = 0u32
+    let start = NONE
+    if from != NONE && vm.not_waited(from) { start = from } else if from != NONE { if vm.owes(from) is .Obj(q) { start = q } } else { start = vm.doing }
+    while start != NONE && shown < limit && hops < 50 {
+        hops += 1
+        let g = vm.waiter(start)
+        if g != NONE && vm.h.objs[g.to_u64()].kind is .Array {
+            let (name, i, all) = (vm.h.rest[g.to_u64()].elems[0], vm.h.rest[g.to_u64()].elems[1], vm.h.rest[g.to_u64()].elems[2])
+            for v in [name, i, Value.Undef, .Undef, .Num(HOW_ONE_OF.to_f64())] { list.push(v) }
+            shown += 1
+            start = if all is .Obj(q) { q } else { NONE }
+            continue
+        }
+        if g == NONE || vm.h.rest[g.to_u64()].elems.len() == 0 { break }
+        if vm.h.rest[g.to_u64()].elems[0] is .Obj(me) {
+            let fun = vm.h.objs[me.to_u64()].a
+            let at = vm.h.objs[g.to_u64()].a.to_u64()
+            if at == 0 { break }
+            let this = if vm.h.rest[g.to_u64()].elems.len() > 1 { vm.h.rest[g.to_u64()].elems[1] } else { Value.Undef }
+            if this is .Cell(c) { this = vm.h.cells[c.to_u64()] }
+            if this is .Hole | .Cell(_) { this = .Undef }
+            for v in [Value.Num(fun.to_f64()), .Num(p.pos[at - 1].to_f64()), .Obj(me), this, .Num(HOW_ASYNC.to_f64())] { list.push(v) }
+            shown += 1
+        }
+        start = if vm.owes(g) is .Obj(q) { q } else { NONE }
+    }
+    // The library's own calls count too, which only laying out tells apart.
+    list.push(.Num(limit.to_f64()))
+    let all = vm.array(move list)
+    let cell = vm.h.cell(all)
+    vm.h.put(e, A_STACK, .Cell(cell), P_HIDDEN)
+}
+
+/// Puts the calls inside WebAssembly between those that `set_stack` noted, in place of the functions that enter it.
+pub fn Vm.wasm_stack(mut vm: Vm, e: u32) needs { Host } {
+    let runs = vm.wasm.saved.len()
+    if runs == 0 { return }
+    let at = vm.h.find(e, A_STACK)
+    if at == NONE { return }
+    let l = if vm.h.slot(e.to_u64(), (at & 0xffffff).to_u64()) is .Cell(c) && vm.h.cells[c.to_u64()] is .Obj(l) { l.to_u64() } else { return }
+    let below: u64 = 0
+    for f in vm.frames { if f.fun == vm.wasm.fun { below += 1 } }
+    if below != runs { return }
+    let old = std.mem.take(mut vm.h.rest[l].elems)
+    let list: Vec<Value> = [old[0]]
+    let k: u64 = 1
+    while k + NOTE <= old.len() {
+        if old[k] == Value.Num(vm.wasm.fun.to_f64()) && old[k + 4] == Value.Num(0.0) && runs != 0 {
+            let (pc, csp) = if runs == vm.wasm.saved.len() { (Host.peek(vm.wasm.state, 8), Host.peek(vm.wasm.state + 24, 8)) } else { vm.wasm.saved[runs] }
+            runs -= 1
+            for (name, url, index, at) in vm.wasm_calls(pc, csp) {
+                for v in [vm.s("$url:wasm-function[$index]:0x${hex(at, 1)}"), vm.s(name), vm.s(url), Value.Num(at.to_f64()), .Num(HOW_WASM.to_f64())] { list.push(v) }
+            }
+        } else { for j in 0..NOTE { list.push(old[k + j]) } }
+        k += NOTE
+    }
+    while k < old.len() {
+        list.push(old[k])
+        k += 1
+    }
+    vm.h.touch(l)
+    vm.h.rest[l].elems = list
+}
+
+/// Files that no stack trace counts: the prelude, and what binds Node's library to the machine.
+pub fn Vm.inner_file(vm: Vm, p: Prog, file: u32) -> bool {
+    let _ = vm
+    file == 0 || p.files[file.to_u64()].path.starts_with("node:boot/")
+}
+
+/// The one name under which an object or what it inherits from holds a function.
+fn Vm.method_name(mut vm: Vm, this: Value, me: Value) -> u32 {
+    let o = if this is .Obj(o) { o } else { return NONE }
+    let f = if me is .Obj(f) { f } else { return NONE }
+    let found = NONE
+    for _ in 0..16 {
+        if vm.h.objs[o.to_u64()].kind is .Proxy { return NONE }
+        for (key, flags) in vm.h.keys(o) {
+            let at = vm.h.find(o, key)
+            if at == NONE { continue }
+            let v = vm.h.slot(o.to_u64(), (at & 0xffffff).to_u64())
+            let hit = v == Value.Obj(f)
+            if flags & P_ACCESSOR != 0 && v is .Obj(pair) { hit = vm.h.slot(pair.to_u64(), 0) == Value.Obj(f) || vm.h.slot(pair.to_u64(), 1) == Value.Obj(f) }
+            if hit {
+                if found != NONE && found != key { return NONE }
+                found = key
+            }
+        }
+        if found != NONE { return found }
+        o = vm.h.proto(o)
+        if o == NONE { break }
+    }
+    found
+}
+
+/// The heading for something that is no error itself: `Error.captureStackTrace({})`.
+fn Vm.plain_head(mut vm: Vm, mut p: Prog, e: u32, name: str, msg: str) -> str {
+    if name != "" && msg != "" { return "$name: $msg" }
+    if name != "" { return name.clone() }
+    if msg != "" { return "Error: $msg" }
+    if vm.quiet_get(.Obj(e), A_NAME) is .Undef { return "Error" }
+    let _ = p.files.len()
+    ""
+}
+
+/// The async function waiting for the outcome of a promise, itself or through one that follows it; or what `%oneOf` noted.
+/// What a pending promise does when it is kept, and the promise that follows, if that is all.
+fn Vm.only_reaction(vm: Vm, i: u64) -> Option<(Value, Value)> {
+    if vm.h.objs[i].flags & F_BARE != 0 { return if vm.h.objs[i].b & ONE_WAITS != 0 { .Some((vm.h.objs[i].near[0], vm.h.objs[i].near[2])) } else { .None } }
+    if vm.h.rest[i].elems.len() != 4 { .None } else { .Some((vm.h.rest[i].elems[1], vm.h.rest[i].elems[3])) }
+}
+
+fn Vm.waiter(mut vm: Vm, from: u32) -> u32 {
+    let at = from.to_u64()
+    for _ in 0..50 {
+        if !(vm.h.objs[at].kind is .Promise) || vm.h.objs[at].a != 0 { return NONE }
+        let (on, after) = vm.only_reaction(at) ?? return NONE
+        if on is .Obj(w) && vm.h.objs[w.to_u64()].kind is .Gen { return w }
+        if on is .Num(_) && after is .Obj(s) && vm.h.objs[s.to_u64()].kind is .Array {
+            // See `Vm.joined`.
+            let l = vm.h.rest[s.to_u64()].elems.clone()
+            if l[4] is .Num(n) && n == 2.0 {
+                at = if l[3] is .Obj(q) { q.to_u64() } else { return NONE }
+                continue
+            }
+            return if vm.array([l[0], on, l[3]]) is .Obj(row) { row } else { NONE }
+        }
+        // The function that settles another promise: on to that one.
+        if on is .Obj(w) && vm.h.objs[w.to_u64()].kind is .Func && (vm.h.objs[w.to_u64()].a == vm.resolver_funs[0] || vm.h.objs[w.to_u64()].a == vm.resolver_funs[1]) {
+            let next = NONE
+            for v in vm.h.rest[w.to_u64()].elems { if v is .Cell(c) && vm.h.cells[c.to_u64()] is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Promise { next = q } else if v is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Promise { next = q } }
+            if next == NONE { return NONE }
+            at = next.to_u64()
+            continue
+        }
+        if on is .Obj(w) && vm.one_of != NONE {
+            let slot = vm.h.find(w, vm.one_of)
+            if slot != NONE && vm.h.slot(w.to_u64(), (slot & 0xffffff).to_u64()) is .Obj(row) { return row }
+        }
+        at = if after is .Obj(q) { q.to_u64() } else { return NONE }
+    }
+    NONE
+}
+
+fn Vm.type_name(mut vm: Vm, mut p: Prog, v: Value) -> str {
+    match v {
+        .Undef | .Null | .Hole | .Cell(_) | .Later(_) => ""
+        .Obj(o) => {
+            if vm.h.objs[o.to_u64()].kind is .Global { return "" }
+            if vm.h.objs[o.to_u64()].kind is .Func | .Native | .Bound { return "Function" }
+            if vm.h.objs[o.to_u64()].kind is .Proxy { return "Proxy" }
+            let made = vm.h.atoms.intern("%made by")
+            let c = vm.quiet_get(v, made)
+            if c is .Undef { c = vm.quiet_get(v, A_CONSTRUCTOR) }
+            if c is .Obj(k) {
+                vm.ripen(mut p, k)
+                let n = vm.quiet_text(c, A_NAME)
+                if n != "" && n != "Object" { return n }
+            }
+            let t = vm.quiet_text(v, SYM_TO_STRING_TAG)
+            if t != "" { t } else { "Object" }
+        }
+        .Str(_) => "String"
+        .Num(_) => "Number"
+        .Bool(_) => "Boolean"
+        .Sym(_) => "Symbol"
+        .Big(_) => "BigInt"
+    }
+}
+
+/// `file:line:col` of a position in a function's file.
+fn Vm.spot(mut vm: Vm, mut p: Prog, file: u64, pos: u32) -> (u32, u32) {
+    let (line, col) = vm.place(mut p, file, pos)
+    // The offsets may be negative.
+    (std.u32.wrapping_add(line, p.files[file].line), if line == 1 { std.u32.wrapping_add(col, p.files[file].col) } else { col })
+}
+
+/// The noted calls as a hook gets them: name, type of `this`, file, line, column, flags, `this`, function.
+fn Vm.site_list(mut vm: Vm, mut p: Prog, cell: u32) -> Value {
+    let keep = vm.hooks.stack
+    let mark = vm.pins.len()
+    vm.pins.push(vm.h.cells[cell.to_u64()])
+    let (_, sites) = vm.lay_out(mut p, cell, true)
+    vm.pins.truncate(mark)
+    vm.hooks.stack = keep
+    vm.array(sites)
+}
+
+/// Turns the notes in a cell into text, or into what an embedder's hook makes of them.
+fn Vm.tell_stack(mut vm: Vm, mut p: Prog, o: u32, cell: u32) -> Value needs { Host } fails { Thrown } {
+    let hooked = vm.hooks.stack is .Obj(_)
+    let mark = vm.pins.len()
+    let kept = vm.h.cells[cell.to_u64()]
+    vm.pins.push(kept)
+    let head = if kept is .Obj(l) { vm.h.rest[l.to_u64()].elems[0] } else { return .Undef }
+    let (s, sites) = vm.lay_out(mut p, cell, hooked)
+    let v = vm.s(s)
+    vm.h.put(o, A_STACK, v, P_HIDDEN)
+    if hooked {
+        let list = vm.array(move sites)
+        vm.pins.push(list)
+        let hook = vm.hooks.stack
+        let r = try vm.call(mut p, hook, .Undef, [.Obj(o), head, list])
+        vm.pins.truncate(mark)
+        // What failed is tried again the next time.
+        v = try { r? } catch { Thrown { .. } => { vm.h.put(o, A_STACK, .Cell(cell), P_HIDDEN); fail Thrown {} } }
+        vm.h.put(o, A_STACK, v, P_HIDDEN)
+    }
+    vm.pins.truncate(mark)
+    v
+}
+
+fn Vm.lay_out(mut vm: Vm, mut p: Prog, cell: u32, hooked: bool) -> (str, Vec<Value>) {
+    let notes = if vm.h.cells[cell.to_u64()] is .Obj(l) { vm.h.rest[l.to_u64()].elems.clone() } else { return ("", []) }
+    let s = if notes[0] is .Str(h) { vm.h.text(h) } else { "" }
+    let sites: Vec<Value> = []
+    let k: u64 = 1
+    let inner = ""
+    let most = if (notes.len() - 1) % NOTE == 1 && notes[notes.len() - 1] is .Num(x) { x.to_u64() } else { ALL_CALLS }
+    let told: u64 = 0
+    while k + NOTE <= notes.len() && told < most {
+        if notes[k + 4] == Value.Num(HOW_WASM.to_f64()) {
+            if hooked { sites.push(vm.array([notes[k + 1], .Undef, notes[k + 2], .Num(1.0), .Num((if notes[k + 3] is .Num(x) { x } else { 0.0 }) + 1.0), .Num(32.0), .Undef, .Undef, notes[k]])) } else {
+                let (place, name) = (if notes[k] is .Str(t) { vm.h.text(t) } else { "" }, if notes[k + 1] is .Str(t) { vm.h.text(t) } else { "" })
+                s.push(if name == "" { "\n    at $place" } else { "\n    at $name ($place)" })
+            }
+            inner = ""
+            told += 1
+            k += NOTE
+            continue
+        }
+        if notes[k + 4] == Value.Num(HOW_ONE_OF.to_f64()) {
+            if hooked { sites.push(vm.array([notes[k], .Undef, .Undef, .Num(0.0), .Num(0.0), .Num(26.0), .Undef, .Undef, notes[k + 1]])) } else {
+                let (name, i) = (if notes[k] is .Str(t) { vm.h.text(t) } else { "" }, if notes[k + 1] is .Num(x) { x.to_u64() } else { 0 })
+                s.push("\n    at async $name (index $i)")
+            }
+            told += 1
+            k += NOTE
+            continue
+        }
+        let fun = if notes[k] is .Num(x) { x.to_u64() } else { 0 }
+        let pos = if notes[k + 1] is .Num(x) { x.to_u32() } else { 0 }
+        let (me, this) = (notes[k + 2], notes[k + 3])
+        let how = if notes[k + 4] is .Num(x) { x.to_u32() } else { 0 }
+        k += NOTE
+        let file = p.funs[fun].file.to_u64()
+        let name = vm.h.atoms.names[p.funs[fun].name.to_u64()].clone()
+        if me is .Obj(f) && p.funs[fun].flags & FN_METHOD == 0 && !(vm.main == 0) {
+            let own = vm.quiet_text(me, A_NAME)
+            if own != "" { name = own }
+            let _ = f
+        } else if p.funs[fun].flags & FN_METHOD != 0 {
+            let own = vm.quiet_text(me, A_NAME)
+            if own.starts_with("get ") || own.starts_with("set ") || own.starts_with("[") { name = own } else if name == "" { name = own } else if name.starts_with("Symbol(") { name = "" }
+        }
+        if name == "" && p.guesses.lookup(fun.to_u32()) is .Some(g) { name = vm.h.atoms.names[g.to_u64()].clone() }
+        let kind = vm.type_name(mut p, this)
+        if vm.main != 0 && p.files[file].path == "vein:prelude" {
+            // The library's own calls show as one built-in function.
+            // Calls made for someone else leave no trace.
+            if inner == "Promise.then" && (name == "catch" || name == "finally") { if hooked { sites.push(vm.array([vm.s(inner), .Undef, .Undef, .Num(0.0), .Num(0.0), .Num(8.0), .Undef, .Undef])) } else { s.push("\n    at $inner (<anonymous>)") }; told += 1 }
+            if name == "apply" || name == "construct" || name == "eval" || name == "%code" { continue }
+            inner = if name == "" { "" } else if how & HOW_NEW != 0 { "new $name" } else if kind != "" { "$kind.$name" } else { name }
+            continue
+        }
+        if inner != "" {
+            if hooked { sites.push(vm.array([vm.s(inner), .Undef, .Undef, .Num(0.0), .Num(0.0), .Num(8.0), .Undef, .Undef])) } else { s.push("\n    at $inner (<anonymous>)") }
+            inner = ""
+            told += 1
+            if told == most { break }
+        }
+        if p.files[file].path.starts_with("node:boot/") { continue }
+        told += 1
+        let alias = if kind != "" && how & HOW_NEW == 0 { vm.method_name(this, me) } else { NONE }
+        let method = if alias != NONE { vm.name_of(alias) } else { "" }
+        if alias != NONE && vm.h.atoms.kinds[alias.to_u64()] is .Symbol || method.starts_with("#") || method != "" && method.byte(0) >= '0' && method.byte(0) <= '9' { method = "" }
+        let (line, col) = vm.spot(mut p, file, pos)
+        let shown = p.files[file].shown.clone()
+        let made = p.files[file].path.starts_with("eval at ")
+        if made && fun == p.files[file].fun.to_u64() { kind = "" }
+        if made && (name == "" || name == "anonymous") { name = "eval" }
+        if hooked {
+            let class = ""
+            if kind == "Function" && this is .Obj(c) && vm.h.objs[c.to_u64()].kind is .Func && p.funs[vm.h.objs[c.to_u64()].a.to_u64()].flags & FN_CLASS != 0 { class = vm.quiet_text(this, A_NAME) }
+            let flags = how | (if p.funs[fun].flags & FN_SLOPPY != 0 { 4u32 } else { 0 })
+            sites.push(vm.array([vm.s(name), vm.s(kind), vm.s(shown), .Num(line.to_f64()), .Num(col.to_f64()), .Num(flags.to_f64()), this, me, vm.s(method), vm.s(class), .Num(fun.to_f64() * 4294967296.0 + pos.to_f64()), if made { vm.s(p.files[file].path) } else { .Undef }]))
+            if p.funs[fun].flags & FN_GEN != 0 && p.funs[fun].flags & FN_ASYNC == 0 { sites.push(vm.array([vm.s("$name.next"), .Undef, .Undef, .Num(0.0), .Num(0.0), .Num(8.0), .Undef, .Undef])) }
+            continue
+        }
+        if name.starts_with("get ") || name.starts_with("set ") { kind = "" }
+        if name.contains(".") && kind != "" && !typed(name, kind) { kind = "?" }
+        // A class shows by its name, other functions as such.
+        if kind == "Function" && this is .Obj(c) && vm.h.objs[c.to_u64()].kind is .Func && p.funs[vm.h.objs[c.to_u64()].a.to_u64()].flags & FN_CLASS != 0 {
+            let own = vm.quiet_text(this, A_NAME)
+            if own != "" { kind = own }
+        }
+        let what = if how & HOW_NEW != 0 { "new ${if name == "" { "<anonymous>" } else { name }}" } else if kind != "" && !name.starts_with("[") && !name.starts_with("#") && !name.starts_with("<") { method_text(kind, name, method) } else { name }
+        if how & HOW_ASYNC != 0 { what = if what == "" { "async" } else { "async $what" } }
+        let place = "${if shown == "" { "<anonymous>" } else { shown }}:$line:$col"
+        s.push(if what == "" { "\n    at $place" } else if what == "async" { "\n    at async $place" } else { "\n    at $what ($place)" })
+        if p.funs[fun].flags & FN_GEN != 0 && p.funs[fun].flags & FN_ASYNC == 0 { s.push("\n    at $name.next (<anonymous>)") }
+    }
+    (s, sites)
+}
+
+/// Whether a function's name already begins with the name of its type.
+fn typed(name: str, kind: str) -> bool { name.starts_with(kind) && (name.len() == kind.len() || name.byte(kind.len()) == '.') }
+
+fn method_text(kind: str, name: str, method: str) -> str {
+    if name == "" { return "$kind.${if method == "" { "<anonymous>" } else { method }}" }
+    let lead = if kind == "?" || typed(name, kind) { name.clone() } else { "$kind.$name" }
+    if method == "" || name == method || name.ends_with(".$method") || name.ends_with(" $method") { lead } else { "$lead [as $method]" }
+}
+
+/// What `import()` in code made from a string hands to its hook: the same as where the string is run.
+pub fn Vm.eval_host(vm: Vm, p: Prog) -> (Value, str) {
+    let i = vm.frames.len()
+    while i != 0 {
+        i -= 1
+        let file = p.funs[vm.frames[i].fun.to_u64()].file
+        if !vm.inner_file(p, file) {
+            let from = p.files[file.to_u64()]
+            return (vm.modules[file.to_u64()].host, if from.caller == "" { from.shown.clone() } else { from.caller.clone() })
+        }
+    }
+    (.Undef, "")
+}
+
+/// What code from a string is called: where the call that made it stands.
+fn Vm.eval_place(mut vm: Vm, mut p: Prog) -> str {
+    let i = vm.frames.len()
+    let ip = vm.ip
+    while i != 0 {
+        i -= 1
+        let (fun, me) = (vm.frames[i].fun.to_u64(), vm.frames[i].me)
+        let file = p.funs[fun].file
+        if ip != 0 && !vm.inner_file(p, file) {
+            let name = vm.h.atoms.names[p.funs[fun].name.to_u64()].clone()
+            if name == "" && me != NONE { name = vm.quiet_text(.Obj(me), A_NAME) }
+            let (line, col) = vm.spot(mut p, file.to_u64(), p.pos[ip - 1])
+            return "eval at ${if name == "" { "<anonymous>" } else { name }} (${p.files[file.to_u64()].shown}:$line:$col), <anonymous>"
+        }
+        ip = vm.frames[i].ret
+    }
+    "<anonymous>"
+}
