@@ -960,11 +960,11 @@ fn Vm.key_said(mut vm: Vm, mut p: Prog, k: Value) -> str needs { Host } {
 pub fn Vm.inner_iter(mut vm: Vm, mut p: Prog, v: Value) -> Option<It> needs { Host } fails { Thrown } {
     let o = if v is .Obj(o) { o.to_u64() } else { return .None }
     if !(vm.h.objs[o].kind is .Map | .Set | .MapIter) || vm.frames.len() == 0 || !vm.inner_file(p, p.funs[vm.frames[vm.frames.len() - 1].fun.to_u64()].file) { return .None }
-    if vm.h.objs[o].kind is .MapIter { return .Some(It { o: v, next: vm.helper(mut p, "mapNext") }) }
+    if vm.h.objs[o].kind is .MapIter { return .Some(It { o: v, next: vm.helper(mut p, if vm.iterates(o.to_u32()) == "Map" { "mapNext" } else { "setNext" }) }) }
     let f = vm.helper(mut p, if vm.h.objs[o].kind is .Map { "mapEntries" } else { "setValues" })
     if f is .Undef { return .None }
     let made = vm.call(mut p, f, v, [])?
-    .Some(It { o: made, next: vm.helper(mut p, "mapNext") })
+    .Some(It { o: made, next: vm.helper(mut p, if vm.h.objs[o].kind is .Map { "mapNext" } else { "setNext" }) })
 }
 
 fn Vm.iter_slow(mut vm: Vm, mut p: Prog, v: Value) -> It needs { Host } fails { Thrown } {
@@ -1028,7 +1028,8 @@ fn Vm.for_in(mut vm: Vm, mut p: Prog, v: Value) -> Value needs { Host } fails { 
         }
         at = vm.proto_step(mut p, at)?
     }
-    if simple {
+    // A list made in another context would keep all of that alive.
+    if simple && vm.realm == 0 {
         // The loop only reads its list, and no program sees it: the next loop over such an object may have the same one.
         while vm.walks.len() < 64 { vm.walks.push(Walk { shape: NONE, epoch: 0, keys: .Undef, kept: false }) }
         let keys = vm.array(move out)

@@ -192,7 +192,7 @@ fn Vm.waiter(mut vm: Vm, from: u32) -> u32 {
             return if vm.array([l[0], on, l[3]]) is .Obj(row) { row } else { NONE }
         }
         // The function that settles another promise: on to that one.
-        if on is .Obj(w) && vm.h.objs[w.to_u64()].kind is .Func && (vm.h.objs[w.to_u64()].a == vm.resolver_funs[0] || vm.h.objs[w.to_u64()].a == vm.resolver_funs[1]) {
+        if on is .Obj(w) && vm.h.objs[w.to_u64()].kind is .Func && (vm.h.objs[w.to_u64()].a == vm.resolver_funs[0] || vm.h.objs[w.to_u64()].a == vm.resolver_funs[1] || vm.h.objs[w.to_u64()].a == vm.resolver_funs[2]) {
             let next = NONE
             for v in vm.h.rest[w.to_u64()].elems { if v is .Cell(c) && vm.h.cells[c.to_u64()] is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Promise { next = q } else if v is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Promise { next = q } }
             if next == NONE { return NONE }

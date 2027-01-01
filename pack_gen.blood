@@ -183,7 +183,7 @@ fn put_machine(mut o: Vec<u8>, vm: Vm, p: Prog) {
     put_Vec_str_str_u64(mut o, vm.syms)
     put_u32(mut o, vm.len_fun)
     put_u32(mut o, vm.one_of)
-    put_u32_2(mut o, vm.resolver_funs)
+    put_u32_3(mut o, vm.resolver_funs)
     put_bool(mut o, vm.strict)
     put_Prog(mut o, p)
 }
@@ -301,7 +301,7 @@ fn take_machine(mut r: Packed, mut vm: Vm) -> Prog {
     vm.syms = take_Vec_str_str_u64(mut r)
     vm.len_fun = take_u32(mut r)
     vm.one_of = take_u32(mut r)
-    vm.resolver_funs = take_u32_2(mut r)
+    vm.resolver_funs = take_u32_3(mut r)
     vm.strict = take_bool(mut r)
     take_Prog(mut r)
 }
@@ -1243,8 +1243,8 @@ fn take_Mark(mut r: Packed) -> Mark {
     Mark { x }
 }
 
-fn put_u32_2(mut o: Vec<u8>, x: [u32; 2]) { for i in 0..2 { put_u32(mut o, x[i]) } }
-fn take_u32_2(mut r: Packed) -> [u32; 2] { [take_u32(mut r), take_u32(mut r)] }
+fn put_u32_3(mut o: Vec<u8>, x: [u32; 3]) { for i in 0..3 { put_u32(mut o, x[i]) } }
+fn take_u32_3(mut r: Packed) -> [u32; 3] { [take_u32(mut r), take_u32(mut r), take_u32(mut r)] }
 
 fn put_Vec_str_str_u64(mut o: Vec<u8>, x: Vec<(str, str, u64)>) {
     put_u64(mut o, x.len())

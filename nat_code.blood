@@ -823,7 +823,7 @@ fn n_X_oneOf(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { 
 
 /// `%resolver(function)`: this is one of those that settle a promise from outside.
 fn n_X_resolver(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
-    if vm.arg(a, 0) is .Obj(f) { vm.resolver_funs = [vm.resolver_funs[1], vm.h.objs[f.to_u64()].a] }
+    if vm.arg(a, 0) is .Obj(f) { vm.resolver_funs = [vm.resolver_funs[1], vm.resolver_funs[2], vm.h.objs[f.to_u64()].a] }
     if vm.arg(a, 1) is .Obj(c) && vm.realm == 0 { vm.note_promise(c) }
     .Undef
 }

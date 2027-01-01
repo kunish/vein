@@ -366,4 +366,4 @@ tag(global.SharedArrayBuffer.prototype, "SharedArrayBuffer")
   tag(A, "Atomics"); hidden(global, "Atomics", A)
 }
 // What the runtime's own code goes through maps and sets with.
-%%ownMapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size")!.get; %%ownSetSize = Object.getOwnPropertyDescriptor(Set.prototype, "size")!.get; %%mapEntries = Map.prototype.entries; %%setValues = Set.prototype.values; %%mapNext = Object.getPrototypeOf(new Map().entries()).next
+%%ownMapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size")!.get; %%ownSetSize = Object.getOwnPropertyDescriptor(Set.prototype, "size")!.get; %%mapEntries = Map.prototype.entries; %%setValues = Set.prototype.values; %%mapNext = Object.getPrototypeOf(new Map().entries()).next; %%setNext = Object.getPrototypeOf(new Set().values()).next

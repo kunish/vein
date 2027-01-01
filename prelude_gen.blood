@@ -973,7 +973,7 @@ const capability = (C: any) => {
   },
 })
 %%afterwards = (r: any, v: any, bad: boolean) => Promise.resolve(r).then(bad ? () => { throw v } : () => v)
-%%resolver(%%resolvers()[0]); %%resolver(yesOf(undefined), Promise)
+%%resolver(%%resolvers()[0]); %%resolver(yesOf(undefined), Promise); new Promise((yes: any) => { %%resolver(yes) })
 // `how` says what the machine is to do with promises nobody changed, see `Vm.joined`; the others go through functions.
 let plainResolve: any
 const allBroken = (l: any[]) => new AggregateError(l, "All promises were rejected")
@@ -1419,7 +1419,7 @@ tag(global.SharedArrayBuffer.prototype, "SharedArrayBuffer")
   tag(A, "Atomics"); hidden(global, "Atomics", A)
 }
 // What the runtime's own code goes through maps and sets with.
-%%ownMapSize = $Object.getOwnPropertyDescriptor(Map.prototype, "size")!.get; %%ownSetSize = $Object.getOwnPropertyDescriptor(Set.prototype, "size")!.get; %%mapEntries = Map.prototype.entries; %%setValues = Set.prototype.values; %%mapNext = $Object.getPrototypeOf(new Map().entries()).next
+%%ownMapSize = $Object.getOwnPropertyDescriptor(Map.prototype, "size")!.get; %%ownSetSize = $Object.getOwnPropertyDescriptor(Set.prototype, "size")!.get; %%mapEntries = Map.prototype.entries; %%setValues = Set.prototype.values; %%mapNext = $Object.getPrototypeOf(new Map().entries()).next; %%setNext = $Object.getPrototypeOf(new Set().values()).next
 // WebAssembly, over what `nat_wasm` does. Everything it makes is known there by a number, kept in `at`.
 {
 // All realms share the key it is found under.
@@ -2275,7 +2275,7 @@ $Object.defineProperty(global, "crypto", { value: { randomUUID() { const b = ran
 "###
 
 /// Where the part that Node's own library replaces begins.
-const CORE_LEN: u64 = 152305
+const CORE_LEN: u64 = 152414
 
 /// The source of a `node:` module.
 pub fn node_module(path: str) -> Option<str> {

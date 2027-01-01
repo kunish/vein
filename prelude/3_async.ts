@@ -42,7 +42,7 @@ const capability = (C: any) => {
   },
 })
 %%afterwards = (r: any, v: any, bad: boolean) => Promise.resolve(r).then(bad ? () => { throw v } : () => v)
-%%resolver(%%resolvers()[0]); %%resolver(yesOf(U), Promise)
+%%resolver(%%resolvers()[0]); %%resolver(yesOf(U), Promise); new Promise((yes: any) => { %%resolver(yes) })
 // `how` says what the machine is to do with promises nobody changed, see `Vm.joined`; the others go through functions.
 let plainResolve: any
 const allBroken = (l: any[]) => new AggregateError(l, "All promises were rejected")
