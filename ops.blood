@@ -961,7 +961,8 @@ fn Vm.plan_join(mut vm: Vm, s: u32, t: u32, skip: [u32], sets: bool, up: u32) ->
             r.to_slot.push((has & 0xffff).to_u16())
             continue
         }
-        if vm.h.shapes[end.to_u64()].count >= 64 || vm.h.shapes[end.to_u64()].next.len() >= 250 { return r }
+        let many: u64 = if vm.h.shapes[end.to_u64()].count == 0 { 4096 } else { 256 }
+        if vm.h.shapes[end.to_u64()].count >= 64 || vm.h.shapes[end.to_u64()].next.len() >= many { return r }
         r.to_slot.push(vm.h.shapes[end.to_u64()].count.to_u16())
         end = vm.h.shape_after(end, k, P_ALL, true)
         if vm.h.shapes[end.to_u64()].dict { return r }

@@ -3015,6 +3015,41 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.slot()
             j.take(a, RDI, 0)
         }
+        .CopyProps if j.looks[(ip - j.start).to_u64()].shape != NONE && j.looks[(ip - j.start).to_u64()].slot.to_u64() <= INNER => {
+            // All of a plain object into one that has nothing yet.
+            let k = j.looks[(ip - j.start).to_u64()]
+            j.need(b, V_OBJ)
+            j.need(a, V_OBJ)
+            j.object(R8, b)
+            j.object(RSI, a)
+            for (o, shape) in [(R8, k.shape), (RSI, k.to)] {
+                j.s.is32(o, l.shape, shape)
+                j.out_if(CC_NE)
+                j.s.is8(o, l.kind, 1)
+                j.out_if(CC_NE)
+            }
+            j.s.rm(0, false, 0xf6, 0, RSI, l.flags)
+            j.s.b(F_NO_ADD.to_u32())
+            j.out_if(CC_NE)
+            j.young(b)
+            for n in 0..std.num.min(k.slot, NEAR.to_u32()) {
+                j.s.rm(0, false, 0x0f10, 0, R8, l.near + n * 16)
+                j.s.rm(0, false, 0x0f11, 0, RSI, l.near + n * 16)
+            }
+            if k.slot.to_u64() > NEAR {
+                j.to_mid(RSI, 0)
+                j.s.load(RDX, RBX, APART)
+                j.s.rr(0, true, 0x03, R8, RDX)
+                for n in 0..k.slot - NEAR.to_u32() {
+                    j.s.rm(0, false, 0x0f10, 0, R8, n * 16)
+                    j.s.rm(0, false, 0x0f11, 0, RDI, n * 16)
+                }
+            }
+            j.s.put8(RSI, l.count, k.slot)
+            j.s.put32(RSI, l.shape, k.shape)
+            j.s.put32(RSI, l.oa, k.grown)
+            j.owe(k.slot * 16)
+        }
         .Object => {
             j.next_free(0)
             j.make(P_OBJECT.to_u32(), 1)

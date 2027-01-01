@@ -2370,7 +2370,7 @@ fn Vm.look_at(mut vm: Vm, op: Op, k: Cache, plain: bool, ip: u32) -> Found {
             // A plain object with nothing but ordinary properties, into a new one: `to` is the layout that begins with.
             let root = vm.h.roots[vm.protos[P_OBJECT].to_u64()]
             let n = vm.h.shapes[s].count
-            if vm.home != 0.0 || root == NONE || vm.h.shapes[s].dict || vm.h.shapes[s].proto != vm.protos[P_OBJECT] || n.to_u64() > NEAR || n == 0 { return none }
+            if vm.home != 0.0 || root == NONE || vm.h.shapes[s].dict || vm.h.shapes[s].proto != vm.protos[P_OBJECT] || n > 20 || n == 0 { return none }
             vm.h.pinned.push(k.shape)
             vm.h.pinned.push(root)
             Found { shape: k.shape, to: root, slot: n, holder: NONE, family: 0, grown: vm.h.shapes[s].family, sure: false, asked: false }
