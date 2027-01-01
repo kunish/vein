@@ -1031,6 +1031,67 @@ fn Comper.put_step(mut j: Comper, b: Best, mut w: Scribe, n: u32) {
             j.s.rx(0, false, 0x8b, to, RDX, r, 2, 0)
             j.keep_from(b, n, to)
         }
+        .TypeOf => {
+            let done: Vec<u32> = []
+            let r = RDX
+            if held(b.is(x.a).t) == H_ANY {
+                let v = j.float_of(b, x.a, 1)
+                j.s.rr(0x66, false, 0x0f7e, v, RAX)
+                j.s.rr(0, false, 0x0fb6, RAX, RAX)
+                for (t, k) in [(V_STR, 3u64), (V_NUM, 2), (V_UNDEF, 0), (V_BOOL, 1), (V_NULL, 4)] {
+                    j.s.set(RDX, j.kinds[k])
+                    j.s.imm(false, 7, RAX, t)
+                    done.push(j.s.jcc(CC_E))
+                }
+                j.s.imm(false, 7, RAX, V_OBJ)
+                j.quit(mut w, CC_NE, x.x)
+                j.s.rr(0, false, 0x0f12, 0, v)
+                j.s.rr(0x66, false, 0x0f7e, 0, RAX)
+            } else { j.copy_of(b, x.a, RAX) }
+            j.s.object_of(RAX, RAX)
+            for k in [K_FUNC, K_NATIVE, K_BOUND] {
+                j.s.set(RDX, j.kinds[5])
+                j.s.is8(RAX, l.kind, k)
+                done.push(j.s.jcc(CC_E))
+            }
+            j.s.is8(RAX, l.kind, K_PROXY)
+            j.quit(mut w, CC_E, x.x)
+            // One kind of object says it is not there.
+            j.s.rm(0, false, 0xf6, 0, RAX, l.flags)
+            j.s.b(F_CTOR.to_u32())
+            j.quit(mut w, CC_NE, x.x)
+            j.s.set(RDX, j.kinds[4])
+            j.land_all(done)
+            j.keep_from(b, n, r)
+        }
+        .SameText => {
+            let (yes, no): (Vec<u32>, Vec<u32>) = ([], [])
+            if held(b.is(x.a).t) == H_ANY {
+                let v = j.float_of(b, x.a, 1)
+                j.s.rr(0x66, false, 0x0f7e, v, RAX)
+                j.s.b(0x3c)
+                j.s.b(V_STR)
+                no.push(j.s.jcc(CC_NE))
+                j.s.rr(0, false, 0x0f12, 0, v)
+                j.s.rr(0x66, false, 0x0f7e, 0, RAX)
+            } else { j.copy_of(b, x.a, RAX) }
+            j.alu(b, 0x3b, 7, RAX, x.b)
+            yes.push(j.s.jcc(CC_E))
+            j.copy_of(b, x.b, RDX)
+            for r in [RCX, RSI, RDI] { j.s.b(0x50 | r) }
+            j.s.rr(0, false, 0x8b, RCX, RDX)
+            j.stub(SAME_TEXT)
+            for r in [RDI, RSI, RCX] { j.s.b(0x58 | r) }
+            j.quit(mut w, CC_B, x.x)
+            no.push(j.s.jcc(CC_NE))
+            j.land_all(yes)
+            j.s.set(RAX, 1)
+            let over = j.s.jmp()
+            j.land_all(no)
+            j.s.set(RAX, 0)
+            j.s.land(over)
+            j.keep_from(b, n, RAX)
+        }
         .Test => {
             let (cc, yes, no) = j.question(b, mut w, b.quests[x.imm])
             if cc != NONE {

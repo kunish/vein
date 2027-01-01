@@ -2476,8 +2476,9 @@ fn Vm.keep_number(mut vm: Vm, o: u32) {
     vm.h.objs[o.to_u64()].flags |= F_KEPT
 }
 
-/// The instructions of a function with those of small ones it calls in between, see `Within`.
-struct Unfolded { code: Vec<Ins>, reals: Vec<u32>, ctx: Vec<u32>, within: Vec<Within>, begins: Vec<u32>, place: Vec<u32>, calls: Vec<u32>, regs: u32, inner: bool, arms: Map<u32, Cache> }
+/// The instructions of a function with those of small ones it calls in between, see `Within`. `rare` are calls for what something else is
+/// asked about first.
+struct Unfolded { code: Vec<Ins>, reals: Vec<u32>, ctx: Vec<u32>, within: Vec<Within>, begins: Vec<u32>, place: Vec<u32>, calls: Vec<u32>, regs: u32, inner: bool, arms: Map<u32, Cache>, rare: Vec<u32> }
 
 /// What machine code does with a private name is what it does with any other; the rest is seen to where it is left.
 fn usual(i: Ins) -> Ins {
@@ -2506,15 +2507,17 @@ const REACH: u32 = 10
 
 /// The most instructions a function may have to be put in, and all of them together.
 const SMALL_FUN: u32 = 48
+/// One that is given a function, and most likely calls that.
+const LARGER_FUN: u32 = 110
 const SMALL_FUNS: u64 = 900
 
 /// The object a method stands in, if that is known of a function, or NONE.
 fn Vm.home_of(vm: Vm, one: u32) -> u32 { if one == NONE { NONE } else { vm.h.objs[one.to_u64()].b } }
 
 /// Whether the instructions of a function can stand in another one; `homed` says that it is known where it stands itself.
-fn can_stand(p: Prog, fun: u32, args: u32, made: bool, homed: bool, loops: bool) -> bool {
+fn can_stand(p: Prog, fun: u32, args: u32, made: bool, homed: bool, loops: bool, most: u32) -> bool {
     let f = fun.to_u64()
-    if p.funs[f].flags & (FN_ASYNC | FN_GEN | FN_DERIVED | if made { 0 } else { FN_CLASS }) != 0 || p.funs[f].len > SMALL_FUN || p.funs[f].params > 8 || args > 12 || p.funs[f].handlers.len() != 0 { return false }
+    if p.funs[f].flags & (FN_ASYNC | FN_GEN | FN_DERIVED | if made { 0 } else { FN_CLASS }) != 0 || p.funs[f].len > most || p.funs[f].params > 8 || args > 12 || p.funs[f].handlers.len() != 0 { return false }
     let start = p.funs[f].start
     for k in 0..p.funs[f].len {
         let i = p.code[(start + k).to_u64()]
@@ -2532,7 +2535,7 @@ fn moved(i: Ins, by: u32) -> Option<Ins> {
     match i.op {
         .Jmp | .Nop | .Ask => {}
         .IterRes | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Big | .NewCell | .FreshCell | .GetUp | .CheckHole | .Closure | .Rest | .Keep | .Drop | .Gift | .GetGlobal | .Object | .Array | .Make | .Throw | .SelfThis => a += by
-        .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .Mov | .GetCell | .SetCell | .InitCell | .Lend | .Take | .Leave | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .Plus | .BitNot | .Typeof | .ToNumeric | .Inc | .Dec | .Get | .GetSuper | .GetLen | .Push | .Call | .CallArr | .New => {
+        .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .Mov | .GetCell | .SetCell | .InitCell | .Lend | .Take | .Leave | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .Plus | .BitNot | .Typeof | .ToStr | .ToNumeric | .Inc | .Dec | .Get | .GetSuper | .GetLen | .Push | .Call | .CallArr | .New => {
             a += by
             b += by
         }
@@ -2586,7 +2589,14 @@ fn Vm.unfold_call(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, i: Ins, ip: u32,
     let o = if one != NONE { one } else if made { vm.maker_at(p, ip) } else { vm.callee_at(p, start, ip, u.within[w.to_u64()].ups) }
     if made && o == NONE { return }
     let g: u32 = 0
-    if o != NONE {
+    // What the function is that is given to this one, or to the one that does this call, says more than what was called here before: others
+    // may give another one.
+    let told = if !u.inner || made || one != NONE || vm.ic[ip.to_u64() + 1].shape == NONE { (NONE, NONE) } else { vm.giver_of(p, u, here, off + i.b) }
+    if told.0 != NONE && (told.1 != NONE || o == NONE || vm.h.objs[o.to_u64()].a != told.0) { o = told.1 }
+    if told.0 != NONE && o == NONE {
+        g = told.0
+        u.calls[here] = NONE
+    } else if o != NONE {
         vm.keep_number(o)
         if !made { u.calls[here] = o }
         g = vm.h.objs[o.to_u64()].a
@@ -2596,7 +2606,7 @@ fn Vm.unfold_call(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, i: Ins, ip: u32,
         if n < IC_CALL || n >= IC_ODD || n - IC_CALL >= p.funs.len().to_u32() { return }
         g = n - IC_CALL
     }
-    if deep >= 6 || u.code.len() > SMALL_FUNS + p.funs[u.within[0].fun.to_u64()].len.to_u64() || !can_stand(p, g, args, made, vm.home_of(o) != NONE, u.inner) { return }
+    if deep >= 6 || u.code.len() > SMALL_FUNS + p.funs[u.within[0].fun.to_u64()].len.to_u64() || !can_stand(p, g, args, made, vm.home_of(o) != NONE, u.inner, if u.inner && vm.gives_fun(p, u, here, off + i.b + 2, args) { LARGER_FUN } else { SMALL_FUN }) { return }
     let again = false
     let x = w.to_u64()
     loop {
@@ -2607,12 +2617,92 @@ fn Vm.unfold_call(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, i: Ins, ip: u32,
     let much = off + i.b + 1 + std.num.max(p.funs[g.to_u64()].regs, args + 2)
     if again || much > 4000 { return }
     let n = u.within.len().to_u32()
+    let (size, was) = (u.code.len(), u.code[here].c)
     u.begins[here] = n
     u.code[here].c = args
     u.regs = std.num.max(u.regs, much)
     u.within.push(Within { up: w, deep: deep + 1, off: off + i.b + 1, fun: g, me: o, ups: if o != NONE { vm.around(p, o) } else { [] }, call: here.to_u32(), args, dst: i.a + off, end: 0, made, params: p.funs[g.to_u64()].params })
     vm.unfold(p, mut u, n)
     u.within[n.to_u64()].end = u.code.len().to_u32()
+    if !vm.calls_on(p, u, size) { return }
+    // A loop in it still calls something, and would have to make the frame of its function for that each time: it is better off alone.
+    let all = u.code.len()
+    u.code.truncate(size)
+    u.reals.truncate(size)
+    u.ctx.truncate(size)
+    u.begins.truncate(size)
+    u.calls.truncate(size)
+    u.within.truncate(n.to_u64())
+    let some = 0u64
+    while some < u.rare.len() && u.rare[some].to_u64() < size { some += 1 }
+    u.rare.truncate(some)
+    for k in size..all { if u.arms.contains(k.to_u32()) { u.arms.remove(k.to_u32()) } }
+    u.begins[here] = NONE
+    u.code[here].c = was
+}
+
+/// Whether a loop in what was written down from instruction `from` on calls a function that was not put in.
+fn Vm.calls_on(vm: Vm, p: Prog, u: Unfolded, from: u64) -> bool {
+    let start = start_of(u, p)
+    for k in from..u.code.len() {
+        if !jumps(u.code[k].op) || u.code[k].c == NONE || u.code[k].c < start { continue }
+        let to = (u.code[k].c - start).to_u64()
+        if to < from || to > k { continue }
+        for m in to..k {
+            if !(u.code[m].op is .Call | .CallArr | .New) || u.begins[m] != NONE { continue }
+            let n = vm.ic[u.reals[m].to_u64() + 1]
+            if n.shape == NONE || n.shape == IC_NATIVE && n.slot != NONE && n.holder == NONE || u.rare.contains(m.to_u32()) { continue }
+            // `f.call(t, ..)` of the library is for who gives a `t`.
+            let w = u.within[u.ctx[m].to_u64()]
+            if w.args < w.params && calls_call(u, m) { continue }
+            return true
+        }
+    }
+    false
+}
+
+/// Whether what instruction `m` calls is `Function.prototype.call`, by the library's own name for it.
+fn calls_call(u: Unfolded, m: u64) -> bool {
+    let k = m
+    while k > 0 && m - k < 12 {
+        k -= 1
+        let x = u.code[k]
+        if x.a != u.code[m].b || parts_of(x.op) & W_A == 0 { continue }
+        return x.op is .GetGlobal && x.b == A_OWN_CALL
+    }
+    false
+}
+
+/// Which function register `r` holds before instruction `here`, and which object that is, as far as the instructions before tell: one that is
+/// made there, or that a variable around holds. The code asks whether it is so.
+fn Vm.giver_of(vm: Vm, p: Prog, u: Unfolded, here: u64, r: u32) -> (u32, u32) {
+    let (k, r) = (here, r)
+    while k > 0 && here - k < 300 {
+        k -= 1
+        let x = u.code[k]
+        if x.op is .Closure && x.a == r { return (x.b, NONE) }
+        let m = parts_of(x.op)
+        if m & (W_A | W_PAIR) == 0 || x.a != r && (m & W_PAIR == 0 || x.a + 1 != r) { continue }
+        if x.op is .Mov {
+            r = x.b
+            continue
+        }
+        let o = NONE
+        if x.op is .GetUp {
+            let w = u.ctx[k].to_u64()
+            if x.b.to_u64() < u.within[w].ups.len() && u.within[w].ups[x.b.to_u64()].v is .Obj(q) { o = q }
+        } else if x.op is .Fixed { o = x.b }
+        if o != NONE && vm.plain_fun(o) { return (vm.h.objs[o.to_u64()].a, o) }
+        break
+    }
+    (NONE, NONE)
+}
+
+/// Whether one of the arguments of a call, which begin with register `r`, is a function that is known.
+fn Vm.gives_fun(vm: Vm, p: Prog, u: Unfolded, here: u64, r: u32, args: u32) -> bool {
+    if args == NONE || args > 12 { return false }
+    for n in 0..args { if vm.giver_of(p, u, here, r + n).0 != NONE { return true } }
+    false
 }
 
 /// How far it is to the call of what instruction `ip` looks up, if nothing leads into or out of what is between them; else 0.
@@ -2655,6 +2745,7 @@ fn Vm.unfold_arms(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut pla
         for m in 1..n + 1 {
             let here = u.code.len()
             if last { place.push(here.to_u32()) }
+            if last && m == n { u.rare.push(here.to_u32()) }
             let q = p.code[(ip + m).to_u64()]
             u.add(moved(q, off) ?? q, ip + m, w)
             if m != n { continue }
@@ -2840,6 +2931,7 @@ fn Vm.unfold_other(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut ho
     let away = u.code.len()
     u.add(Ins { op: .Jmp, a: 0, b: 0, c: NONE }, ip + 1, w)
     for k in asked { hops.push((k, u.code.len().to_u32())) }
+    u.rare.push(u.code.len().to_u32())
     u.add(moved(i, off) ?? i, ip, w)
     hops.push((away, u.code.len().to_u32()))
 }
@@ -2966,7 +3058,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
         vm.keep_number(me)
         Host.poke(count, 4, OFTEN * 2)
     } else if calm && first { Host.poke(count, 4, OFTEN) }
-    let u = Unfolded { code: [], reals: [], ctx: [], within: [], begins: [], place: [], calls: [], regs: p.funs[f].regs, inner: best, arms: Map.new() }
+    let u = Unfolded { code: [], reals: [], ctx: [], within: [], begins: [], place: [], calls: [], regs: p.funs[f].regs, inner: best, arms: Map.new(), rare: [] }
     // Around the only object of this function is always the same.
     let ups = if one || kind != 2 && mine && f < vm.only.len() && vm.only[f] == me { vm.around(p, me) } else { [] }
     u.within.push(Within { up: 0, deep: 0, off: 0, fun, me: if one { me } else { NONE }, ups, call: 0, args: 0, dst: 0, end: 0, made: false, params: p.funs[f].params })

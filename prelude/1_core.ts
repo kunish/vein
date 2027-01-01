@@ -1,13 +1,15 @@
 // The part of the standard library that is easier to say in TypeScript. `%%name` is a function of the machine's own.
 const U = undefined
 %%call = Function.prototype.call; %%push = Array.prototype.push; %%plainOrder = false
-const callable = (f: any, what = f) => { if (typeof f !== "function") throw new TypeError(`${%%short(what)} is not a function`); return f }
+const noFunction = (what: any) => { throw new TypeError(`${%%short(what)} is not a function`) }
+const callable = (f: any, what = f) => { if (typeof f !== "function") noFunction(what); return f }
 const isObject = (v: any) => (typeof v === "object" && v !== null) || typeof v === "function"
 const hidden = (o: any, k: any, value: any) => Object.defineProperty(o, k, { value, writable: true, configurable: true, enumerable: false })
 const tag = (o: any, value: string) => Object.defineProperty(o, Symbol.toStringTag, { value, writable: false, configurable: true, enumerable: false })
-const toInt = (v: any) => { const n = Math.trunc(+v); return n !== n ? 0 : n }
+const { trunc, min: least, max: most } = Math
+const toInt = (v: any) => { const n = trunc(+v); return n !== n ? 0 : n }
 const toLength = (v: any) => { const n = toInt(v); return n <= 0 ? 0 : n > 9007199254740991 ? 9007199254740991 : n }
-const relative = (v: any, n: number, d: number) => { if (v === U) return d; const i = toInt(v); return i < 0 ? Math.max(0, n + i) : Math.min(i, n) }
+const relative = (v: any, n: number, d: number) => { if (v === U) return d; const i = toInt(v); return i < 0 ? most(0, n + i) : least(i, n) }
 const { get: getOf } = { get: (o: any, k: any) => Object.getOwnPropertyDescriptor(o, k)?.get }
 const global = %%global()
 

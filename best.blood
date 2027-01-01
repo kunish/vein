@@ -144,6 +144,9 @@ enum N {
     Letters
     CharAt
     CharStr
+    /// What `typeof` says of something, and whether two texts have the same letters.
+    TypeOf
+    SameText
     LoadCell
     StoreCell
     Test
@@ -497,6 +500,7 @@ fn known_nat(id: Nat, c: u32) -> bool {
         .Math_imul | .Math_max | .Math_min => c == 2
         .Array_prototype_push => c == 1
         .Array_prototype_pop => c == 0
+        .X_obj => c >= 1
         _ => false
     }
 }
@@ -516,7 +520,7 @@ fn Best.able(b: Best, j: Comper, p: Prog, k: u32) -> bool {
         .Nop | .Mov | .Fixed | .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Jmp => true
         .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JNotKind | .CheckHole | .Not => true
         .JNotLike | .JNotObj | .IterRes => true
-        .JSEq | .JSNe | .SEq | .SNe => true
+        .JSEq | .JSNe | .SEq | .SNe | .Typeof => true
         .Add | .Sub | .Mul | .Div | .Mod | .AddN | .SubN | .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor | .BitAndN | .ShrN | .BitNot | .Neg | .Inc | .Dec | .ToNumeric | .Plus | .Lt | .Gt | .Le | .Ge | .JLt | .JNLt | .JLe | .JNLe => note != IC_ODD
         .Get => j.looks[x].shape == IC_STRING || j.looks[x].shape != NONE && (j.looks[x].holder != NONE || j.looks[x].grown == 0)
         .Set => j.looks[x].shape != NONE && (if j.looks[x].to == NONE { j.looks[x].grown == 0 } else { b.of_new(j, k) })
@@ -1105,7 +1109,7 @@ fn Best.wants(mut b: Best, j: Comper) {
                 .GetCell => [(b.ub[at], W_CELL)]
                 .SetCell | .InitCell => [(b.ua[at], W_CELL)]
                 .CallArr => [(b.ub[at], W_OBJ)]
-                .Call => if j.begins[k.to_u64()] != NONE { [(b.ub[at], W_OBJ)] } else if j.nat_at(k) is .Array_prototype_push | .Array_prototype_pop { [(b.ub[at], W_OBJ), (b.ua[at], W_OBJ)] } else if j.nat_at(k) is .String_prototype_charCodeAt { [(b.ub[at], W_OBJ), (b.ua[at], W_STR), (b.uc[at], W_NUM | W_PLACE)] } else { [(b.ub[at], W_OBJ), (b.uc[at], W_NUM), (b.ud[at], W_NUM)] }
+                .Call => if j.begins[k.to_u64()] != NONE { [(b.ub[at], W_OBJ)] } else if j.nat_at(k) is .Array_prototype_push | .Array_prototype_pop { [(b.ub[at], W_OBJ), (b.ua[at], W_OBJ)] } else if j.nat_at(k) is .X_obj { [(b.ub[at], W_OBJ), (b.uc[at], W_OBJ)] } else if j.nat_at(k) is .String_prototype_charCodeAt { [(b.ub[at], W_OBJ), (b.ua[at], W_STR), (b.uc[at], W_NUM | W_PLACE)] } else { [(b.ub[at], W_OBJ), (b.uc[at], W_NUM), (b.ud[at], W_NUM)] }
                 _ => []
             }
             for (v, w) in list {
@@ -1170,7 +1174,7 @@ fn Best.made(b: Best, j: Comper, p: Prog, v: u32) -> u32 {
         .Hole => T_REST
         .Int => if i.b < 0x8000_0000 { T_INT } else { T_DBL }
         .Num => if small(p.nums[i.b.to_u64()]) { T_INT } else { T_DBL }
-        .Str => T_STR
+        .Str | .Typeof => T_STR
         .Make | .Object | .Array | .Closure | .Rest | .PushAll | .Keys => T_OBJ
         .NewCell | .FreshCell => T_CELL
         .New => if v == b.def[at] { T_OBJ } else { T_UNDEF }
@@ -1208,6 +1212,7 @@ fn Best.made(b: Best, j: Comper, p: Prog, v: u32) -> u32 {
             match j.nat_at(k) {
                 .Math_floor | .Math_ceil | .Math_trunc => if place && !less { T_INT } else { T_DBL }
                 .Math_imul | .String_prototype_charCodeAt | .Array_prototype_push => T_INT
+                .X_obj => T_OBJ
                 .Math_max | .Math_min => {
                     let (s, t) = (b.ty(b.uc[at]), b.ty(b.ud[at]))
                     if s == 0 || t == 0 { 0 } else if s == T_INT && t == T_INT { T_INT } else { T_DBL }

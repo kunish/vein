@@ -14,7 +14,7 @@ fn plain_step(op: N) -> bool {
 }
 
 /// The same, but it can find that it can not.
-fn wary_step(op: N) -> bool { op is .AddI | .SubI | .MulI | .ModI | .HalfI | .ModF | .FToI | .FToX | .Trunc | .Round | .Unbox }
+fn wary_step(op: N) -> bool { op is .AddI | .SubI | .MulI | .ModI | .HalfI | .ModF | .FToI | .FToX | .Trunc | .Round | .Unbox | .TypeOf | .SameText }
 
 /// Only makes sure of something.
 fn guard_step(op: N) -> bool { op is .KindIs | .ShapeIs | .FamilyIs | .Loose | .Word | .Same | .Bound | .Young | .Flat | .Narrow | .FunIs }
@@ -512,10 +512,11 @@ fn Best.truth(mut b: Best, n: u32) -> Quest {
 }
 
 /// The question whether two are `===`.
-fn Best.same(mut b: Best, x: u32, y: u32) -> Quest {
+fn Best.same(mut b: Best, j: Comper, x: u32, y: u32) -> Quest {
     let (s, t) = (b.is(x).t, b.is(y).t)
     let never = Quest { kind: Q_SURE, a: NONE, b: NONE, cc: CC_NE }
-    if s == T_ANY && t != T_ANY { return b.same(y, x) }
+    if s == T_ANY && t != T_ANY { return b.same(j, y, x) }
+    if s == T_STR && (t == T_STR || t == T_ANY) { return b.same_text(j, x, y) }
     if t == T_ANY {
         if s == T_UNDEF || s == T_NULL || s == T_REST {
             return Quest { kind: Q_TAG, a: y, b: if s == T_UNDEF { V_UNDEF } else if s == T_NULL { V_NULL } else { V_HOLE }, cc: CC_E }
@@ -538,11 +539,38 @@ fn Best.same(mut b: Best, x: u32, y: u32) -> Quest {
         return never
     }
     if s == T_UNDEF || s == T_NULL { return Quest { kind: Q_SURE, a: NONE, b: NONE, cc: CC_E } }
-    if s == T_STR {
-        let _ = b.stop()
-        return never
-    }
     Quest { kind: Q_INT, a: x, b: y, cc: CC_E }
+}
+
+/// The same for a text and something that may be one.
+fn Best.same_text(mut b: Best, j: Comper, x: u32, y: u32) -> Quest {
+    if b.is(x).op is .TypeOf && b.is(y).op is .KStr { return b.same_text(j, y, x) }
+    if x == y { return Quest { kind: Q_SURE, a: NONE, b: NONE, cc: CC_E } }
+    if b.is(x).op is .KStr {
+        // Of the texts that stand in a program there is one of each, and what `typeof` says is among them.
+        if b.is(y).op is .KStr { return Quest { kind: Q_SURE, a: NONE, b: NONE, cc: if b.is(x).imm == b.is(y).imm { CC_E } else { CC_NE } } }
+        if b.is(y).op is .TypeOf {
+            let of = b.is(y).a
+            if b.is(of).t == T_ANY {
+                for (n, tag) in [(0u64, V_UNDEF), (1, V_BOOL), (2, V_NUM), (3, V_STR)] {
+                    if b.is(x).imm == j.kinds[n].to_u64() { return Quest { kind: Q_TAG, a: of, b: tag, cc: CC_E } }
+                }
+            }
+            return Quest { kind: Q_INT, a: y, b: x, cc: CC_E }
+        }
+    }
+    let n = b.step(.SameText, y, x, NONE, 0, T_BOOL, NONE)
+    Quest { kind: Q_SOME, a: n, b: NONE, cc: CC_NE }
+}
+
+/// What `typeof` says of something.
+fn Best.type_of(mut b: Best, j: Comper, n: u32) -> u32 {
+    let t = b.is(n).t
+    let x = b.newly(n)
+    let what = if t == T_UNDEF { 0u64 } else if t == T_BOOL { 1 } else if t == T_INT || t == T_DBL { 2 } else if t == T_STR { 3 } else if t == T_NULL { 4 } else if x != NONE {
+        if b.fresh[x.to_u64()].head.kind == K_FUNC { 5 } else { 4 }
+    } else if t == T_OBJ || t == T_ANY { return b.step(.TypeOf, n, NONE, NONE, 0, T_STR, NONE) } else { return b.stop() }
+    b.fixed(.KStr, j.kinds[what].to_u64(), T_STR)
 }
 
 /// The question whether one number is below another; or not above it.
@@ -931,6 +959,7 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             let n = p.nums[i.b.to_u64()]
             made = if small(n) { b.k_int(n.to_i64()) } else { b.k_num(n) }
         }
+        .Typeof => made = b.type_of(j, b.val_of(ub))
         .Str => made = b.fixed(.KStr, j.texts[k.to_u64()].to_u64(), T_STR)
         .JTrue => b.ask_for(b.truth(b.val_of(ua)))
         .JFalse => b.ask_for(otherwise(b.truth(b.val_of(ua))))
@@ -946,9 +975,9 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
         .JNotKind => {
             let n = b.val_of(ua)
             let c = b.k_int(i.b.to_i64())
-            b.ask_for(otherwise(b.same(n, c)))
+            b.ask_for(otherwise(b.same(j, n, c)))
         }
-        .JNotObj => b.ask_for(otherwise(b.same(b.val_of(ua), b.fixed(.KObj, i.b.to_u64(), T_OBJ))))
+        .JNotObj => b.ask_for(otherwise(b.same(j, b.val_of(ua), b.fixed(.KObj, i.b.to_u64(), T_OBJ))))
         .JNotLike => {
             let f = j.looks[k.to_u64()]
             let o = b.obj(ua)
@@ -969,14 +998,14 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
         .JLe => b.ask_for(b.below(ua, ub, true))
         .JNLt => b.ask_for(otherwise(b.below(ua, ub, false)))
         .JNLe => b.ask_for(otherwise(b.below(ua, ub, true)))
-        .JSEq => b.ask_for(b.same(b.val_of(ua), b.val_of(ub)))
-        .JSNe => b.ask_for(otherwise(b.same(b.val_of(ua), b.val_of(ub))))
+        .JSEq => b.ask_for(b.same(j, b.val_of(ua), b.val_of(ub)))
+        .JSNe => b.ask_for(otherwise(b.same(j, b.val_of(ua), b.val_of(ub))))
         .Lt => b.yes_no(v, b.below(ub, uc, false))
         .Le => b.yes_no(v, b.below(ub, uc, true))
         .Gt => b.yes_no(v, b.below(uc, ub, false))
         .Ge => b.yes_no(v, b.below(uc, ub, true))
-        .SEq => b.yes_no(v, b.same(b.val_of(ub), b.val_of(uc)))
-        .SNe => b.yes_no(v, otherwise(b.same(b.val_of(ub), b.val_of(uc))))
+        .SEq => b.yes_no(v, b.same(j, b.val_of(ub), b.val_of(uc)))
+        .SNe => b.yes_no(v, otherwise(b.same(j, b.val_of(ub), b.val_of(uc))))
         .Not => b.yes_no(v, otherwise(b.truth(b.val_of(ub))))
         .CheckHole => {
             let n = b.val_of(ua)
@@ -1435,6 +1464,9 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
                 let x = b.place(uc)
                 let g = b.step(.Bound, x, n, NONE, 0, 0, NONE)
                 made = b.step(.CharAt, s, x, g, 0, T_INT, NONE)
+            } else if what is .X_obj {
+                // An object is one already.
+                made = b.need(b.val_of(uc), T_OBJ)
             } else if what is .Array_prototype_push | .Array_prototype_pop {
                 let (o, e, n) = b.list(ua)
                 let _ = b.step(.Loose, o, NONE, NONE, (F_CLOSED | F_FROZEN).to_u64(), 0, NONE)
