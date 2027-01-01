@@ -261,6 +261,7 @@ ArrayBuffer 1 new
 %typedPart 2
 %typedView 5
 %typedMake 3
+%typedFrom 2
 %typedPaste 3
 %statFill 2
 %typedCut 4

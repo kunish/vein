@@ -33,6 +33,10 @@ fn nf_make_table(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host
         // All of it at once, where going through it runs none of the program's code.
         let items: Option<Vec<Value>> = .None
         if vm.plain_array(p, src) && src is .Obj(q) {
+            if kind is .Map | .Set && vm.h.fill_table(o, q.to_u64(), pairs) {
+                vm.pins.truncate(mark)
+                return me
+            }
             let whole = true
             for x in vm.h.rest[q.to_u64()].elems { if x is .Hole { whole = false } }
             if whole {

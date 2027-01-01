@@ -228,14 +228,50 @@ pub fn Vm.typed_made(mut vm: Vm, mut p: Prog, t: u32, n: f64, nt: Value) -> Valu
     .Obj(vm.typed_on(t, b, proto, n + 0.0))
 }
 
+/// The bytes a typed array of type `t` has that is made from the list `v`, if that is an ordinary one of numbers only.
+fn Vm.plain_rows(mut vm: Vm, t: u32, v: Value) -> Option<Vec<u8>> {
+    let i = if v is .Obj(s) { s.to_u64() } else { return .None }
+    if !(vm.h.objs[i].kind is .Array) || is_big(t) || vm.h.objs[i].shape != vm.h.root_shape(vm.protos[P_ARRAY]) || !vm.lists_plain() { return .None }
+    row_bytes(t, vm.h.rest[i].elems)
+}
+
+/// A new one of type `t` for `nt`, from such a list; undefined if it is any other, or if somebody is asked who could change it.
+pub fn Vm.typed_from(mut vm: Vm, mut p: Prog, t: u32, v: Value, nt: Value) -> Value needs { Host } fails { Thrown } {
+    let o = if nt is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Func { o } else { return .Undef }
+    let at = vm.h.find(o, A_PROTOTYPE)
+    if at == NONE || at >> 24 & P_ACCESSOR.to_u32() != 0 { return .Undef }
+    let rows = vm.plain_rows(t, v) ?? return .Undef
+    let n = rows.len().to_f64() / T_SIZE[t.to_u64()].to_f64()
+    let proto = vm.proto_from(mut p, nt, P_TYPED)?
+    let b = vm.new_buffer(vm.protos[P_BUFFER], move rows)
+    .Obj(vm.typed_on(t, b, proto, n))
+}
+
+/// `%typedFrom(constructor, list)`: what `from` of a typed array's own constructor gives for a list like that, otherwise undefined.
+fn n_X_typedFrom(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = if vm.arg(a, 0) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Func { o.to_u64() } else { return .Undef }
+    let t = vm.h.objs[o].high
+    if t == 0 || t > 12 { return .Undef }
+    vm.typed_from(mut p, t.to_u32() - 1, vm.arg(a, 1), vm.arg(a, 0))?
+}
+
 /// `new` of the class noted in `viewer` with how many, see `quick_view`.
 fn Vm.quick_made(mut vm: Vm, a: u64, b: u64) -> bool needs { Host } {
     let w = vm.viewer
     if vm.h.epoch != w.epoch || vm.home != 0.0 { return false }
-    let n = if vm.regs[b + 2] is .Num(n) { n } else { return false }
-    let size = n * T_SIZE[w.what.to_u64()].to_f64()
-    if !(n >= 0.0 && size < 65536.0) || std.f64.trunc(n) != n { return false }
-    let q = vm.new_buffer(vm.protos[P_BUFFER], Vec.filled(size.to_u64(), 0u8))
+    if w.what == T_VIEW { return false }
+    let n = 0.0
+    let rows: Vec<u8> = []
+    if vm.regs[b + 2] is .Num(x) {
+        n = x
+        let size = n * T_SIZE[w.what.to_u64()].to_f64()
+        if !(n >= 0.0 && size < 65536.0) || std.f64.trunc(n) != n { return false }
+        rows = Vec.filled(size.to_u64(), 0u8)
+    } else {
+        rows = vm.plain_rows(w.what, vm.regs[b + 2]) ?? return false
+        n = rows.len().to_f64() / T_SIZE[w.what.to_u64()].to_f64()
+    }
+    let q = vm.new_buffer(vm.protos[P_BUFFER], move rows)
     vm.h.rest[q.to_u64()].num = 0.0
     let o = vm.h.obj_shaped(.Typed, w.shape)
     let i = o.to_u64()

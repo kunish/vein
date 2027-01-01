@@ -1580,6 +1580,50 @@ pub fn Heap.new_table(mut h: Heap, o: u32) {
     h.rest[o.to_u64()].table = .Some(if h.spare_tables.len() != 0 { h.spare_tables.pop() ?? Box.new(Table.new()) } else { Box.new(Table.new()) })
 }
 
+/// Puts all of the array `from` into the new map or set `to`: its items, or with `pairs` what the two of each are. False, and nothing has
+/// happened, when one of them is not there or is no pair.
+pub fn Heap.fill_table(mut h: Heap, to: u32, from: u64, pairs: bool) -> bool {
+    let n = h.rest[from].elems.len()
+    for k in 0..n {
+        let x = h.rest[from].elems[k]
+        if !pairs {
+            if x is .Hole { return false }
+            continue
+        }
+        let q = if x is .Obj(q) { q.to_u64() } else { return false }
+        if !(h.objs[q].kind is .Array) || h.rest[q].elems.len() < 2 || h.rest[q].elems[0] is .Hole || h.rest[q].elems[1] is .Hole { return false }
+    }
+    if n == 0 { return true }
+    h.touch(to.to_u64())
+    h.new_table(to)
+    match std.mem.replace(mut h.rest[to.to_u64()].table, .None) {
+        .Some(b) => {
+            let box = b
+            let into = box.view_of_mut()
+            let room: u64 = 8
+            while room < (n + 1) * 2 { room *= 2 }
+            if into[0].hash.len() < room {
+                into[0].hash = Vec.filled(room, NONE)
+                into[0].keys.reserve(n)
+                into[0].vals.reserve(n)
+            }
+            for k in 0..n {
+                let x = h.rest[from].elems[k]
+                if pairs {
+                    let q = if x is .Obj(q) { q.to_u64() } else { break }
+                    h.table_set(mut into[0], h.rest[q].elems[0], h.rest[q].elems[1])
+                } else {
+                    if x is .Num(y) && y == 0.0 { x = .Num(0.0) }
+                    h.table_set(mut into[0], x, x)
+                }
+            }
+            h.rest[to.to_u64()].table = .Some(move box)
+        }
+        .None => {}
+    }
+    true
+}
+
 /// Gives the new map or set `to` what `from` has.
 pub fn Heap.copy_table(mut h: Heap, from: u64, to: u32) {
     h.new_table(to)

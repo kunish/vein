@@ -198,6 +198,18 @@ pub fn Vm.enter(mut vm: Vm, mut p: Prog, at: u64, n: u32, dst: u64, kind: Fk, nt
                         return false
                     }
                 }
+                if t != 0 && t <= 12 && n != 0 && vm.regs[at + 2] is .Obj(b) && vm.h.objs[b.to_u64()].kind is .Array && vm.home == 0.0 && vm.h.objs[q.to_u64()].kind is .Func && vm.realm_of(q) == vm.realm {
+                    let keep = vm.floor
+                    vm.floor = std.num.max(vm.floor, at + n.to_u64() + 2)
+                    let made = try vm.typed_from(mut p, t.to_u32() - 1, vm.regs[at + 2], nt)
+                    vm.floor = keep
+                    let v = made?
+                    if !(v is .Undef) {
+                        vm.note_viewer(mut p, q, nt, v, t.to_u32() - 1)
+                        vm.deliver(mut p, kind, dst, v, vm.ip)?
+                        return false
+                    }
+                }
                 if t != 0 && t < MARK_PART && n != 0 && vm.h.objs[q.to_u64()].kind is .Func && vm.realm_of(q) == vm.realm && vm.regs[at + 2] is .Obj(b) && vm.h.objs[b.to_u64()].kind is .Buffer {
                     let keep = vm.floor
                     vm.floor = std.num.max(vm.floor, at + n.to_u64() + 2)

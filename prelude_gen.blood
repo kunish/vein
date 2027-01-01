@@ -1148,9 +1148,11 @@ for (const k of ["indexOf", "lastIndexOf", "includes", "keys", "values", "entrie
 hidden(typedProto, Symbol.iterator, typedProto.values); hidden(typedProto, "toString", plainArray.toString)
 $Object.defineProperty(typedProto, Symbol.toStringTag, { get: { "get [Symbol.toStringTag]"() { return %%typedTag(this) } }["get [Symbol.toStringTag]"], enumerable: false, configurable: true })
 const own = new Set(), ownHas = Set.prototype.has
+/// What somebody's constructor gave for `from` and `of`: it has to be a typed array with room for all of it.
+const madeFor = (out: any, n: number, name: string) => { if (%%typedInfo(out) === undefined) throw new TypeError(`Method %TypedArray%.${name} called on incompatible receiver ${%%short(out)}`); if (%%typedPart(out, 3) < n) throw new TypeError("Derived TypedArray constructor created an array which was too small"); return out }
 %%def(TypedArray, {
-  from(src, f, t) { if (!%%isCtor(this)) throw new TypeError(`${%%short(this)} is not a constructor`); if (f === undefined && ownHas.call(own, this)) { const all = %%itemsOf(src, true); if (all) return new this(all) } if (f !== undefined) callable(f); if (src != null && src[Symbol.iterator] != null && typeof src[Symbol.iterator] !== "function") throw new TypeError("%TypedArray%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function"); const a = Array.from(src, f, t), out = new this(a.length); for (let i = 0; i < a.length; i++) out[i] = a[i]; return out },
-  of(...items) { const out = new this(items.length); for (let i = 0; i < items.length; i++) out[i] = items[i]; return out },
+  from(src, f, t) { if (f === undefined) { const r = %%typedFrom(this, src); if (r !== undefined) return r } if (!%%isCtor(this)) throw new TypeError(`${%%short(this)} is not a constructor`); if (f === undefined && ownHas.call(own, this)) { const all = %%itemsOf(src, true); if (all) return new this(all) } if (f !== undefined) callable(f); if (src != null && src[Symbol.iterator] != null && typeof src[Symbol.iterator] !== "function") throw new TypeError("%TypedArray%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function"); if (src == null) throw new TypeError(`${src === null ? "object null" : "undefined"} is not iterable (cannot read property Symbol(Symbol.iterator))`); const a = Array.from(src, f, t), out = madeFor(new this(a.length), a.length, "from"); for (let i = 0; i < a.length; i++) out[i] = a[i]; return out },
+  of(...items) { if (!%%isCtor(this)) throw new TypeError(`${%%short(this)} is not a constructor`); const out = madeFor(new this(items.length), items.length, "of"); for (let i = 0; i < items.length; i++) out[i] = items[i]; return out },
 })
 $Object.defineProperty(TypedArray, Symbol.species, { get: getOf(Array, Symbol.species), enumerable: false, configurable: true })
 const givenBy = (a: any) => { const f = a[Symbol.iterator]; if (f != null && typeof f !== "function") throw new TypeError("TypedArray's constructor requires that the property of the first argument, items[Symbol.iterator], when exists, be a function"); return f == null ? a : Array.from({ [Symbol.iterator]: () => f.call(a) } as any) }
@@ -2299,7 +2301,7 @@ $Object.defineProperty(global, "crypto", { value: { randomUUID() { const b = ran
 "###
 
 /// Where the part that Node's own library replaces begins.
-const CORE_LEN: u64 = 154848
+const CORE_LEN: u64 = 155663
 
 /// The source of a `node:` module.
 pub fn node_module(path: str) -> Option<str> {
