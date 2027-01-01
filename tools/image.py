@@ -43,7 +43,7 @@ one = make(); two = make()
 while two[0] == one[0]: two = make()
 keys = (keys[0], keys[-1]); hidden = lambda p, q: None not in keys and all(1 << 32 < plain(v) ^ k < 1 << 47 for v, k in zip((p, q), keys))
 assert one[1] == two[1] and [(k, len(v)) for k, v in one[2].items()] == [(k, len(v)) for k, v in two[2].items()], "two runs were not alike"
-places, body, left, lows, shift, guards, halves = [], [], [], [], two[0] - one[0], 0, 0
+places, body, left, lows, shift, guards, halves, askew = [], [], [], [], two[0] - one[0], 0, 0, set()
 for off, x in one[2].items():
     y = two[2][off]; x = bytearray(x)
     if x != y:
@@ -80,6 +80,10 @@ for off, x in one[2].items():
             if p >> 32 == q >> 32 < 1 << 16 and (q - p - shift) & 0xffffffff == 0: struct.pack_into("<Q", x, 8 * i, p >> 32 << 32); continue
             # Or an address on the stack that began one byte earlier, with a small field over its last byte.
             if q - p != shift and p >> 56 == q >> 56 and all(abs(((v & (1 << 56) - 1) << 8) - at) < 1 << 20 for v, at in ((p, one[4]), (q, two[4]))): struct.pack_into("<Q", x, 8 * i, p >> 56 << 56); continue
+            # Or its middle four bytes, where the field behind was written over the last ones and the one before over the first.
+            if q - p != shift and p >> 32 == q >> 32 == 0 and all(abs(v - (at >> 8 & 0xffffffff)) < 1 << 12 for v, at in ((p, one[4]), (q, two[4]))): struct.pack_into("<Q", x, 8 * i, 0); continue
+            # Or the upper bytes of one in the program that began one byte earlier; what follows is the first byte of something else. Fields that the same code left without a value all have the same one; more than a few different ones would be something real.
+            if q - p != shift and p >> 40 & 0xffff == q >> 40 & 0xffff == 0 and (q & (1 << 40) - 1) - (p & (1 << 40) - 1) == shift >> 8 and 0 <= (p & (1 << 40) - 1) - (one[0] >> 8) < len(b) >> 7 and len(askew | {p & (1 << 40) - 1}) < 4: askew.add(p & (1 << 40) - 1); struct.pack_into("<Q", x, 8 * i, p >> 56 << 56 if p >> 56 == q >> 56 else 0); continue
             # Or the lower half of an address in a library, before a small field that is the same: libraries lie elsewhere every time, but by whole pages. More than a few would be something real.
             if q - p != shift and p >> 32 == q >> 32 < 1 << 16 and (p ^ q) & 0xfff == 0 and p & 0xfff and len(lows) < 4: lows.append(off + 8 * i); struct.pack_into("<Q", x, 8 * i, p >> 32 << 32); continue
             assert q - p == shift, f"not alike at {off + 8 * i:#x}: {p:#x} {q:#x}"
