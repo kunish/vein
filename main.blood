@@ -100,6 +100,11 @@ fn command(args: Vec<str>) -> i32 needs { Host } {
     }
     if args[0] == "--check" { return check_files(args) }
     if args[0] == "--image" { return make_image(args, .None) }
+    // Whether machine code can be made, for who builds: without it everything works too, only slowly.
+    if args[0] == "--machine-code" {
+        let r = try { Runtime.ready(["vein"])? } catch { Broken { .. } => { return 70 } }
+        return if r.vm.jit_start() { 0 } else { 1 }
+    }
     let jitless = args[0] == "--jitless"
     let args = if jitless { args[1..].to_vec() } else { args }
     if args.len() == 0 { return 9 }
