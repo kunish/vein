@@ -3298,11 +3298,11 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     }
     let Unfolded { code, reals, ctx, within, begins, place, regs, .. } = move u
     // What earlier code for loops here did not get along with; and what the registers have right now, if this function runs.
-    let flaws: Vec<u8> = []
+    let flaws: Vec<u16> = []
     let peeks: Vec<bool> = []
     if best {
         vm.learn_flaws(fun)
-        for k in 0..size { flaws.push((vm.flaws.get(reals[k]) ?? 0).to_u8()) }
+        for k in 0..size { flaws.push((vm.flaws.get(reals[k]) ?? 0).to_u16()) }
         if vm.frames[top].fun == fun {
             let base = vm.frames[top].base
             for r in 0..p.funs[f].regs.to_u64() { peeks.push(if vm.regs[base + r] is .Num(x) { small(x) } else { false }) }
@@ -3312,7 +3312,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
         for k in 0..size {
             let n = vm.flaws.get(reals[k] | HOISTED) ?? 0
             let gone = vm.flaws.get(reals[k] | ODD_GONE) ?? 0
-            flaws[k] |= (std.num.min(n, 3) << 4 | std.num.min(gone, 1) << 6 | (if asked || (vm.flaws.get(reals[k] | ODD_NEW) ?? 0) != 0 { 128 } else { 0 })).to_u8()
+            flaws[k] |= (std.num.min(n, 3) << 4 | std.num.min(gone, 3) << 8 | (if asked || (vm.flaws.get(reals[k] | ODD_NEW) ?? 0) != 0 { 128 } else { 0 })).to_u16()
         }
     }
     // Only what is written to of it takes memory.

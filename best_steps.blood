@@ -72,7 +72,7 @@ fn Best.shot(mut b: Best, k: u32, odd: u32) -> u32 {
         let v = b.cur[r]
         if v == NONE || !b.alive[(k * b.wide + r.to_u32()).to_u64()] { continue }
         // Memory has what a register came with, but not what another did.
-        if b.vals[v.to_u64()].kind == 0 && b.vals[v.to_u64()].reg == r.to_u32() { continue }
+        if b.kept[v.to_u64()] && b.vals[v.to_u64()].reg == r.to_u32() { continue }
         list.push((b.regs[r], b.low[v.to_u64()]))
     }
     b.snaps.push(Snap { k, by: k, list, odd, used: false, at: 0, jumps: [] })
@@ -272,6 +272,7 @@ fn Best.lower(mut b: Best, j: Comper, p: Prog, l: Lives) {
         if b.blks[x].order == NONE { continue }
         let w = 0u64
         for k in b.blks[x].from..b.blks[x].to {
+            if b.away[(k - b.lo).to_u64()] { continue }
             let i = j.code[k.to_u64()]
             match i.op {
                 // What a new object gets nobody else can have looked at.
@@ -303,8 +304,10 @@ fn Best.lower(mut b: Best, j: Comper, p: Prog, l: Lives) {
         for k in b.blks[x.to_u64()].from..b.blks[x.to_u64()].to {
             b.k = k
             b.snap = NONE
-            b.told(j, k)
-            b.one(j, p, k)
+            if b.away[(k - b.lo).to_u64()] { b.go_away(j, k) } else {
+                b.told(j, k)
+                b.one(j, p, k)
+            }
             if b.failed { return }
         }
         b.fold(j)
@@ -316,6 +319,59 @@ fn Best.lower(mut b: Best, j: Comper, p: Prog, l: Lives) {
     if b.folded { b.failed = true }
     if b.failed { return }
     b.meet()
+}
+
+/// An instruction that the ordinary code does. Nothing that was known of memory is true any more behind it, and nothing is in a machine
+/// register.
+fn Best.go_away(mut b: Best, j: Comper, k: u32) {
+    for f in b.fresh.clone() { b.known_now(f.n) }
+    let s = b.shot(k, 0)
+    b.snaps[s.to_u64()].used = true
+    b.nods.push(Nod { op: .Away, a: NONE, b: NONE, c: NONE, imm: k.to_u64(), t: 0, blk: b.blk, x: s, part: NONE })
+    b.blks[b.blk.to_u64()].nodes.push(b.nods.len().to_u32() - 1)
+    b.forget()
+    let next = b.cur.clone()
+    let out = NONE
+    for r in 0..next.len() {
+        let had = b.cur[r]
+        next[r] = NONE
+        if !b.alive[((k + 1) * b.wide + r.to_u32()).to_u64()] { continue }
+        next[r] = b.back_of(k, r.to_u32())
+        let v = next[r].to_u64()
+        let t = if b.vals[v].kind == 3 && had != NONE && b.low[had.to_u64()] != NONE { b.is(b.low[had.to_u64()]).t } else { b.vals[v].t }
+        // A constant is still the same.
+        if b.vals[v].kind == 3 && had != NONE && b.low[had.to_u64()] != NONE && const_step(b.is(b.low[had.to_u64()]).op) {
+            b.low[v] = b.low[had.to_u64()]
+            continue
+        }
+        if b.vals[v].kind == 4 && t != T_ANY { out = r.to_u32() }
+        b.nods.push(Nod { op: .Back, a: NONE, b: NONE, c: NONE, imm: b.regs[r].to_u64(), t, blk: b.blk, x: NONE, part: NONE })
+        b.blks[b.blk.to_u64()].nodes.push(b.nods.len().to_u32() - 1)
+        b.low[v] = b.nods.len().to_u32() - 1
+    }
+    b.cur = next
+    if out != NONE {
+        // It may be something else than what is wanted.
+        let s = b.shot(k + 1, ODD_HERE)
+        b.snaps[s.to_u64()].by = k
+        b.nods[b.low[b.cur[out.to_u64()].to_u64()].to_u64()].x = s
+    }
+}
+
+/// The value register `r` has behind instruction `k`, which the ordinary code did.
+fn Best.back_of(b: Best, k: u32, r: u32) -> u32 {
+    for v in 0..b.vals.len() { if b.vals[v].kind > 2 && b.vals[v].k == k && b.vals[v].reg == r { return v.to_u32() } }
+    NONE
+}
+
+/// Nothing that was looked up or worked out is to be used again.
+fn Best.forget(mut b: Best) {
+    b.fresh = []
+    b.has = []
+    let left: Map<Key, u32> = Map.new()
+    for (key, n) in b.seen.entries() { if const_step(key.op) { left.insert(key, n) } }
+    b.seen = left
+    for m in 0..M_ALL { b.wrote(m) }
 }
 
 /// At the beginning of the running block.
@@ -356,6 +412,7 @@ fn Best.enter(mut b: Best, j: Comper, p: Prog) {
         b.parts.push(first)
     }
     b.gather(preds, turn != NONE)
+    if turn != NONE && b.turns[turn.to_u64()].away { b.forget() }
     for r in 0..b.cur.len() {
         let v = b.cur[r]
         if v == NONE || b.vals[v.to_u64()].kind != 1 || b.vals[v.to_u64()].blk != b.blk { continue }
@@ -406,7 +463,7 @@ fn Best.why_out(b: Best, j: Comper, k: u32) -> (u32, u32) {
     while b.within(m) {
         let op = j.code[m.to_u64()].op
         if op is .Get | .Set | .Def | .GetIdx | .SetIdx | .Call | .CallArr | .CopyProps | .New | .GetGlobal | .Make | .IterInit | .IterNext | .Keys {
-            if j.notes[m.to_u64()] == NONE && j.flaws[m.to_u64()] >> 7 == 0 { return (ODD_NEW, m) }
+            if j.notes[m.to_u64()] == NONE && j.flaws[m.to_u64()] >> 7 & 1 == 0 { return (ODD_NEW, m) }
             break
         }
         if jumps(op) || op is .Ret | .RetUndef | .Throw || m != k && j.label[m.to_u64()] { break }
@@ -833,7 +890,7 @@ fn Best.becomes(mut b: Best, x: u32, h: Head) {
         y -= 1
         let m = b.blks[b.blk.to_u64()].nodes[y]
         if m == e.n { break }
-        if b.is(m).x != NONE || b.is(m).op is .Test | .Poll || b.is(m).op is .Grow | .SetLen && (b.inits.get(m) ?? NONE) == e.n { calm = false }
+        if b.is(m).x != NONE || b.is(m).op is .Test | .Poll | .Away || b.is(m).op is .Grow | .SetLen && (b.inits.get(m) ?? NONE) == e.n { calm = false }
     }
     if calm {
         b.heads[first] = h
@@ -1649,6 +1706,7 @@ fn Best.hoist(mut b: Best) {
 
 fn Best.moves(b: Best, n: u32, t: u64, every: bool) -> bool {
     let x = b.is(n)
+    if b.turns[t].away { return false }
     if !(plain_step(x.op) || wary_step(x.op) || guard_step(x.op) || load_step(x.op)) { return false }
     if x.x != NONE && (!every || b.heeds(t)) { return false }
     if x.part != NONE && b.turns[t].writes >> x.part & 1 != 0 { return false }
@@ -1717,7 +1775,7 @@ fn Best.prune(mut b: Best) {
             let o = b.is(m).op
             // Something may have been decided by the kind of what was loaded, though nobody reads it: the look at it has to stay.
             if b.inits.contains(m) { continue }
-            if store_step(o) || guard_step(o) || o is .Poll | .Home | .Unbox | .LoadCell || load_step(o) && b.is(m).x != NONE { todo.push(m) }
+            if store_step(o) || guard_step(o) || o is .Poll | .Away | .Home | .Unbox | .LoadCell || o is .Back && b.is(m).x != NONE || load_step(o) && b.is(m).x != NONE { todo.push(m) }
         }
         todo.append_copy(b.quest_uses(b.blks[x.to_u64()].quest))
         if b.blks[x.to_u64()].quest.kind == Q_ANY { b.snaps[b.blks[x.to_u64()].quest.b.to_u64()].used = true }
@@ -1778,7 +1836,7 @@ const FLOAT_REGS: u32 = 0xfffc
 const PLACED: u32 = 0x100
 
 /// Gives each step that has a value a machine register, or a place in memory.
-fn Best.assign(mut b: Best) {
+fn Best.assign(mut b: Best) -> bool {
     let n = b.nods.len()
     let words = (n + 63) / 64
     b.line = b.order.clone()
@@ -1856,6 +1914,7 @@ fn Best.assign(mut b: Best) {
         let hot: f64 = 1.0
         for _ in 0..deep { hot = hot * 8.0f64 }
         let met: Vec<u32> = []
+        let gone: Vec<u32> = []
         for w in 0..words {
             let i = ins[y][w]
             while i != 0 {
@@ -1869,6 +1928,7 @@ fn Best.assign(mut b: Best) {
         for m in b.blks[y].nodes {
             if !b.needed[m.to_u64()] { continue }
             if !(b.is(m).op is .Phi) { pos += 2 }
+            if b.is(m).op is .Away { gone.push(pos) }
             let k = m.to_u64()
             for a in b.reads(m) { to[a.to_u64()] = std.num.max(to[a.to_u64()], pos) }
             for a in b.uses(m) { heat[a.to_u64()] += hot }
@@ -1897,6 +1957,8 @@ fn Best.assign(mut b: Best) {
         }
         for m in met {
             let k = m.to_u64()
+            // Nothing may be in a register while the ordinary code is at work.
+            for g in gone { if from[k] <= g && to[k] > g && held(b.nods[k].t) != H_NONE { return false } }
             let last = spans[k].len()
             if last != 0 && spans[k][last - 1].1 + 1 >= from[k] { spans[k][last - 1] = (spans[k][last - 1].0, to[k]) } else { spans[k].push((from[k], to[k])) }
             from[k] = NONE
@@ -1962,6 +2024,7 @@ fn Best.assign(mut b: Best) {
         b.loc[m.to_u64()] = pick
         owners[base + pick.to_u64()].push(m)
     }
+    true
 }
 
 /// Whether two are needed at the same time anywhere. Both lists are in order.
@@ -2073,12 +2136,12 @@ fn Best.worth(b: Best, j: Comper) -> u32 {
     sum
 }
 
-fn Comper.better_loop(j: Comper, p: Prog, l: Lives, lo: u32, hi: u32, head: u32, flat: bool) -> Option<Best> {
+fn Comper.better_loop(j: Comper, p: Prog, l: Lives, lo: u32, hi: u32, head: u32, flat: bool, far: bool) -> Option<Best> {
     let bad: Vec<bool> = Vec.filled((hi - lo + 1).to_u64(), false)
     let careful = (j.flaws[head.to_u64()] >> 4 & 3).to_u32()
-    if careful == 3 || j.flaws[head.to_u64()] >> 6 & 1 != 0 { return .None }
+    if careful == 3 || (j.flaws[head.to_u64()] >> 8 & 3) > (if far { 1 } else { 0 }) { return .None }
     let heed: Vec<u8> = []
-    for k in lo..hi + 1 { heed.push(j.flaws[k.to_u64()] >> 4 & 3) }
+    for k in lo..hi + 1 { heed.push((j.flaws[k.to_u64()] >> 4 & 3).to_u8()) }
     let sure: Vec<u8> = Vec.filled(bad.len(), 0u8)
     let folds = true
     for n in 0..16 {
@@ -2086,7 +2149,7 @@ fn Comper.better_loop(j: Comper, p: Prog, l: Lives, lo: u32, hi: u32, head: u32,
             folds = false
             sure = Vec.filled(bad.len(), 0u8)
         }
-        let b = Best { flat, lo, hi, head, bad: bad.clone(), mixed: false, failed: false, regs: [], rid: [], blks: [], order: [], turns: [], vals: [], ua: [], ub: [], uc: [], ud: [], def: [], low: [], nods: [], quests: [], snaps: [], seen: Map.new(), blk: 0, k: 0, cur: [], snap: NONE, parts: [], count: 0, views: [], texts: [], needed: [], lazy: [], loc: [], line: [], at: [], slots: 0, alive: [], wide: 0, touched: [], fixes: [], into: [], careful, heed: heed.clone(), tally: 0, heads: [], fresh: [], news: [], has: [], held: [], inits: Map.new(), into_new: [], sure: sure.clone(), folds, folded: false, takes: Map.new() }
+        let b = Best { flat, lo, hi, head, bad: bad.clone(), mixed: false, failed: false, regs: [], rid: [], blks: [], order: [], turns: [], vals: [], ua: [], ub: [], uc: [], ud: [], def: [], low: [], nods: [], quests: [], snaps: [], seen: Map.new(), blk: 0, k: 0, cur: [], snap: NONE, parts: [], count: 0, views: [], texts: [], far, away: Vec.filled(bad.len(), false), kept: [], needed: [], lazy: [], loc: [], line: [], at: [], slots: 0, alive: [], wide: 0, touched: [], fixes: [], into: [], careful, heed: heed.clone(), tally: 0, heads: [], fresh: [], news: [], has: [], held: [], inits: Map.new(), into_new: [], sure: sure.clone(), folds, folded: false, takes: Map.new() }
         if !b.cut(j, p) || !b.find_turns() {
             if !folds || !(sure.contains(SURE_YES) || sure.contains(SURE_NO)) { return .None }
             // Without looking at which ways are never taken it may be a loop.
@@ -2094,6 +2157,7 @@ fn Comper.better_loop(j: Comper, p: Prog, l: Lives, lo: u32, hi: u32, head: u32,
             sure = Vec.filled(bad.len(), 0u8)
             continue
         }
+        if far && !b.pays(j) { return .None }
         b.name(j, p, l)
         if b.regs.len() * j.code.len() > 400000 || b.vals.len() > 6000 { return .None }
         b.wants(j)
@@ -2109,7 +2173,7 @@ fn Comper.better_loop(j: Comper, p: Prog, l: Lives, lo: u32, hi: u32, head: u32,
         b.hoist()
         b.retreat()
         b.prune()
-        b.assign()
+        if !b.assign() { return .None }
         if b.slots > 60 { return .None }
         if flat && b.worth(j) < FLAT_WORTH { return .None }
         return .Some(b)

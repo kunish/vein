@@ -12,6 +12,8 @@ const FLAT_MOST: u64 = 400
 const FLAT_WORTH: u32 = 16
 /// How much of it at once.
 const FLAT_LEN: u32 = 250
+/// What it costs to let the ordinary code do one instruction, see `saved`.
+const AWAY_COST: u64 = 8
 
 /// Looks for loops that can be made better, the outermost first, and compiles once more with them.
 fn Comper.improve(mut j: Comper, p: Prog, fun: u32, entry: u32) -> u32 {
@@ -38,7 +40,8 @@ fn Comper.improve(mut j: Comper, p: Prog, fun: u32, entry: u32) -> u32 {
         // is inside.
         for (from, to, makes) in done { if lo >= from && hi <= to && !makes { inside = true } }
         if inside || head > hi { continue }
-        let made = j.better_loop(p, j.lives.clone(), lo, hi, head, false)
+        let made = j.better_loop(p, j.lives.clone(), lo, hi, head, false, false)
+        if made is .None { made = j.better_loop(p, j.lives.clone(), lo, hi, head, false, true) }
         if made is .Some(b) {
             for s in b.snaps { if s.used { j.keep[s.k.to_u64()] = true } }
             j.keep[head.to_u64()] = true
@@ -56,7 +59,7 @@ fn Comper.improve(mut j: Comper, p: Prog, fun: u32, entry: u32) -> u32 {
             for (lo, hi, _) in done { if from >= lo && from <= hi { inside = true } }
             for k in 0..j.code.len() { if j.places[k].last != 0 && k <= at && j.places[k].last.to_u64() >= at { inside = true } }
             if !inside && j.ctx[at] == 0 && j.may_pay(from) && (at == 0 || j.code[at - 1].op is .Call | .New | .CallArr && j.begins[at - 1] == NONE) {
-                if j.better_loop(p, j.lives.clone(), from, j.up_to(from + FLAT_LEN), from, true) is .Some(b) {
+                if j.better_loop(p, j.lives.clone(), from, j.up_to(from + FLAT_LEN), from, true, false) is .Some(b) {
                     for s in b.snaps { if s.used { j.keep[s.k.to_u64()] = true } }
                     j.keep[at] = true
                     found.push(b)
@@ -136,7 +139,7 @@ fn Comper.counted(mut j: Comper, op: u32, ext: u32, n: u32, behind: u32) {
     j.s.d(0)
 }
 
-fn Comper.put_loops(mut j: Comper) {
+fn Comper.put_loops(mut j: Comper, p: Prog) {
     let loops = std.mem.take(mut j.loops)
     for n in 0..loops.len() {
         for h in 0..j.hooks.len() {
@@ -147,7 +150,7 @@ fn Comper.put_loops(mut j: Comper) {
         }
         let w = Scribe { ways: [], outs: [], at: Vec.filled(loops[n].blks.len(), 0u32) }
         for _ in loops[n].snaps { w.outs.push([]) }
-        j.put_loop(loops[n], mut w)
+        j.put_loop(p, loops[n], mut w)
     }
     j.loops = loops
 }
@@ -422,6 +425,32 @@ fn Comper.put_step(mut j: Comper, b: Best, mut w: Scribe, n: u32) {
     match x.op {
         .Phi | .Sure => {}
         .Home => j.fetch(b, mut w, n, REGS, NONE, at_reg(x.imm.to_u32()), false)
+        .Back if x.x != NONE => j.fetch(b, mut w, n, REGS, NONE, at_reg(x.imm.to_u32()), false)
+        .Back => {
+            let at = at_reg(x.imm.to_u32())
+            match held(x.t) {
+                H_DBL => {
+                    let to = b.goal(n, 0)
+                    j.s.rm(0xf2, false, MOVSD_LOAD, to, REGS, at + 8)
+                    j.keep_from(b, n, to)
+                }
+                H_INT => {
+                    j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at + 8)
+                    j.s.rr(0xf2, false, 0x0f2c, RAX, 1)
+                    j.keep_from(b, n, RAX)
+                }
+                H_ANY => {
+                    let to = b.goal(n, 0)
+                    j.both(to, REGS, NONE, at)
+                    j.keep_from(b, n, to)
+                }
+                _ => {
+                    let to = b.goal(n, RDX)
+                    j.s.load32(to, REGS, at + 8)
+                    j.keep_from(b, n, to)
+                }
+            }
+        }
         .AddI | .SubI | .AddW | .SubW | .AndW | .OrW | .XorW => {
             if x.op is .AddW && j.lea_sum(b, n) { return }
             // Right where it goes, unless the way out still needs what is there, or the other operand is.
@@ -1540,14 +1569,62 @@ fn Best.empty(b: Best, x: u32) -> bool {
     true
 }
 
-fn Comper.put_loop(mut j: Comper, b: Best, mut w: Scribe) {
+/// Lets the ordinary code do instruction `k`, in between: all it reads is in memory, and there it leaves what it makes.
+@overflow(wrap)
+fn Comper.apart(mut j: Comper, p: Prog, k: u32) {
+    let ip = j.start + k
+    j.s.load(ICS, RBX, j.l.ic)
+    j.state = []
+    j.before = []
+    j.alone()
+    j.fresh = (NONE, NONE, 0)
+    j.filling = (NONE, 0, 0)
+    j.held = (NONE, NONE)
+    j.atoms.clear()
+    j.odd = j.notes[k.to_u64()] == IC_ODD
+    j.one(p, ip, j.code[k.to_u64()])
+    j.odd = false
+    let slow = std.mem.take(mut j.slow)
+    let ends: Vec<u32> = [j.s.jmp()]
+    for x in std.mem.take(mut j.later) {
+        j.long_way(x)
+        slow.append_move(move std.mem.take(mut j.slow))
+    }
+    if slow.len() != 0 {
+        for at in slow { j.s.land(at) }
+        if does(j.code[k.to_u64()].op) {
+            let w = j.ctx[k.to_u64()]
+            if w != 0 {
+                j.mat(w)
+                j.s.lea(REGS, REGS, at_reg(j.within[w.to_u64()].off))
+            }
+            j.s.set(RAX, j.real(ip))
+            j.stub(SLOW)
+            if w != 0 {
+                j.s.lea(REGS, REGS, 0 - at_reg(j.within[w.to_u64()].off))
+                j.unmat(ip)
+            }
+            ends.push(j.s.jmp())
+        } else { j.leave(ip) }
+    }
+    j.look_up_views()
+    j.land_all(ends)
+    j.state = []
+}
+
+fn Comper.put_loop(mut j: Comper, p: Prog, b: Best, mut w: Scribe) {
     for n in 0..b.line.len() {
         let x = b.line[n]
         w.at[x.to_u64()] = j.s.at()
         if b.empty(x) && n != 0 { continue }
         let q = b.blks[x.to_u64()].quest
         if b.texts[x.to_u64()] { q.kind = Q_TEXT }
-        for m in b.blks[x.to_u64()].nodes { if b.needed[m.to_u64()] && !(q.kind == Q_TEXT && m == q.a) { j.put_step(b, mut w, m) } }
+        for m in b.blks[x.to_u64()].nodes { if b.needed[m.to_u64()] && !(q.kind == Q_TEXT && m == q.a) {
+            if b.is(m).op is .Away {
+                for (r, y) in b.snaps[b.is(m).x.to_u64()].list { j.store(b, y, REGS, NONE, at_reg(r)) }
+                j.apart(p, b.is(m).imm.to_u32())
+            } else { j.put_step(b, mut w, m) }
+        } }
         // The next block that is there at all.
         let next = NONE
         let k = n + 1

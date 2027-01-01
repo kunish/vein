@@ -153,6 +153,10 @@ enum N {
     StoreCell
     Test
     Poll
+    /// Instruction `imm` is done by the ordinary code: all that is still needed is written back before, and what a register has is read
+    /// again behind it.
+    Away
+    Back
     /// A new object, see `Head`; and one more property for it.
     New
     Grow
@@ -207,7 +211,8 @@ const ODD_GONE: u32 = 0xc000_0000
 /// The same, but only because that instruction had never been run when the loop was compiled. After some times there is more to know.
 const ODD_NEW: u32 = 0x4000_0000
 
-/// A value a register is given: at the beginning (0), where ways meet (1), or by instruction `k` (2). `want` says what it is used
+/// A value a register is given: at the beginning (0), where ways meet (1), or by instruction `k` (2); behind an instruction that was
+/// done by the ordinary code it is what it was (3), or what that made (4). `want` says what it is used
 /// for: W_ below.
 struct Val { kind: u32, k: u32, reg: u32, blk: u32, t: u32, want: u32, args: Vec<u32> }
 
@@ -247,7 +252,7 @@ const OUT: u32 = 0x8000_0000
 fn Blk.new(from: u32, key: u32) -> Blk { Blk { from, to: from, jump: NONE, yes: NONE, no: NONE, preds: [], turn: NONE, dom: NONE, order: NONE, ins: [], outs: [], nodes: [], quest: Quest { kind: Q_NONE, a: NONE, b: NONE, cc: 0 }, key, parts: [], yes_out: NONE, no_out: NONE } }
 
 /// A loop: the block it begins with, the one before it, the one it lies in; the parts of memory it writes to.
-struct Turn { head: u32, pre: u32, up: u32, deep: u32, has: Vec<bool>, writes: u64, snap: u32 }
+struct Turn { head: u32, pre: u32, up: u32, deep: u32, has: Vec<bool>, writes: u64, snap: u32, away: bool }
 
 /// The parts of memory that are told apart: how long lists are and where, what is in them, variables, typed arrays; and then the
 /// places for properties.
@@ -323,6 +328,11 @@ struct Best {
     needed: Vec<bool>
     /// The blocks that end with such a question.
     texts: Vec<bool>
+    /// Whether instructions that can not be done here are left to the ordinary code, and which.
+    far: bool
+    away: Vec<bool>
+    /// The values that are in memory as well, where their register is.
+    kept: Vec<bool>
     lazy: Vec<bool>
     loc: Vec<u32>
     /// The blocks in the order they are written, and where each begins.
@@ -622,6 +632,33 @@ fn Comper.def_of(j: Comper, k: u32) -> u32 {
     if j.code[m.to_u64()].op is .Make && k - m <= j.code[m.to_u64()].c { m } else { NONE }
 }
 
+/// Whether an instruction can be left to the ordinary code for a moment: it was run before, it goes on behind itself, and it is known
+/// which registers it has to do with.
+fn Best.goes_away(b: Best, j: Comper, k: u32) -> bool {
+    let x = k.to_u64()
+    let op = j.code[x].op
+    if j.begins[x] != NONE || j.def_of(k) != NONE || k >= b.hi || x != 0 && j.reals[x - 1] == j.reals[x] || j.reals[x + 1] == j.reals[x] { return false }
+    if op is .Call | .CallArr | .New | .Get | .Set | .SetIdx | .GetIdx | .GetGlobal { return j.notes[x] != NONE }
+    op is .Push | .Array | .Object | .Closure | .ToStr | .ToKey | .In | .InstanceOf | .Eq | .Ne | .Add | .Typeof | .GetLen | .GetUp | .SetUp | .GetCell | .SetCell | .Big
+}
+
+/// Whether it is worth doing a loop here although it has such instructions: what else there is has to make up for what it costs to write
+/// everything back and read it again.
+fn Best.pays(b: Best, j: Comper) -> bool {
+    let (sum, cost) = (0u64, 0u64)
+    for x in 1..b.blks.len() {
+        if b.blks[x].order == NONE { continue }
+        let heavy = 1u64
+        let u = b.blks[x].turn
+        while u != NONE {
+            heavy = heavy * 4
+            u = b.turns[u.to_u64()].up
+        }
+        for k in b.blks[x].from..b.blks[x].to { if b.away[(k - b.lo).to_u64()] { cost += heavy } else { sum += heavy * saved(j.code[k.to_u64()].op).to_u64() } }
+    }
+    sum >= cost * AWAY_COST
+}
+
 /// Takes the instructions from the loop's first apart into blocks. False if there is no way round.
 fn Best.cut(mut b: Best, j: Comper, p: Prog) -> bool {
     b.blks = []
@@ -645,8 +682,13 @@ fn Best.cut(mut b: Best, j: Comper, p: Prog) -> bool {
                 break
             }
             if !b.able(j, p, k) {
-                yes = OUT | k
-                break
+                if !b.far || !b.goes_away(j, k) {
+                    yes = OUT | k
+                    break
+                }
+                b.away[(k - b.lo).to_u64()] = true
+                k += 1
+                continue
             }
             let i = j.code[k.to_u64()]
             k += 1
@@ -804,7 +846,7 @@ fn Best.find_turns(mut b: Best) -> bool {
             for y in 0..b.turns.len() { if b.turns[y].head == t { at = y.to_u32() } }
             if at == NONE {
                 at = b.turns.len().to_u32()
-                b.turns.push(Turn { head: t, pre: NONE, up: NONE, deep: 1, has: Vec.filled(n, false), writes: 0, snap: NONE })
+                b.turns.push(Turn { head: t, pre: NONE, up: NONE, deep: 1, has: Vec.filled(n, false), writes: 0, snap: NONE, away: false })
                 b.turns[at.to_u64()].has[t.to_u64()] = true
             }
             let todo: Vec<u32> = [x]
@@ -964,6 +1006,15 @@ fn Best.name(mut b: Best, j: Comper, p: Prog, l: Lives) {
             // Arguments that a function put in was not given.
             if i.op is .Call | .CallArr | .New && j.begins[k.to_u64()] != NONE { for n in b.given_from(j, k)..b.params(j, k) { list.push(i.b + 2 + n) } }
             if i.op is .New { list.push(i.b + 1) }
+            if b.away[(k - b.lo).to_u64()] {
+                list = []
+                for r in b.regs { if l.has(k + 1, r) { list.push(r) } }
+                let u = b.blks[x].turn
+                while u != NONE {
+                    b.turns[u.to_u64()].away = true
+                    u = b.turns[u.to_u64()].up
+                }
+            }
             for r in list {
                 let u = b.blks[x].turn
                 while u != NONE {
@@ -1000,6 +1051,19 @@ fn Best.name(mut b: Best, j: Comper, p: Prog, l: Lives) {
             let i = j.code[k.to_u64()]
             let m = parts_of(i.op)
             let at = (k - b.lo).to_u64()
+            if b.away[at] {
+                // What it reads it finds in memory.
+                let made = if m & W_A != 0 || i.op is .Closure { b.rid[i.a.to_u64()] } else { NONE }
+                for r in 0..count.to_u32() {
+                    let had = cur[r.to_u64()]
+                    cur[r.to_u64()] = NONE
+                    if !l.has(k + 1, b.regs[r.to_u64()]) { continue }
+                    let v = b.val(if r == made { 4 } else { 3 }, k, r, x)
+                    if r == made { b.def[at] = v } else { b.vals[v.to_u64()].args.push(had) }
+                    cur[r.to_u64()] = v
+                }
+                continue
+            }
             if m & R_A != 0 { b.ua[at] = cur[b.rid[i.a.to_u64()].to_u64()] }
             if m & R_B != 0 { b.ub[at] = cur[b.rid[i.b.to_u64()].to_u64()] }
             if m & R_C != 0 { b.uc[at] = cur[b.rid[i.c.to_u64()].to_u64()] }
@@ -1081,6 +1145,18 @@ fn Best.name(mut b: Best, j: Comper, p: Prog, l: Lives) {
         for q in b.blks[b.vals[v].blk.to_u64()].preds { args.push(b.blks[q.to_u64()].outs[b.vals[v].reg.to_u64()]) }
         b.vals[v].args = args
     }
+    // What came from memory and was not changed since is still there.
+    b.kept = []
+    for v in b.vals { b.kept.push(v.kind != 2) }
+    loop {
+        let changed = false
+        for v in 0..b.vals.len() {
+            if b.vals[v].kind != 1 || !b.kept[v] { continue }
+            for a in b.vals[v].args { if a == NONE || !b.kept[a.to_u64()] || b.vals[a.to_u64()].reg != b.vals[v].reg { b.kept[v] = false } }
+            if !b.kept[v] { changed = true }
+        }
+        if !changed { break }
+    }
 }
 
 /// Which register has the function an instruction belongs to, if that is one of many put in here; else NONE.
@@ -1129,6 +1205,7 @@ fn Best.wants(mut b: Best, j: Comper) {
         let always = b.always(x)
         for k in b.blks[x.to_u64()].from..b.blks[x.to_u64()].to {
             let at = (k - b.lo).to_u64()
+            if b.away[at] { continue }
             let i = j.code[k.to_u64()]
             let list: Vec<(u32, u32)> = match i.op {
                 .JLt | .JNLt | .JLe | .JNLe => [(b.ua[at], W_NUM | W_PLACE), (b.ub[at], W_NUM | W_PLACE)]
@@ -1158,7 +1235,7 @@ fn Best.wants(mut b: Best, j: Comper) {
             for (v, w) in list {
                 if v == NONE { continue }
                 // Only what is certainly asked for: or in the block that has it.
-                if always || b.vals[v.to_u64()].blk == x && b.vals[v.to_u64()].kind == 2 { b.ask(v, w) } else { b.ask(v, w & W_PLACE) }
+                if always || b.vals[v.to_u64()].blk == x && b.vals[v.to_u64()].kind is 2 | 4 { b.ask(v, w) } else { b.ask(v, w & W_PLACE) }
             }
         }
     }
@@ -1169,7 +1246,7 @@ fn Best.wants(mut b: Best, j: Comper) {
             let w = b.vals[v].want
             if w == 0 { continue }
             let list: Vec<(u32, u32)> = []
-            if b.vals[v].kind == 1 { for a in b.vals[v].args { list.push((a, w)) } } else if b.vals[v].kind == 2 && w & W_PLACE != 0 {
+            if b.vals[v].kind is 1 | 3 { for a in b.vals[v].args { list.push((a, w)) } } else if b.vals[v].kind == 2 && w & W_PLACE != 0 {
                 let k = b.vals[v].k
                 let at = (k - b.lo).to_u64()
                 if j.code[k.to_u64()].op is .Add | .Sub | .Mul | .Div | .AddN | .SubN | .Inc | .Dec | .ToNumeric | .Plus {
@@ -1314,6 +1391,10 @@ fn Best.enters(b: Best, v: u64, a: u32) -> bool { a != NONE && b.vals[a.to_u64()
 /// Says of every value what it is.
 fn Best.types(mut b: Best, j: Comper, p: Prog) {
     for v in 0..b.vals.len() {
+        if b.vals[v].kind == 4 {
+            b.vals[v].t = if j.flaws[b.vals[v].k.to_u64()] & 15 != 0 { T_ANY } else { wish(b.vals[v].want) }
+            continue
+        }
         if b.vals[v].kind != 0 { continue }
         b.vals[v].t = if b.careful > 1 { T_ANY } else { b.hoped(j, b.vals[v].reg, b.vals[v].want) }
     }
@@ -1324,7 +1405,7 @@ fn Best.types(mut b: Best, j: Comper, p: Prog) {
         let changed = false
         for v in 0..b.vals.len() {
             let t = b.vals[v].t
-            if b.vals[v].kind == 2 { t |= b.made(j, p, v.to_u32()) } else if b.vals[v].kind == 1 {
+            if b.vals[v].kind == 2 { t |= b.made(j, p, v.to_u32()) } else if b.vals[v].kind == 3 { t |= b.ty(b.vals[v].args[0]) } else if b.vals[v].kind == 1 {
                 for a in b.vals[v].args {
                     if first[v] && b.enters(v, a) && b.careful < 2 { continue }
                     t |= b.ty(a)

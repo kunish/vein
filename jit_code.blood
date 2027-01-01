@@ -145,7 +145,7 @@ struct Comper {
     /// have whole numbers right now.
     tallies: Vec<u32>
     counts: Vec<(u32, u32, u32)>
-    flaws: Vec<u8>
+    flaws: Vec<u16>
     peeks: Vec<bool>
     /// Where the names of the types of typed arrays are, as numbers of strings.
     tags: u64
@@ -1338,6 +1338,21 @@ fn Comper.steady(j: Comper, p: Prog, to: u64, r: u32) -> bool {
     true
 }
 
+/// What it takes to find out about a typed array that is not the one seen last.
+fn Comper.look_up_views(mut j: Comper) {
+    for (from, again, ip, at, t) in std.mem.take(mut j.views) {
+        j.s.land(from)
+        j.s.lea(R10, RBX, at)
+        j.s.set(RDX, t)
+        j.stub(if t == 9 { VIEW_BYTES } else { VIEW })
+        let bad = j.s.jcc(CC_B)
+        j.bads.push((bad, ip))
+        j.s.load32(RAX, R10, 0)
+        let on = j.s.jmp()
+        j.s.aim(on, again)
+    }
+}
+
 @overflow(wrap)
 fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
     let f = fun.to_u64()
@@ -1471,17 +1486,7 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
         j.s.aim(on, on_with)
         j.leave(ip)
     }
-    for (from, again, ip, at, t) in std.mem.take(mut j.views) {
-        j.s.land(from)
-        j.s.lea(R10, RBX, at)
-        j.s.set(RDX, t)
-        j.stub(if t == 9 { VIEW_BYTES } else { VIEW })
-        let bad = j.s.jcc(CC_B)
-        j.bads.push((bad, ip))
-        j.s.load32(RAX, R10, 0)
-        let on = j.s.jmp()
-        j.s.aim(on, again)
-    }
+    j.look_up_views()
     j.epilogue(p, fun)
     if j.count != 0 {
         j.s.land(j.often)
@@ -1627,7 +1632,7 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
         j.s.aim(on, j.at[k.to_u64()])
         for b in bad { j.bads.push((b, start + k)) }
     }
-    j.put_loops()
+    j.put_loops(p)
     onward.append_copy(j.leaves)
     onward.append_copy(j.frames())
     let ways = Vec.filled<u32>(len.to_u64() + 1, NONE)
