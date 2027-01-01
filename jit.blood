@@ -2412,6 +2412,7 @@ pub fn Vm.at_rest(mut vm: Vm) {
     vm.redone = Map.new()
     vm.parts = Map.new()
     vm.costs = Map.new()
+    vm.posing = false
     // Different in every run; `Runtime.ready` sets them.
     vm.seed = 0
     vm.start = 0
@@ -3429,7 +3430,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     if vm.paper.cap() == 0 { vm.paper = Vec.with_capacity_u8(0x20_0000) }
     vm.name_tags()
     if vm.iter_shape.1 != NONE { vm.h.pinned.push(vm.iter_shape.1) }
-    let j = Comper { code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, mine: maker, supers, said, kinds, result: if vm.iter_shape.1 != NONE { (vm.iter_shape.0, vm.iter_shape.1, vm.h.shapes[vm.iter_shape.1.to_u64()].family) } else { (NONE, NONE, 0) } }
+    let j = Comper { code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, posing: vm.posing, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, mine: maker, supers, said, kinds, result: if vm.iter_shape.1 != NONE { (vm.iter_shape.0, vm.iter_shape.1, vm.h.shapes[vm.iter_shape.1.to_u64()].family) } else { (NONE, NONE, 0) } }
     for k in 0..size {
         // Where the code of functions called begins, once their arguments are all there.
         let n = notes_fun(j.notes[k])

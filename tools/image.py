@@ -91,6 +91,10 @@ for off, x in one[2].items():
             if q - p != shift and p >> 40 & 0xffff == q >> 40 & 0xffff == 0 and (q & (1 << 40) - 1) - (p & (1 << 40) - 1) == shift >> 8 and 0 <= (p & (1 << 40) - 1) - (one[0] >> 8) < len(b) >> 7 and len(askew | {p & (1 << 40) - 1}) < 4: askew.add(p & (1 << 40) - 1); struct.pack_into("<Q", x, 8 * i, p >> 56 << 56 if p >> 56 == q >> 56 else 0); continue
             # Or the lower half of an address in a library, before a small field that is the same: libraries lie elsewhere every time, but by whole pages. More than a few would be something real.
             if q - p != shift and p >> 32 == q >> 32 < 1 << 16 and (p ^ q) & 0xfff == 0 and p & 0xfff and len(lows) < 4: lows.append(off + 8 * i); struct.pack_into("<Q", x, 8 * i, p >> 32 << 32); continue
+            # Or its lower three bytes, where a field that is the same was put over the fourth: as far from where the stack begins in both runs.
+            if q - p != shift and p >> 24 == q >> 24 < 1 << 40 and abs(((p - one[4]) - (q - two[4]) + (1 << 23) & 0xffffff) - (1 << 23)) < 1 << 12: struct.pack_into("<Q", x, 8 * i, p >> 24 << 24); continue
+            # Or its upper four, where such a field was put over the first of them.
+            if q - p != shift and p >> 32 == q >> 32 and p & 255 == q & 255 and all(abs((v >> 8 & 0xffffff) - (at >> 24 & 0xffffff)) < 2 for v, at in ((p, one[4]), (q, two[4]))): struct.pack_into("<Q", x, 8 * i, p & ~0xffffff00); continue
             assert q - p == shift, f"not alike at {off + 8 * i:#x}: {p:#x} {q:#x}"
             places.append(off // 8 + i); struct.pack_into("<Q", x, 8 * i, p - one[0])
     body.append((off, x))

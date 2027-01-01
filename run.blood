@@ -15,10 +15,12 @@ pub fn Runtime.new(args: Vec<str>) -> Runtime needs { Host } fails { Broken } {
     vm.args = args.clone()
     vm.setup()
     let r = Runtime { vm, p: Prog.new(), files: Map.new(), given: .None, fault: "" }
+    r.vm.posing = true
     let f = r.add("vein:prelude", PRELUDE)?
     r.vm.join_modules(mut r.p)?
     if !r.start(f) { fail Broken { msg: r.report() } }
     r.vm.flush()
+    r.vm.posing = false
     r
 }
 
@@ -444,6 +446,7 @@ fn node_machine(args: Vec<str>, worker: u64) -> Runtime needs { Host } {
 
 /// Starts Node's library, whose program then runs to its end; with `picture`, only as far as every program is alike.
 fn Runtime.begin(mut r: Runtime, home: str, picture: bool) needs { Host } fails { Broken } {
+    r.vm.posing = picture
     let f = r.add("vein:prelude", PRELUDE[0..CORE_LEN])?
     r.vm.join_modules(mut r.p)?
     if !r.start(f) { fail Broken { msg: r.report() } }

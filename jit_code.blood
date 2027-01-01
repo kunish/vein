@@ -205,6 +205,8 @@ struct Comper {
     broke: bool
     /// Whether to know nothing at labels: guesses about this function have been wrong too often.
     plain: bool
+    /// See `Vm.posing`.
+    posing: bool
     /// Jumps from checks that failed, and the instruction to go on with.
     bads: Vec<(u32, u32)>
     held: (u32, u32)

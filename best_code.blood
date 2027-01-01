@@ -1741,6 +1741,7 @@ fn Comper.miscounted(mut j: Comper, b: Best, n: u64) {
         j.s.d(TOO_OFTEN)
         return j.s.land(few)
     }
+    if j.posing { return j.counted(0xff, 0, b.tally, 0) }
     // rdtsc
     j.s.b(0x0f)
     j.s.b(0x31)
