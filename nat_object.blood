@@ -191,7 +191,7 @@ fn n_Object_assign(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fai
         let src = vm.arg(a, i)
         if src is .Undef | .Null { continue }
         let from = vm.to_object(mut p, src)?
-        if vm.assign_plain(o, from) { continue }
+        if vm.join(o, from, [], true) || vm.assign_plain(o, from) { continue }
         for k in vm.key_list(mut p, from)? {
             let v: Value = match vm.own(mut p, from, k)? {
                 .None => continue

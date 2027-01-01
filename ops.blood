@@ -220,6 +220,34 @@ fn Vm.learn(mut vm: Vm, key: u32, c: Cache) {
     vm.learn_for_all(key, c)
 }
 
+/// Instruction `ip` gave an object literal a property it already had, as in `{ ...o, a: 1 }`: that is as good as setting it, and
+/// noted like that.
+@inline(never)
+fn Vm.learn_again(mut vm: Vm, p: Prog, ip: u64, o: u32) {
+    let (i, s) = (p.code[ip - 1], vm.h.objs[o.to_u64()].shape)
+    let at = vm.h.find(o, i.b)
+    if at == NONE || at >> 24 != P_ALL.to_u32() || vm.h.shapes[s.to_u64()].dict || !(vm.h.objs[o.to_u64()].kind is .Plain) { return }
+    let k = ip - 1
+    while k != 0 && ip - k < 200 {
+        k -= 1
+        let x = p.code[k]
+        if x.a == i.a && x.op is .Object | .Make { return vm.learn(i.b | POLY_SET, Cache { shape: s, slot: at & 0xffffff, holder: NONE, epoch: 0 }) }
+        if x.op is .Ret | .RetUndef { return }
+    }
+}
+
+/// Gives an object a property of its own, as literals and classes do, and notes how that went.
+@inline(never)
+fn Vm.def_op(mut vm: Vm, mut p: Prog, o: u32, key: u32, v: Value) needs { Host } fails { Thrown } {
+    let (x, at) = (o.to_u64(), vm.ip)
+    let (was, had) = (vm.h.objs[x].shape, vm.h.slot_len(x))
+    if !vm.create(mut p, o, key, v, P_ALL)? { fail vm.type_error(mut p, "Cannot define property ${vm.name_of(key)}, object is not extensible") }
+    vm.ip = at
+    let now = vm.h.objs[x].shape
+    if was != now && vm.h.slot_len(x) == had + 1 && !vm.h.shapes[now.to_u64()].dict { vm.learn(key | POLY_DEF, Cache { shape: was, slot: vm.h.shapes[now.to_u64()].family, holder: now, epoch: 0 }) }
+    if was == now && vm.h.slot_len(x) == had { vm.learn_again(p, at, o) }
+}
+
 fn Vm.learn_for_all(mut vm: Vm, key: u32, c: Cache) {
     if vm.poly.len() != 0 {
         let i = poly_at(c.shape, key)
@@ -874,6 +902,74 @@ fn Vm.class(mut vm: Vm, mut p: Prog, a: u64, fun: u32, parent: Option<Value>, ba
     vm.h.put(q, A_CONSTRUCTOR, k, P_HIDDEN)
 }
 
+/// Objects of layout `from` copied into ones of layout `to`: property number `k` goes to place `to_slot[k]`, where there may be something already
+/// or, one after the other, behind the last; `LEFT_OUT` goes nowhere. In the end the layout is `end`, or NONE if it is not as simple as that.
+pub struct Join { pub from: u32, pub to: u32, pub sets: bool, pub epoch: u32, pub skip: Vec<u32>, pub end: u32, pub to_slot: Vec<u16> }
+const LEFT_OUT: u16 = 0xffff
+const JOINS: u64 = 256
+
+@overflow(wrap)
+fn join_at(s: u32, t: u32, k: u32) -> u64 { (((s * POLY_A) ^ (t * POLY_B) ^ (k * 0x9e37_79b1)) >> 24).to_u64() }
+
+/// Gives object `o` all properties `from` has but for those in `skip`: defines them, or sets them if `sets`. False if it did nothing.
+fn Vm.join(mut vm: Vm, o: u32, from: u32, skip: [u32], sets: bool) -> bool {
+    let (i, q) = (o.to_u64(), from.to_u64())
+    if sets && vm.pure != 0 { return false }
+    if o == from || !(vm.h.objs[i].kind is .Plain) || !(vm.h.objs[q].kind is .Plain) || vm.h.objs[i].flags & F_NO_ADD != 0 { return false }
+    if !(vm.h.dicts[q] is .None) || !(vm.h.dicts[i] is .None) { return false }
+    let (s, t) = (vm.h.objs[q].shape, vm.h.objs[i].shape)
+    if vm.joins.len() == 0 { vm.joins = Vec.filled(JOINS, Join { from: NONE, to: NONE, sets: false, epoch: 0, skip: [], end: NONE, to_slot: [] }) }
+    let at = join_at(s, t, if skip.len() != 0 { skip[0] } else { 0 })
+    let hit = vm.joins[at].from == s && vm.joins[at].to == t && vm.joins[at].sets == sets && vm.joins[at].epoch == vm.h.epoch && vm.joins[at].skip.len() == skip.len()
+    if hit { for k in 0..skip.len() { if vm.joins[at].skip[k] != skip[k] { hit = false } } }
+    if !hit { vm.joins[at] = vm.plan_join(s, t, skip, sets, vm.h.proto(o)) }
+    let end = vm.joins[at].end
+    if end == NONE { return false }
+    vm.h.touch(i)
+    let had = vm.h.slot_len(i)
+    let n = vm.joins[at].to_slot.len()
+    for k in 0..n {
+        let d = vm.joins[at].to_slot[k]
+        if d == LEFT_OUT { continue }
+        let v = vm.h.slot(q, k)
+        if d.to_u64() < had { vm.h.slot_put(i, d.to_u64(), v) } else { vm.h.slot_push(i, v) }
+    }
+    if end != t { vm.h.reshape(i, end) }
+    vm.h.debt += (vm.h.slot_len(i) - had) * 16
+    true
+}
+
+@inline(never)
+fn Vm.plan_join(mut vm: Vm, s: u32, t: u32, skip: [u32], sets: bool, up: u32) -> Join {
+    let r = Join { from: s, to: t, sets, epoch: vm.h.epoch, skip: skip.to_vec(), end: NONE, to_slot: [] }
+    if vm.h.shapes[s.to_u64()].dict || vm.h.shapes[t.to_u64()].dict { return r }
+    // Setting asks what it inherits from.
+    if sets && up != NONE && (up != vm.protos[P_OBJECT] || vm.h.proto(up) != NONE) { return r }
+    let end = t
+    for (k, f) in vm.h.shape_keys(s) {
+        if f != P_ALL || !(vm.h.atoms.kinds[k.to_u64()] is .Text | .Symbol) || vm.h.atoms.index[k.to_u64()] != NO_INDEX { return r }
+        let out = false
+        for x in skip { if x == k { out = true } }
+        if out {
+            r.to_slot.push(LEFT_OUT)
+            continue
+        }
+        if sets && up != NONE && vm.h.find(up, k) != NONE { return r }
+        let has = vm.h.find_in_shape(end, k)
+        if has != NONE {
+            if (has >> 24).to_u8() != P_ALL { return r }
+            r.to_slot.push((has & 0xffff).to_u16())
+            continue
+        }
+        if vm.h.shapes[end.to_u64()].count >= 64 || vm.h.shapes[end.to_u64()].next.len() >= 250 { return r }
+        r.to_slot.push(vm.h.shapes[end.to_u64()].count.to_u16())
+        end = vm.h.shape_after(end, k, P_ALL, true)
+        if vm.h.shapes[end.to_u64()].dict { return r }
+    }
+    r.end = end
+    r
+}
+
 pub fn Vm.copy_props(mut vm: Vm, mut p: Prog, o: u32, src: Value, skip: Vec<u32>) needs { Host } fails { Thrown } {
     let from = match src {
         .Obj(x) => x
@@ -910,6 +1006,7 @@ pub fn Vm.copy_props(mut vm: Vm, mut p: Prog, o: u32, src: Value, skip: Vec<u32>
             return
         }
     }
+    if vm.join(o, from, skip.view_of(), false) { return }
     for (k, f) in vm.own_keys(mut p, from)? {
         if f & P_ENUM == 0 || skip.contains(k) { continue }
         let v = vm.get(mut p, src, k)?

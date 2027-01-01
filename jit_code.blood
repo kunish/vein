@@ -4752,9 +4752,21 @@ fn Comper.iter_on(mut j: Comper, ip: u32, a: u32, b: u32, c: u32, apart: bool) {
         j.s.rm(0, true, 0x03, R9, R8, l.tkeys)
         j.s.is8(R9, 0, V_HOLE)
         let found = j.s.jcc(CC_NE)
-        j.s.imm(true, 0, RCX, 1)
+        // The first of all may tell how far it goes on like that, see `Heap.table_delete`.
+        j.s.rr(0, true, 0x85, RCX, RCX)
+        let later = j.s.jcc(CC_NE)
+        j.s.load(R10, R8, l.tvals)
+        j.s.is8(R10, 0, V_NUM)
+        let silent = j.s.jcc(CC_NE)
+        // cvttsd2si rcx, [r10 + 8]
+        j.s.rm(0xf2, true, 0x0f2c, RCX, R10, 8)
         let back = j.s.jmp()
         j.s.aim(back, again)
+        j.s.land(later)
+        j.s.land(silent)
+        j.s.imm(true, 0, RCX, 1)
+        let back2 = j.s.jmp()
+        j.s.aim(back2, again)
         j.s.land(found)
         if what != 1 { j.s.rm(0, true, 0x03, R10, R8, l.tvals) }
         j.iter_far(ip, b, c, end, apart)

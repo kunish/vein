@@ -370,12 +370,13 @@ fn exec(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } {
                         vm.h.debt += 16
                         continue
                     }
+                    if vm.h.objs[x].shape == k.shape && k.holder == NONE {
+                        vm.h.touch(x)
+                        vm.h.slot_put(x, k.slot.to_u64(), vm.regs[c])
+                        continue
+                    }
                     vm.ip = ip
-                    let was = vm.h.objs[x].shape
-                    let had = vm.h.slot_len(x)
-                    if !vm.create(mut p, o, ib, vm.regs[c], P_ALL)? { fail vm.type_error(mut p, "Cannot define property ${vm.name_of(ib)}, object is not extensible") }
-                    let now = vm.h.objs[x].shape
-                    if was != now && vm.h.slot_len(x) == had + 1 && !vm.h.shapes[now.to_u64()].dict { vm.learn(ib | POLY_DEF, Cache { shape: was, slot: vm.h.shapes[now.to_u64()].family, holder: now, epoch: 0 }) }
+                    vm.def_op(mut p, o, ib, vm.regs[c])?
                 }
             }
             .GetIdx => {
@@ -925,6 +926,7 @@ fn Vm.do_it(mut vm: Vm, mut p: Prog, i: Ins, ip: u64) -> u64 needs { Host } fail
         .GetGlobal => if vm.global_op(mut p, a, i.b)? { return AHEAD | vm.ip }
         .GetLen => if vm.get_op(mut p, a, vm.regs[b], A_LENGTH)? { return AHEAD | vm.ip }
         .Set => if vm.set_op(mut p, vm.regs[a], i.b, vm.regs[c])? { return AHEAD | vm.ip }
+        .Def => if vm.regs[a] is .Obj(o) { vm.def_op(mut p, o, i.b, vm.regs[c])? }
         .GetIdx => {
             vm.note_name(ip, vm.regs[b], vm.regs[c])
             if vm.get_idx(mut p, a, vm.regs[b], vm.regs[c])? { return AHEAD | vm.ip }
@@ -1095,7 +1097,7 @@ fn Vm.instance_op(mut vm: Vm, mut p: Prog, ip: u64, a: u64, b: u64, c: u64) need
 /// Which instructions `do_one` does. The rest may end the run, or go on elsewhere.
 fn does(op: Op) -> bool {
     match op {
-        .Call | .Get | .GetLen | .Set | .GetIdx | .SetIdx | .Add | .AddN | .Lt | .Gt | .Le | .Ge | .SEq | .SNe | .Shl | .Shr | .UShr | .Exp | .Mod | .Closure | .Nest | .Late | .Wake | .GetCell | .GetUp | .Object | .Array | .NewCell | .FreshCell | .GetGlobal | .ToStr | .Keys | .StillIn | .IterNext | .PairNext | .IterInit | .IterClose => true
+        .Call | .Get | .GetLen | .Set | .Def | .GetIdx | .SetIdx | .Add | .AddN | .Lt | .Gt | .Le | .Ge | .SEq | .SNe | .Shl | .Shr | .UShr | .Exp | .Mod | .Closure | .Nest | .Late | .Wake | .GetCell | .GetUp | .Object | .Array | .NewCell | .FreshCell | .GetGlobal | .ToStr | .Keys | .StillIn | .IterNext | .PairNext | .IterInit | .IterClose => true
         .Regex | .TypeofGlobal | .SelfThis | .Eq | .Ne | .In | .InstanceOf | .Plus | .BitNot | .Typeof | .ToNumeric | .Del | .DelIdx | .GetSuper | .GetPriv | .SetPriv | .AddPriv | .HasPriv => true
         .PushHole | .PushAll | .DefIdx | .SetName | .DefMethod | .CopyProps | .CopyRest | .SetHome | .New | .NewArr | .CallArr | .Callee | .Home | .NewTarget | .Shift | .Args | .Rest | .ArgCount | .Template | .Keep | .Lend | .Drop | .Gift | .Ask | .Take | .Leave => true
         _ => false

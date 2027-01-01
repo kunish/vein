@@ -1443,7 +1443,8 @@ fn Vm.step_pair(mut vm: Vm, o: u32) -> Option<(Value, Value)> {
     if vm.h.objs[i].kind is .MapIter {
         if vm.h.rest[m].table is .Some(b) {
             let n = b.view().keys.len()
-            while k < n && b.view().keys[k] is .Hole { k += 1 }
+            if k == 0 && n != 0 && b.view().keys[0] is .Hole && b.view().vals[0] is .Num(f) { k = f.to_u64() }
+                while k < n && b.view().keys[k] is .Hole { k += 1 }
             if k < n {
                 let r = (b.view().keys[k], b.view().vals[k])
                 vm.h.go_to(i, (k + 1).to_f64())
@@ -1506,6 +1507,7 @@ pub fn Vm.step(mut vm: Vm, mut p: Prog, o: u32) -> Option<Value> needs { Host } 
             let found: Option<(Value, Value)> = .None
             if vm.h.rest[m.to_u64()].table is .Some(b) {
                 let n = b.view().keys.len()
+                if k == 0 && n != 0 && b.view().keys[0] is .Hole && b.view().vals[0] is .Num(f) { k = f.to_u64() }
                 while k < n && b.view().keys[k] is .Hole { k += 1 }
                 if k < n { found = .Some((b.view().keys[k], b.view().vals[k])) }
             }

@@ -2907,6 +2907,10 @@ fn Vm.unfold(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32) {
             u.add(Ins { op: .Fixed, a: i.a + off, b: home, c: 0 }, ip, w)
             continue
         }
+        if i.op is .Def && vm.ic[ip.to_u64() + 1].shape < IC_CALL && vm.ic[ip.to_u64() + 1].holder == NONE {
+            // See `Vm.learn_again`.
+            i.op = .Set
+        }
         let here = u.code.len()
         u.add(if w == 0 { i } else { moved(i, off) ?? i }, ip, w)
         if i.op is .Call | .CallArr | .New && u.inner { vm.unfold_call(p, mut u, w, i, ip, here, NONE) }

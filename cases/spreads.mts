@@ -1,0 +1,19 @@
+// Objects made of others: every order of old and new names, getters, symbols, numbers as names, many properties, what is inherited, and in loops.
+const out: unknown[] = [], S = Symbol('s'); let got = 0
+const show = (o: any) => JSON.stringify(Reflect.ownKeys(o).map((k) => { const d = Object.getOwnPropertyDescriptor(o, k)!; return [String(k), 'value' in d ? d.value : 'pair', +d.writable!, +d.enumerable!, +d.configurable!] }))
+const wide = (n: number, p = 'p') => { const o: any = {}; for (let i = 0; i < n; i++) o[p + i] = i; return o }
+const mk: [string, () => any][] = [
+  ['ab', () => ({ a: 1, b: 2 })], ['ba', () => ({ b: 3, a: 4 })], ['none', () => ({})], ['five', () => ({ v: 1, w: 2, x: 3, y: 4, z: 5 })], ['nine', () => wide(9)], ['seventy', () => wide(70)], ['mix', () => ({ b: 5, p3: 6, q: 7 })],
+  ['get', () => ({ a: 1, get g() { got++; return 'g' + got } })], ['sym', () => ({ [S]: 1, b: 2 })], ['num', () => ({ b: 1, 7: 'seven', 1: 'one' })], ['hid', () => Object.defineProperty({ a: 1 }, 'h', { value: 9 })], ['froz', () => Object.freeze({ a: 8, k: 9 })], ['bare', () => Object.assign(Object.create(null), { a: 1, n: 2 })],
+  ['cls', () => new (class { a = 1; c = 2; m() { } })], ['arr', () => [1, 2]], ['str', () => 'hi'], ['proto', () => JSON.parse('{"__proto__":1,"a":2}')], ['gone', () => { const o: any = { a: 1, b: 2, c: 3 }; delete o.b; return o }], ['undef', () => undefined], ['fn', () => Object.assign(() => 1, { b: 9 })]]
+for (const [n1, f] of mk) for (const [n2, g] of mk) { let r = ''; for (let i = 0; i < 3; i++) { const a = f(), b = g(); const all = [{ ...a, ...b }, { z: i, ...a }, { ...a, b: i }, { ...b, ...a, a: 'own', zz: 1 }, Object.assign({}, a, b), Object.assign({ b: 0, q: 1 }, b)]; if (a) { const { a: _, ...rest } = a; all.push(rest); const k = i ? 'b' : 'v', { [k]: __, ...rest2 } = a; all.push(rest2) } r = all.map(show).join(';') } let h = 0; for (let i = 0; i < r.length; i++) h = (h * 31 + r.charCodeAt(i)) | 0; out.push(`${n1}+${n2} ${h} ${r.length}`) }
+out.push(got)
+// Setting asks what is inherited, defining does not.
+const proto = { set a(v: number) { got += v }, get b() { return 1 } }; for (let i = 0; i < 4; i++) { const o = Object.assign(Object.create(proto), { a: 5, c: 1 }); out.push(show(o), show({ ...o, a: 1 })); try { Object.assign(Object.create(proto), { b: 1 }) } catch (e: any) { out.push(e.name) } } out.push(got)
+const before = []; for (let i = 0; i < 6; i++) { if (i === 3) Object.defineProperty(Object.prototype, 'late', { set(v) { got += 100 * v }, configurable: true }); before.push(show(Object.assign({ x: 1 }, { late: 1, y: 2 })), show({ x: 1, ...{ late: 1 } })) } delete (Object.prototype as any).late; out.push(before, got)
+// In loops, with values of all kinds, and the layout changing on the way.
+type St = { [k: string]: any }; const red = (s: St, a: St): St => { switch (a.t) { case 0: return { ...s, n: s.n + 1 }; case 1: return { ...s, last: a, n: s.n }; case 2: return { ...s, list: [...s.list, a.v] }; case 3: { const { last, ...r } = s; return r } default: return s } }
+let st: St = { n: 0, list: [] }; for (let i = 0; i < 20000; i++) { st = red(st, { t: i % 7, v: i }); if (i % 500 === 499) st = { ...st, list: [], ['k' + (i % 3)]: i } } out.push(JSON.stringify(st))
+let sum = 0; for (let i = 0; i < 30000; i++) { const d = { a: 1, b: 2, c: 3 }, o = { ...d, ...(i % 3 ? { b: i } : { d: i, a: 0.5 }) } as any; sum += o.a + o.b + (o.d ?? 0); const p = { ...d, b: 'x' + (i & 3), c: [i] }; sum += p.b.length + p.c[0] + d.b } out.push(sum)
+class F { b = 1 } Object.defineProperty(F.prototype, 'q', { value: 1 }); class G extends F { b = 2; constructor() { super(); Object.defineProperty(this, 'e', { value: 1, writable: true, configurable: true }) } } class H extends G { e = 7; b = 3 } for (let i = 0; i < 300; i++) new H; out.push(show(new H))
+console.log(out.join('\n'))

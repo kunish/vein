@@ -1724,20 +1724,37 @@ pub fn Heap.table_delete(mut h: Heap, mut t: Table, k: Value) -> bool {
     t.vals[e.to_u64()] = .Undef
     t.size -= 1
     // The hash slot keeps pointing at the hole, so probe chains stay whole.
+    if t.keys[0] is .Hole {
+        // Where those are gone that came first: the first hole says where the others begin, for nobody to look for that again and again.
+        let f = if t.vals[0] is .Num(n) { n.to_u64() } else { 1 }
+        while f < t.keys.len() && t.keys[f] is .Hole { f += 1 }
+        t.vals[0] = .Num(f.to_f64())
+    }
     true
 }
 
 /// Squeezes out the holes once they outnumber the entries, moving running iterators to match.
 pub fn Heap.pack(mut h: Heap, mut t: Table, owner: u32) {
     if t.keys.len() < 32 || t.size.to_u64() * 2 > t.keys.len() { return }
+    // All iterators have to be looked at, which there may be very many of since the last collection.
+    if (t.keys.len() - t.size.to_u64()) * 4 < h.iters.len() { return }
+    let before: Vec<u32> = []
     let i: u64 = 0
     while i < h.iters.len() {
         let o = h.iters[i].to_u64()
         if h.objs[o].kind is .MapIter && !(h.src(o) is .Undef) {
             if h.src(o) is .Obj(m) && m == owner {
-                let n = 0.0f64
-                for k in 0..std.num.min(h.place(o).to_u64(), t.keys.len()) { if !(t.keys[k] is .Hole) { n += 1.0 } }
-                h.go_to(o, n)
+                if before.len() == 0 {
+                    // How many are left before each.
+                    let n = 0u32
+                    before.reserve(t.keys.len() + 1)
+                    for k in t.keys {
+                        before.push(n)
+                        if !(k is .Hole) { n += 1 }
+                    }
+                    before.push(n)
+                }
+                h.go_to(o, before[std.num.min(h.place(o).to_u64(), t.keys.len())].to_f64())
             }
             i += 1
         } else {
@@ -1745,7 +1762,7 @@ pub fn Heap.pack(mut h: Heap, mut t: Table, owner: u32) {
             let _ = h.iters.pop() ?? 0
         }
     }
-    let (keys, vals): (Vec<Value>, Vec<Value>) = ([], [])
+    let (keys, vals): (Vec<Value>, Vec<Value>) = (Vec.with_capacity(t.size.to_u64() * 2), Vec.with_capacity(t.size.to_u64() * 2))
     for k in 0..t.keys.len() {
         if t.keys[k] is .Hole { continue }
         keys.push(t.keys[k])
