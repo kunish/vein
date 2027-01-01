@@ -251,7 +251,7 @@ hot?.snapshot?.(() => ({ code: code.value, pick: $('pick').value }))
 if (hot?.ready) hot.ready(boot); else boot(hot?.data)
 
 const load = async () => {
-  const total = 1427028, res = await fetch('vein.txt'); if (!res.ok) throw new Error('HTTP ' + res.status)
+  const total = 1427084, res = await fetch('vein.txt'); if (!res.ok) throw new Error('HTTP ' + res.status)
   const parts = [], reader = res.body.getReader(); let got = 0
   for (let r; !(r = await reader.read()).done;) { parts.push(r.value); got += r.value.length; state.textContent = `正在加载运行时 ${Math.min(100, Math.round(got / total * 100))}%` }
   const packed = Uint8Array.from(atob(await new Blob(parts).text()), (c) => c.charCodeAt(0))
