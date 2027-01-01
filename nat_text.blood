@@ -451,6 +451,12 @@ fn n_Number_prototype_toString(mut vm: Vm, mut p: Prog, a: Args) -> Value needs 
 fn radix_text(v: f64, radix: f64) -> str {
     let x = std.f64.abs(v)
     let whole = std.f64.trunc(x)
+    if whole == x && x < 9007199254740992.0 && x != 0.0 {
+        let out: Vec<u8> = Vec.with_capacity(56)
+        if v < 0.0 { out.push(45) }
+        put_digits(mut out, x.to_u64(), radix.to_u64(), 0)
+        return std.text.from_utf8_lossy(out)
+    }
     let frac = x - whole
     let next = std.f64.from_bits(std.f64.to_bits(x) + 1)
     let delta = std.f64.max(0.5 * (next - x), std.f64.from_bits(1))
@@ -537,11 +543,40 @@ fn scaled(x: f64, f: i64) -> Big {
 /// Exactly `n` significant digits, and the power of ten of the first.
 fn significant(x: f64, n: i64) -> (str, i64) {
     if x == 0.0 { return (zeros(n), 0) }
-    let (_, point) = shortest_digits(x)
+    let (s, point) = shortest_digits(x)
     let e = point - 1
+    if n <= 15 && x > 1.0e-290 {
+        // The shortest digits are less than half of the fifteenth away from the number, so they are it, with zeros. Where there are more
+        // than wanted, no number half way between two others can be between them and the number: it would have been shorter, or nearer.
+        // Only if they end there themselves is it still open which side it is on.
+        let (have, want) = (s.len(), n.to_u64())
+        if have <= want {
+            for _ in have..want { s.push("0") }
+            return (s, e)
+        }
+        if !(have == want + 1 && s.byte(want) == '5') {
+            if s.byte(want) < '5' { return (s[0..want].clone(), e) }
+            let b = std.bytes.of_str(s[0..want]).clone()
+            let k = want
+            while k != 0 {
+                k -= 1
+                if b[k] != '9' {
+                    b[k] += 1
+                    return (std.text.from_utf8_lossy(b), e)
+                }
+                b[k] = '0'
+            }
+            b[0] = '1'
+            return (std.text.from_utf8_lossy(b), e + 1)
+        }
+    }
     let d = scaled(x, n - 1 - e).to_text(10)
     if d.len().to_i64() > n {
         e += 1
+        d = scaled(x, n - 1 - e).to_text(10)
+    } else if d.len().to_i64() < n {
+        // A little less than what its shortest digits say, like 1e-7.
+        e -= 1
         d = scaled(x, n - 1 - e).to_text(10)
     }
     (d, e)

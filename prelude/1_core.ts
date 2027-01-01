@@ -670,7 +670,21 @@ const localeNumber = (x: any, o: any = {}) => {
 // With ICU at hand (`node/boot/intl.js`) this gives what it has for these.
 %%intl = U
 const numberValue = Number.prototype.valueOf, bigValue = BigInt.prototype.valueOf
-%%def(Number.prototype, { toLocaleString(l = U, o = U) { const x = numberValue.call(this); return %%intl ? %%intl().number(x, l, o) : localeNumber(x, o) } })
+// Groups of three, where nobody asked for anything else and no more than three digits are behind the point; otherwise null. What the language
+// of the machine does with numbers is looked at once.
+let usualGroups: boolean | undefined
+const quickLocale = (x: number) => {
+  if (!(x < 1e15 && x > -1e15) || x === 0) return null
+  if (usualGroups === U) usualGroups = !%%intl || %%intl().number(-1234567.891, U, U) === "-1,234,567.891" && %%intl().number(1234, U, U) === "1,234"
+  const s = `${x}`; let end = s.length
+  if ((x | 0) !== x) { const p = s.indexOf("."); if (p >= 0) { if (end - p > 4) return null; end = p } else if (x < 1 && x > -1) return null }
+  if (!usualGroups) return null
+  let k = x < 0 ? 1 : 0; if (end - k < 4) return s
+  let from = 0, out = ""; k += (end - k - 1) % 3 + 1
+  for (; k < end; k += 3) { out += s.slice(from, k) + ","; from = k }
+  return out + s.slice(from)
+}
+%%def(Number.prototype, { toLocaleString(l = U, o = U) { const x = numberValue.call(this); if (l === U && o === U) { const t = quickLocale(x); if (t !== null) return t } return %%intl ? %%intl().number(x, l, o) : localeNumber(x, o) } })
 %%def(BigInt.prototype, { toLocaleString() { const x = bigValue.call(this); return %%intl ? %%intl().number(x, arguments[0], arguments[1]) : localeNumber(x) } })
 
 // Errors.

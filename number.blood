@@ -5,6 +5,35 @@ namespace vein
 pub fn shortest_digits(x: f64) -> (str, i64) {
     let s = ""
     std.text.push_f64_shortest(mut s, x)
+    if x != 0.0 && !(s.byte(0) is '-') {
+        // What is before the point and what is behind it, each at once.
+        let (dot, end) = (NONE.to_u64(), s.len())
+        for k in 0..s.len() {
+            if s.byte(k) == '.' { dot = k } else if s.byte(k) == 'e' {
+                end = k
+                break
+            }
+        }
+        let exp: i64 = 0
+        if end < s.len() { exp = std.num.parse_i64(if s.byte(end + 1) == '+' { s[end + 2..] } else { s[end + 1..] }) ?? 0 }
+        let digits = std.text.with_capacity(40)
+        let point: i64 = 0
+        let whole = std.num.min(dot, end)
+        if s.byte(0) == '0' {
+            let from = whole + 1
+            while from < end && s.byte(from) == '0' { from += 1 }
+            point = 0 - (from - whole - 1).to_i64()
+            digits.push(s[from..end])
+        } else {
+            digits.push(s[0..whole])
+            point = whole.to_i64()
+            if dot < end { digits.push(s[dot + 1..end]) }
+        }
+        let n = digits.len()
+        while n > 1 && digits.byte(n - 1) == '0' { n -= 1 }
+        if n != digits.len() { digits = digits[0..n].clone() }
+        return (digits, point + exp)
+    }
     let digits = ""
     let point: i64 = 0
     let seen = false

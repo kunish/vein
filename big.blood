@@ -601,6 +601,17 @@ fn powers(radix: u64, most: u64) -> Vec<Vec<u64>> {
 
 fn put_digits(mut out: Vec<u8>, v: u64, radix: u64, width: u64) {
     let (buf, n, x): ([u8; 64], u64, u64) = ([0; 64], 0, v)
+    if radix == 10 {
+        // Two at a time, and by what is known here: that is no division.
+        while x >= 100 {
+            let q = x / 100
+            let r = (x - q * 100).to_u32()
+            buf[n & 63] = '0' + (r % 10).to_u8()
+            buf[n + 1 & 63] = '0' + (r / 10).to_u8()
+            n += 2
+            x = q
+        }
+    }
     while x != 0 {
         let d = (x % radix).to_u8()
         buf[n & 63] = if d < 10 { d + '0' } else { d + 87 }
