@@ -636,8 +636,12 @@ fn n_X_regexFirst(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fail
 /// What was put together in `paste` as a text. The memory stays for the next one unless it is much.
 fn Vm.pasted(mut vm: Vm) -> Value {
     vm.h.debt += vm.paste.len()
+    if vm.paste.len() > 100000 {
+        let all = std.bytes.Bytes.new()
+        std.mem.swap(mut all, mut vm.paste)
+        return .Str(vm.h.ascii(all.into_str_lossy()))
+    }
     let text = std.text.from_utf8_lossy(vm.paste.view_of())
-    if vm.paste.len() > 100000 { vm.paste = std.bytes.Bytes.new() }
     .Str(vm.h.ascii(move text))
 }
 

@@ -104,7 +104,10 @@ const BIG_SOME: u32 = 12
 /// See `cuts_stub`.
 const CUTS: u64 = 16512
 
-const STUBS: u64 = 17024
+/// See `seek_stub`.
+const SEEK: u64 = 17024
+
+const STUBS: u64 = 17536
 /// Where a `Jit` has its views.
 const VIEWS: u32 = 64
 const FEND: u32 = 496
@@ -1024,7 +1027,8 @@ fn Vm.jit_stubs(mut vm: Vm) needs { Host } {
     vm.settle_stub(MOST_OF, PICK, most_stub(l, false))
     vm.settle_stub(PICK, BIGS, pick_stub())
     vm.settle_stub(BIGS, CUTS, big_stub(l))
-    vm.settle_stub(CUTS, STUBS, cuts_stub(l))
+    vm.settle_stub(CUTS, SEEK, cuts_stub(l))
+    vm.settle_stub(SEEK, STUBS, seek_stub(l))
     let t = Asm { out: [], hit: 0 }
     // How many frames there are is only kept up in rbp until now.
     s = Asm { out: [], hit: 0 }

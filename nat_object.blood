@@ -991,8 +991,8 @@ fn n_Array_prototype_concat(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { H
     vm.array(move out)
 }
 
-/// Puts an ordinary array of plain strings together. Nothing if it is anything else.
-fn Vm.join_texts(mut vm: Vm, o: u32, sep: Value) -> Option<u32> {
+/// Puts an ordinary array of plain strings, numbers and the like together. Nothing if there is anything else in it.
+fn Vm.join_texts(mut vm: Vm, o: u32, sep: Value) -> Option<Value> {
     if !vm.fast(o) { return .None }
     let i = o.to_u64()
     let gap = match sep {
@@ -1005,26 +1005,26 @@ fn Vm.join_texts(mut vm: Vm, o: u32, sep: Value) -> Option<u32> {
         _ => return .None
     }
     let n = vm.h.rest[i].elems.len()
-    let len = 0u64
+    vm.paste.clear()
     for k in 0..n {
-        if vm.h.rest[i].elems[k] is .Str(s) {
-            vm.h.flat(s)
-            if vm.h.texts[s.to_u64()].is_wide { return .None }
-            len += vm.h.texts[s.to_u64()].ascii.len() + gap.len()
-        } else { return .None }
+        if k != 0 { vm.paste.push_str(gap) }
+        match vm.h.rest[i].elems[k] {
+            .Str(s) => {
+                vm.h.flat(s)
+                if vm.h.texts[s.to_u64()].is_wide || vm.paste.len() > 0x1000_0000 { return .None }
+                vm.paste.push_str(vm.h.texts[s.to_u64()].ascii)
+            }
+            .Num(x) => if x >= 0.0 && x < 9007199254740992.0 && std.f64.trunc(x) == x { vm.paste.push_u64(x.to_u64()) } else { vm.paste.push_str(number_text(x)) }
+            .Undef | .Null | .Hole => {}
+            .Bool(b) => vm.paste.push_str(if b { "true" } else { "false" })
+            _ => return .None
+        }
     }
-    if len > 0x1000_0000 { return .None }
-    let out = std.text.with_capacity(len)
-    for k in 0..n {
-        if k != 0 { out.push(gap) }
-        if vm.h.rest[i].elems[k] is .Str(s) { out.push(vm.h.texts[s.to_u64()].ascii) }
-    }
-    vm.h.debt += out.len()
-    .Some(vm.h.ascii(move out))
+    .Some(vm.pasted())
 }
 
 fn n_Array_prototype_join(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
-    if a.this is .Obj(o) && vm.join_texts(o, vm.arg(a, 0)) is .Some(s) { return .Str(s) }
+    if a.this is .Obj(o) && vm.join_texts(o, vm.arg(a, 0)) is .Some(s) { return s }
     let o = vm.to_object(mut p, a.this)?
     let sep_id = if vm.arg(a, 0) is .Undef { vm.h.str(",") } else { vm.to_str(mut p, vm.arg(a, 0))? }
     vm.h.flat(sep_id)

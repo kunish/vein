@@ -240,6 +240,7 @@ const filterOdd = (a: any, n: number, fn: any, t: any) => { const out = create(a
     const a = %%obj(this), n = %%long(a); callable(f)
     let i = 0, acc: any
     if (rest.length) acc = rest[0]
+    else if (n > 0 && %%fast(a) && (acc = a[0]) !== U) i = 1
     else { while (i < n && !(i in a)) i++; if (i >= n) throw new TypeError("Reduce of empty array with no initial value"); acc = a[i++] }
     for (; i < n; i++) { const v = a[i]; if (v !== U || i in a) acc = f(acc, v, i, a) }
     return acc
@@ -295,7 +296,7 @@ const filterOdd = (a: any, n: number, fn: any, t: any) => { const out = create(a
     for (; count > 0; count--, from += step, to += step) if (from in a) a[to] = a[from]; else delete a[to]
     return a
   },
-  toReversed() { return flip.call(copyOf(%%obj(this))) },
+  toReversed() { const a = %%obj(this), n = %%long(a); if (!%%fast(a)) return flip.call(copyOf(a, n)); const out: any[] = n < 33 ? [] : %%newList(n); for (let i = n - 1; i >= 0; i--) out.push(a[i]); return out },
   toSorted(f) {
     if (f !== U && typeof f !== "function") throw new TypeError(`The comparison function must be either a function or undefined [${%%short(f)}]`)
     const a = copyOf(%%obj(this)); sortInPlace(a, f); return a

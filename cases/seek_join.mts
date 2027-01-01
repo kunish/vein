@@ -1,0 +1,16 @@
+// indexOf, includes, join, toReversed and reduce of all kinds of arrays, often enough for machine code.
+const log = (...a: any[]) => console.log(...a), o1 = {}, o2 = [], sy = Symbol('s'), wide = 'ü\u{1f600}'
+const lists: any[][] = [[], [1, 2, 3], [0, -0, NaN], ['a', 'bb', 'ccc', 'a' + 'bb'], [o1, o2, o1], [1, 'a', o1, null, undefined, true, 2n, sy], [1, , 3], [undefined, null], [1.5, -2.25, 1e21, 1e-7, -0, Infinity], [wide, 'x'], Array.from({ length: 100 }, (_, i) => i), Array.from({ length: 50 }, (_, i) => 'k' + i), [true, false], ['', ' '], [[1, 2], [3]], [2 ** 53, 2 ** 53 - 1, -5, 1e15, 123456789012]]
+const wants: any[] = [1, 3, 0, -0, NaN, 'a', 'abb', 'a'.padEnd(3, 'b'), 'ccc', o1, o2, {}, null, undefined, true, false, 2n, sy, wide, 99, 'k49', 'k50', '', 1.5, 2 ** 53]
+const ix = (a: any[], w: any) => a.indexOf(w), inc = (a: any[], w: any) => a.includes(w), jn = (a: any[], s: any) => a.join(s), rv = (a: any[]) => a.toReversed(), rd = (a: any[]) => a.reduce((p, c) => [String(p).length, c])
+const all = () => lists.map(a => wants.map(w => ix(a, w) + (inc(a, w) ? 'y' : 'n') + a.indexOf(w, 1) + a.indexOf(w, -1) + a.lastIndexOf(w)).join(' '))
+let first = all(), last: any; for (let i = 0; i < 400; i++) last = all(); log(first.join('\n')); log(JSON.stringify(first) === JSON.stringify(last))
+const js = () => lists.map(a => { try { return ['', ',', '-', undefined, wide, ' and ', 5 as any, null as any].map(s => jn(a, s)).join('#') } catch (e: any) { return e.constructor.name } })
+first = js(); for (let i = 0; i < 400; i++) last = js(); log(first.join('\n')); log(JSON.stringify(first) === JSON.stringify(last))
+for (let i = 0; i < 300; i++) last = lists.map(rv); log(last, 1 in rv([1, , 3]), 1 in [1, , 3].reverse())
+for (let i = 0; i < 300; i++) last = lists.map(a => { try { return rd(a) } catch (e: any) { return e.message } }); log(last, [, , 4, , 5].reduce((a, b) => a + b), [undefined, 1].reduce((a: any, b: any) => [a, b] as any))
+;(Array.prototype as any)[1] = 'seen'; log(ix([1, , 3], 'seen'), inc([1, , 3], 'seen'), jn([1, , 3], '-'), rv([1, , 3]), rd([1, , 3])); delete (Array.prototype as any)[1]; log(ix([1, , 3], 'seen'), inc([1, , 3], undefined), ix([1, , 3], undefined))
+const like: any = { 0: 'a', 1: 'b', length: 2 }, A = Array.prototype; log(A.indexOf.call(like, 'b'), A.includes.call(like, 'b'), A.join.call(like, '+'), A.toReversed.call(like), A.reduce.call(like, (a: any, b: any) => a + b))
+const seen: string[] = [], pr = new Proxy([5, 6], { get(t, k, r) { seen.push('get ' + String(k)); return Reflect.get(t, k, r) }, has(t, k) { seen.push('has ' + String(k)); return k in t } }); log(A.reduce.call(pr, (a: any, b: any) => a + b), A.indexOf.call(pr, 6), A.toReversed.call(pr)); log(seen.slice(0, 3).join())
+const self: any[] = [1]; self.push(self, 2); log(self.join()); const noisy = [{ toString: () => 'N' }, { toString() { return self.join('/') } }]; log(noisy.join('|')); try { [Object.create(null)].join() } catch (e: any) { log(e.message) } try { [Symbol()].join() } catch (e: any) { log(e.constructor.name) }
+const big = Array.from({ length: 60000 }, (_, i) => i % 3 ? i : 'x' + i).join(); log(big.length, big.slice(-20)); log(Object.freeze([1, 2]).indexOf(2), Object.freeze(['q']).includes('q'))

@@ -14,6 +14,7 @@ fn text_place(n: Nat) -> u64 {
         .String_prototype_slice | .String_prototype_substring | .String_prototype_trim | .String_prototype_trimStart | .String_prototype_trimEnd => CUT
         .String_prototype_toUpperCase | .String_prototype_toLowerCase => CASE
         .String_prototype_indexOf | .String_prototype_includes => FIND
+        .Array_prototype_indexOf | .Array_prototype_includes => SEEK
         .Number | .G_parseInt => NUMBER
         .Object_getPrototypeOf => HEIR
         .X_dateGet => DAY_OF
@@ -140,6 +141,127 @@ fn cut_stub(l: Lay) -> Vec<u8> {
     s.rm(0, true, 0x81, 0, RBX, l.debt)
     s.d(l.text)
     s.found_text()
+    for x in bad { s.land(x) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// `indexOf` and `includes` of an array, for a number, a text or an object from the beginning on. See `native_stub`.
+@overflow(wrap)
+fn seek_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let (bad, found, none): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+    s.imm(false, 7, R9, 1)
+    bad.push(s.jcc(CC_NE))
+    s.is8(RDI, 16, V_OBJ)
+    bad.push(s.jcc(CC_NE))
+    s.load32(RSI, RDI, 24)
+    s.object_of(RSI, RSI)
+    s.is8(RSI, l.kind, K_ARRAY)
+    bad.push(s.jcc(CC_NE))
+    // r8 is where its items begin, r11 where they end, rsi the one that is looked at.
+    s.rx(0, true, 0x8b, R8, RSI, R15, 0, l.elems)
+    s.rx(0, true, 0x8b, R11, RSI, R15, 0, l.elems + 8)
+    s.shift(true, 4, R11, 4)
+    s.rr(0, true, 0x03, R11, R8)
+    s.mov(RSI, R8)
+    s.load8(RAX, RDI, 32)
+    s.load32(RCX, RDI, 40)
+    s.imm(false, 7, RAX, V_NUM)
+    let number = s.jcc(CC_E)
+    s.imm(false, 7, RAX, V_STR)
+    let text = s.jcc(CC_E)
+    s.imm(false, 7, RAX, V_OBJ)
+    bad.push(s.jcc(CC_NE))
+    for what in [V_OBJ, V_NUM, V_STR] {
+        if what == V_NUM {
+            s.land(number)
+            s.rm(0xf2, false, 0x0f10, 0, RDI, 40)
+            s.rr(0x66, false, 0x0f2e, 0, 0)
+            bad.push(s.jcc(CC_P))
+        } else if what == V_STR {
+            s.land(text)
+            s.rr(0, false, 0x8b, R9, RCX)
+            s.text_of(l, R9)
+            s.load32(R9, R9, l.tlen)
+        }
+        let round = s.at()
+        s.rr(0, true, 0x3b, RSI, R11)
+        none.push(s.jcc(CC_AE))
+        s.is8(RSI, 0, what)
+        let other = s.jcc(CC_NE)
+        let next: Vec<u32> = []
+        if what == V_NUM {
+            s.rm(0x66, false, 0x0f2e, 0, RSI, 8)
+            next.push(s.jcc(CC_P))
+            found.push(s.jcc(CC_E))
+        } else {
+            s.rm(0, false, 0x3b, RCX, RSI, 8)
+            found.push(s.jcc(CC_E))
+        }
+        if what == V_STR {
+            s.load32(R10, RSI, 8)
+            s.text_of(l, R10)
+            s.rm(0, false, 0x3b, R9, R10, l.tlen)
+            next.push(s.jcc(CC_NE))
+            s.load32(RAX, RSI, 8)
+            let all = [RCX, RDX, RSI, RDI, R8, R9, R10, R11]
+            for r in all {
+                if r >= 8 { s.b(0x41) }
+                s.b(0x50 | r & 7)
+            }
+            let call = s.at()
+            s.b(0xe8)
+            s.d(SAME_TEXT.to_u32() - SEEK.to_u32() - call - 5)
+            for n in 0..all.len() {
+                let r = all[all.len() - 1 - n]
+                if r >= 8 { s.b(0x41) }
+                s.b(0x58 | r & 7)
+            }
+            bad.push(s.jcc(CC_B))
+            found.push(s.jcc(CC_E))
+        }
+        for x in next { s.land(x) }
+        let on = s.at()
+        s.imm(true, 0, RSI, 16)
+        let again = s.jmp()
+        s.aim(again, round)
+        s.land(other)
+        // What shows through a hole is not for us to say.
+        s.is8(RSI, 0, V_HOLE)
+        let fine = s.jcc(CC_NE)
+        s.aim(fine, on)
+        bad.push(s.jmp())
+    }
+    for x in found { s.land(x) }
+    s.imm(false, 7, RDX, nat_id(.Array_prototype_includes))
+    let yes = s.jcc(CC_E)
+    s.rr(0, true, 0x2b, RSI, R8)
+    s.shift(true, 5, RSI, 4)
+    s.rr(0, false, 0x0f57, 0, 0)
+    s.rr(0xf2, true, 0x0f2a, 0, RSI)
+    s.rr(0x66, true, 0x0f7e, 0, RDX)
+    s.set(RAX, V_NUM)
+    s.b(0xf8)
+    s.b(0xc3)
+    s.land(yes)
+    s.set(RDX, 1)
+    s.set(RAX, V_BOOL)
+    s.b(0xf8)
+    s.b(0xc3)
+    for x in none { s.land(x) }
+    s.imm(false, 7, RDX, nat_id(.Array_prototype_includes))
+    let no = s.jcc(CC_E)
+    s.set64(RDX, std.f64.to_bits(-1.0))
+    s.set(RAX, V_NUM)
+    s.b(0xf8)
+    s.b(0xc3)
+    s.land(no)
+    s.rr(0, false, 0x33, RDX, RDX)
+    s.set(RAX, V_BOOL)
+    s.b(0xf8)
+    s.b(0xc3)
     for x in bad { s.land(x) }
     s.b(0xf9)
     s.b(0xc3)
