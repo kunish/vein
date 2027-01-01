@@ -1179,19 +1179,50 @@ fn join_stub(l: Lay) -> Vec<u8> {
     s.b(0x81)
     s.d(l.tascii + 23)
     s.lea(RCX, RCX, l.tascii)
-    for (from, count) in [(RSI, R10), (RDI, R11)] {
-        let again = s.at()
-        s.rx(0, false, 0x0fb6, RDX, from, R9, 0, 0)
-        s.b(0x88)
-        s.b(0x11)
-        s.imm(true, 0, RCX, 1)
-        s.imm(true, 0, R9, 1)
-        s.imm(false, 5, count, 1)
-        let more = s.jcc(CC_NE)
-        s.aim(more, again)
-        if from == RSI { s.rr(0, false, 0x33, R9, R9) }
+    // The letters of the one at rsi, r10 of them, then those of the other: in pieces that may have some in common.
+    let again = s.at()
+    let ends: Vec<u32> = []
+    s.imm(false, 7, R10, 4)
+    let tiny = s.jcc(CC_B)
+    s.imm(false, 7, R10, 8)
+    let small = s.jcc(CC_B)
+    for (least, off) in [(0u32, 0u32), (17, 8)] {
+        let few = if least != 0 {
+            s.imm(false, 7, R10, least)
+            s.jcc(CC_B)
+        } else { NONE }
+        s.load(RDX, RSI, off)
+        s.save(RCX, off, RDX)
+        if few != NONE { s.land(few) }
     }
-    let done = s.jmp()
+    s.rx(0, true, 0x8b, RDX, RSI, R10, 0, 0xffff_fff8)
+    s.rx(0, true, 0x89, RDX, RCX, R10, 0, 0xffff_fff8)
+    ends.push(s.jmp())
+    s.land(small)
+    s.load32(RDX, RSI, 0)
+    s.save32(RCX, 0, RDX)
+    s.rx(0, false, 0x8b, RDX, RSI, R10, 0, 0xffff_fffc)
+    s.rx(0, false, 0x89, RDX, RCX, R10, 0, 0xffff_fffc)
+    ends.push(s.jmp())
+    s.land(tiny)
+    s.load8(RDX, RSI, 0)
+    s.b(0x88)
+    s.b(0x11)
+    s.rr(0, false, 0x8b, R9, R10)
+    s.shift(false, 5, R9, 1)
+    s.rx(0, false, 0x0fb6, RDX, RSI, R9, 0, 0)
+    s.rx(0, false, 0x88, RDX, RCX, R9, 0, 0)
+    s.rx(0, false, 0x0fb6, RDX, RSI, R10, 0, 0xffff_ffff)
+    s.rx(0, false, 0x88, RDX, RCX, R10, 0, 0xffff_ffff)
+    for p in ends { s.land(p) }
+    s.rr(0, true, 0x85, RDI, RDI)
+    let done = s.jcc(CC_E)
+    s.mov(RSI, RDI)
+    s.rr(0, false, 0x33, RDI, RDI)
+    s.rr(0, true, 0x03, RCX, R10)
+    s.rr(0, false, 0x8b, R10, R11)
+    let other = s.jmp()
+    s.aim(other, again)
     s.land(long)
     s.rr(0, false, 0x8b, RSI, RAX)
     s.rr(0, false, 0x8b, RDI, RCX)
@@ -2187,13 +2218,17 @@ fn Vm.jit_run(mut vm: Vm, mut p: Prog, to: u32) -> u64 needs { Host } fails { Th
 fn Vm.learn_flaws(mut vm: Vm, fun: u32) needs { Host } {
     let (at, keys, epoch, traps) = vm.sites.get(fun) ?? return
     let keys = keys.clone()
+    // A loop is left through several ways, and still only once too often.
+    let left: Vec<u32> = []
     for n in 0..keys.len() {
         if keys[n] == NONE || Host.peek(at + n * 4, 4) < (if keys[n] >> 30 == 1 { FEW } else { TOO_OFTEN / 8 }).to_u64() { continue }
         Host.poke(at + n * 4, 4, 0)
         // Nothing was guessed wrong before the loop if some prototype is another one since: compiled anew it will be right.
         if keys[n] >> 30 == 2 && (epoch != vm.h.epoch || traps != vm.h.traps) { continue }
         let was = vm.flaws.get(keys[n]) ?? 0
-        if was < 15 { vm.flaws.insert(keys[n], was + 1) }
+        if was >= 15 || left.contains(keys[n]) { continue }
+        if keys[n] >> 30 == 3 { left.push(keys[n]) }
+        vm.flaws.insert(keys[n], was + 1)
     }
 }
 

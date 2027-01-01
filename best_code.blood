@@ -13,7 +13,7 @@ const FLAT_WORTH: u32 = 16
 /// How much of it at once.
 const FLAT_LEN: u32 = 250
 /// What it costs to let the ordinary code do one instruction, see `saved`.
-const AWAY_COST: u64 = 8
+const AWAY_COST: u64 = 3
 
 /// Looks for loops that can be made better, the outermost first, and compiles once more with them.
 fn Comper.improve(mut j: Comper, p: Prog, fun: u32, entry: u32) -> u32 {
