@@ -288,6 +288,7 @@ TypedArray.prototype.sort 1
 %viewAt 4
 %viewPut 5
 %typedCopy 5
+%typedJoin 2
 %kind 1
 %def 2
 %useProto 2

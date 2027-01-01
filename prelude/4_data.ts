@@ -61,7 +61,7 @@ const typeds: any = %%typeds = {
     return this
   },
   at(i) { live(this, "at"); return plainArray.at.call(this, i) },
-  join(sep = ",") { const n = live(this, "join")[3], t = typeof sep === "string" ? sep : `${sep}`, l: any[] = []; for (let i = 0; i < n; i++) l.push(this[i]); return joinOf.call(l, t) },
+  join(sep = ",") { const n = live(this, "join")[3], l: any[] = []; let t = sep; if (typeof sep === "string") { const s = %%typedJoin(this, sep); if (s !== U) return s } else t = `${sep}`; for (let i = 0; i < n; i++) l.push(this[i]); return joinOf.call(l, t) },
 })
 for (const [k, i] of [["buffer", 1], ["byteOffset", 2], ["length", 3], ["byteLength", 4]] as any) %%lengthGetter(Object.getOwnPropertyDescriptor(typedProto, k).get, 16 + i)
 for (const k of ["forEach", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "reduce", "reduceRight", "toLocaleString"]) {

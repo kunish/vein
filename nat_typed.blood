@@ -111,6 +111,27 @@ fn nf_typed_search(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Ho
     if found == hi { none } else if includes { .Bool(true) } else { .Num(found.to_f64()) }
 }
 
+/// The numbers of a typed array as one text, with `gap` between them; undefined if that takes more than a look at each.
+fn n_X_typedJoin(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let o = vm.typed_this(vm.arg(a, 0))
+    let s = if vm.arg(a, 1) is .Str(s) && vm.h.str_len(s) < 24 { s } else { return .Undef }
+    if o == NONE { return .Undef }
+    let i = o.to_u64()
+    let (t, len, buf, start) = (vm.h.objs[i].a, vm.h.rest[i].num.to_u64(), vm.buffer_of(o), vm.h.start(i))
+    vm.h.flat(s)
+    if is_big(t) || len > 0x100_0000 || vm.h.texts[s.to_u64()].is_wide { return .Undef }
+    let gap = vm.h.texts[s.to_u64()].ascii.clone()
+    let size = T_SIZE[t.to_u64()]
+    vm.paste.clear()
+    for k in 0..len {
+        if k != 0 { vm.paste.push_str(gap) }
+        if vm.decode(t, vm.h.load(buf, start + k * size.to_u64(), size, true)) is .Num(x) {
+            if x >= 0.0 && x < 9007199254740992.0 && std.f64.trunc(x) == x { vm.paste.push_u64(x.to_u64()) } else { vm.paste.push_str(number_text(x)) }
+        }
+    }
+    vm.pasted()
+}
+
 /// The same bytes over and over, from the first `n` of the stretch on.
 fn Vm.repeat(mut vm: Vm, buf: u64, from: u64, to: u64, n: u64) needs { Host } {
     let base = vm.h.base(buf)

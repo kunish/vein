@@ -392,15 +392,18 @@ const R_PAIR: u32 = 512
 
 fn parts_of(op: Op) -> u32 {
     match op {
-        .Jmp | .Nop | .RetUndef | .Ask => 0
-        .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JNotKind | .JNotGen | .JNotLike | .JNotObj | .CheckHole | .IterRes | .Ret | .Throw | .Keep | .Drop | .Gift => R_A
-        .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .SetCell | .InitCell | .Push | .Lend | .Leave => R_A | R_B
-        .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Fixed | .GetUp | .GetGlobal | .Object | .Array | .Make => W_A
-        .NewCell | .FreshCell => R_A | W_A
-        .Mov | .GetCell | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .BitNot | .ToNumeric | .Plus | .Inc | .Dec | .Get | .GetLen | .Typeof | .ToStr | .ToKey | .Take => R_B | W_A
-        .SetUp | .InitUp => R_B
-        .Add | .Sub | .Mul | .Div | .Mod | .Exp | .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor | .Lt | .Gt | .Le | .Ge | .Eq | .Ne | .SEq | .SNe | .In | .InstanceOf | .GetIdx => R_B | R_C | W_A
-        .Set | .Def => R_A | R_C
+        .Jmp | .Nop | .RetUndef | .Ask | .Count | .ConstErr => 0
+        .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .JNotKind | .JNotGen | .JNotLike | .JNotObj | .CheckHole | .IterRes | .Ret | .Throw | .Keep | .Drop | .Gift | .PushHole => R_A
+        .Resumed | .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .SetCell | .InitCell | .Push | .Lend | .Leave | .SetHome | .SetName | .DefProto => R_A | R_B
+        .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Fixed | .GetUp | .GetGlobal | .Object | .Array | .Make | .Big | .Regex | .Template | .TypeofGlobal | .Callee | .Home | .NewTarget | .ArgCount => W_A
+        // Whoever goes on after waiting has everything as it was, but for what came. Behind that nothing was in use.
+        .NewCell | .FreshCell | .Await | .Yield => R_A | W_A
+        .Mov | .GetCell | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .BitNot | .ToNumeric | .Plus | .Inc | .Dec | .Get | .GetLen | .Typeof | .ToStr | .ToKey | .Take | .ToObj | .Del | .GetPriv => R_B | W_A
+        .SetUp | .InitUp | .SetGlobal | .InitLex => R_B
+        .Add | .Sub | .Mul | .Div | .Mod | .Exp | .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor | .Lt | .Gt | .Le | .Ge | .Eq | .Ne | .SEq | .SNe | .In | .InstanceOf | .GetIdx | .DelIdx | .CopyRest => R_B | R_C | W_A
+        .HasPriv => R_C | W_A
+        .DefMethod => R_A | R_ITER
+        .Set | .Def | .SetPriv | .AddPriv => R_A | R_C
         .SetIdx | .DefIdx => R_A | R_B | R_C
         .Call | .CallArr => R_CALL | W_A
         .PushAll => R_B | W_A
