@@ -17,16 +17,34 @@ pub fn Vm.just_set(vm: Vm, at: u64) -> Value {
     }
 }
 
+/// How many arguments a function still wants when it has got `extra`.
+fn length_left(x: f64, extra: u32) -> f64 { if x > 0.0 { std.f64.max(0.0, std.f64.trunc(x) - extra.to_f64()) } else { 0.0 } }
+
 fn n_Function_prototype_bind(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
     if !vm.callable(a.this) { fail vm.type_error(mut p, "Bind must be called on a function") }
-    let o = vm.h.obj(.Bound, vm.proto_of(a.this))
+    let root = vm.h.root_shape(if a.this is .Obj(o) { vm.proto_step(mut p, o)? } else { NONE })
+    let from = if a.this is .Obj(f) && vm.h.objs[f.to_u64()].kind is .Func && vm.h.objs[f.to_u64()].flags & F_MORE == 0 { f } else { NONE }
+    let extra = std.num.max(1u32, a.n) - 1
     let items: Vec<Value> = [a.this, vm.arg(a, 0)]
-    for i in 1..std.num.max(1u32, a.n) { items.push(vm.arg(a, i)) }
-    let extra = (items.len() - 2).to_f64()
+    for i in 1..extra + 1 { items.push(vm.arg(a, i)) }
+    if from != NONE && vm.bound_from.0 == vm.h.objs[from.to_u64()].shape && vm.bound_as.0 == root && root != NONE && vm.h.slot(from.to_u64(), vm.bound_from.1.to_u64()) is .Num(x) && vm.h.slot(from.to_u64(), vm.bound_from.2.to_u64()) is .Str(s) && s == vm.bound_name.0 {
+        // One like the last.
+        let o = vm.h.obj_shaped(.Bound, vm.bound_as.1)
+        let i = o.to_u64()
+        vm.h.debt += 32
+        vm.h.touch(i)
+        vm.h.rest[i].elems = move items
+        vm.h.objs[i].near[0] = .Num(length_left(x, extra))
+        vm.h.objs[i].near[1] = .Str(vm.bound_name.1)
+        vm.h.objs[i].count = 2
+        return .Obj(o)
+    }
+    let o = vm.h.obj_shaped(.Bound, root)
     vm.h.touch(o.to_u64())
-    vm.h.rest[o.to_u64()].elems = items
-    let len = vm.get(mut p, a.this, A_LENGTH)?
-    let n = if len is .Num(x) { std.f64.max(0.0, x - extra) } else { 0.0 }
+    vm.h.rest[o.to_u64()].elems = move items
+    // One that it inherits does not count.
+    let len = if a.this is .Obj(f) && !(vm.own(mut p, f, A_LENGTH)? is .None) { vm.get(mut p, a.this, A_LENGTH)? } else { Value.Undef }
+    let n = if len is .Num(x) { length_left(x, extra) } else { 0.0 }
     vm.h.add_prop(o, A_LENGTH, .Num(n), P_CONF)
     let name = vm.get(mut p, a.this, A_NAME)?
     // Mostly it is the one from before.
@@ -36,6 +54,12 @@ fn n_Function_prototype_bind(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { 
     }
     if name is .Str(s) && v is .Str(t) { vm.bound_name = (s, t) }
     vm.h.add_prop(o, A_NAME, v, P_CONF)
+    vm.bound_as = (root, vm.h.objs[o.to_u64()].shape)
+    vm.bound_from = (NONE, 0, 0)
+    if from != NONE && vm.h.objs[from.to_u64()].flags & F_MORE == 0 && vm.h.objs[o.to_u64()].flags & F_MORE == 0 {
+        let (l, n) = (vm.h.find(from, A_LENGTH), vm.h.find(from, A_NAME))
+        if l != NONE && n != NONE && (l | n) >> 24 & P_ACCESSOR.to_u32() == 0 { vm.bound_from = (vm.h.objs[from.to_u64()].shape, l & 0xffffff, n & 0xffffff) }
+    }
     .Obj(o)
 }
 
