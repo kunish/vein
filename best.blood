@@ -466,7 +466,7 @@ fn Comper.lives(j: Comper, p: Prog, fun: u32) -> Lives {
             k -= 1
             let i = j.code[k]
             let m = parts_in(i)
-            if i.op is .Jmp | .Ret | .RetUndef | .Throw { for w in 0..words { now[w] = 0 } }
+            if i.op is .Jmp | .Ret | .RetUndef | .Throw | .Away { for w in 0..words { now[w] = 0 } }
             if jumps(i.op) && i.c >= j.start && i.c - j.start < n.to_u32() {
                 let t = (i.c - j.start).to_u64()
                 for w in 0..words { now[w] |= bits[t * words + w] }

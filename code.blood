@@ -32,6 +32,7 @@ pub enum Op {
     // From here on `c` is an operand.
     Mov         // a = b
     Fixed       // only for machine code: a = object number b
+    Away        // only for machine code: from here on the interpreter does it; b is 1 if it makes a cell in a
     Undef
     Null
     True

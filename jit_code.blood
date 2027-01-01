@@ -1438,7 +1438,7 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
         }
         if j.filling.0 != NONE && !(i.op is .Array | .Push) && (m & W_A != 0 && i.a == j.filling.0 || i.op is .Mov && i.b == j.filling.0) { j.filling = (NONE, 0, 0) }
         if j.filling.0 != NONE && !(i.op is .Array | .Push | .Mov | .Undef | .Null | .True | .False | .Num | .Int | .Str | .GetIdx | .GetCell | .GetUp) { j.filling = (NONE, 0, 0) }
-        if i.op is .Jmp | .Ret | .RetUndef | .RetDerived | .Throw { j.dead = true }
+        if i.op is .Jmp | .Ret | .RetUndef | .RetDerived | .Throw | .Away { j.dead = true }
         if !mild(i.op) {
             j.alone()
             for s in 0..j.state.len() { j.state[s].family = 0 }
@@ -2035,6 +2035,7 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
     let ic = (j.real(ip) + 1) * 16
     match i.op {
         .Nop => {}
+        .Away => j.leave(ip)
         .Mov => {
             if a == b { return }
             let t = j.tag(b)

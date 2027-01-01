@@ -28,7 +28,7 @@ fn exec(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } {
                 ip = ic.to_u64()
                 vm.jit.spin += 1
                 if vm.jit.spin & 1023 == 0 {
-                    vm.jit_loop(mut p)
+                    vm.jit_loop(mut p, ip.to_u32())
                     warm = vm.jit.used != 0
                 }
                 if vm.h.debt > vm.h.limit {
@@ -66,7 +66,7 @@ fn exec(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } {
                     ip = ic.to_u64()
                     vm.jit.spin += 1
                     if vm.jit.spin & 1023 == 0 {
-                        vm.jit_loop(mut p)
+                        vm.jit_loop(mut p, ip.to_u32())
                         warm = vm.jit.used != 0
                     }
                     if vm.h.debt > vm.h.limit {

@@ -948,7 +948,7 @@ fn Best.in_cell(mut b: Best, c: u32, number: u64, t: u32) -> u32 {
 
 /// Whether a register may have a variable's cell. What is in it is not to be taken for a value then.
 fn Best.celled(b: Best, j: Comper, r: u32) -> bool {
-    for i in j.code { if i.a == r && i.op is .NewCell | .FreshCell { return true } }
+    for i in j.code { if i.a == r && (i.op is .NewCell | .FreshCell || i.op is .Away && i.b == 1) { return true } }
     false
 }
 

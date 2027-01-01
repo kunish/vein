@@ -144,6 +144,10 @@ const AWAY: u64 = 0x1_0000_0000
 /// The same, but if there is machine code for where it goes on, that can.
 const AHEAD: u64 = 0x3_0000_0000
 const HOT_CALLS: u32 = 40
+/// How many instructions there have to be beside a loop for it to be compiled alone.
+const PART_LEAST: u32 = 40
+/// How many more calls it takes then until all of the function is.
+const PART_CALLS: u32 = 2
 const FUEL: u32 = 1000
 /// How often a function is compiled at most.
 const TRIES: u32 = 10
@@ -2269,6 +2273,15 @@ fn Vm.jit_again(mut vm: Vm, p: Prog) needs { Host } {
     if vm.jit.again != 0 && top != 0 && vm.frames[top].fun.to_u64() + 1 != vm.jit.again { top -= 1 }
     vm.jit.again = 0
     let fun = vm.frames[top].fun
+    let (lo, hi, n) = vm.parts.get(fun) ?? (0, NONE, 0)
+    if hi != NONE {
+        let h = vm.heat[fun.to_u64()]
+        // At last all of it, with what is known by then.
+        if n < 3 { vm.parts.insert(fun, (lo, hi, n + 1)) } else { vm.parts.remove(fun) }
+        vm.jit_fun(p, fun, if !vm.better(fun) { 0 } else if Host.peek(vm.jit.land + COUNTS + WHOSE + fun.to_u64() * 4, 4) == vm.frames[top].me.to_u64() { 1 } else { 2 })
+        if n < 3 { vm.heat[fun.to_u64()] = h }
+        return
+    }
     if vm.heat[fun.to_u64()] >= HOT_CALLS + 1 && vm.heat[fun.to_u64()] < HOT_CALLS + TRIES {
         let n = vm.heat[fun.to_u64()]
         let last = n + 2 >= HOT_CALLS + TRIES
@@ -2283,7 +2296,41 @@ fn Vm.jit_call(mut vm: Vm, mut p: Prog, fun: u32) needs { Host } {
     let f = fun.to_u64()
     if f >= vm.heat.len() { vm.jit_heat(p) }
     let n = vm.heat[f]
-    if n < HOT_CALLS { vm.heat[f] = n + 1 } else if n == HOT_CALLS { vm.jit_fun(p, fun, 0) }
+    if n < HOT_CALLS { vm.heat[f] = n + 1 } else if n == HOT_CALLS { vm.jit_fun(p, fun, if vm.parts.len() == 0 { 0 } else { vm.all_of(fun) }) }
+}
+
+/// A function one loop of which was compiled is called again: now it is all of it, and as well as it was done for the loop.
+@inline(never)
+fn Vm.all_of(mut vm: Vm, fun: u32) -> u32 {
+    if !vm.parts.contains(fun) { return 0 }
+    vm.parts.remove(fun)
+    let only = if fun.to_u64() < vm.only.len() { vm.only[fun.to_u64()] } else { NONE }
+    if only == vm.frames[vm.frames.len() - 1].me { 1 } else if only == MANY { 2 } else { 0 }
+}
+
+/// The outermost loop around instruction `at` of a function that is called for the first time, if there is enough beside it: that is all
+/// that is worth compiling for now. Most of these are never called again, like the code of a module, and what comes behind the loop was
+/// never done so far, so nothing is known of it.
+fn Vm.part_at(vm: Vm, p: Prog, fun: u32, at: u32) -> Option<(u32, u32)> {
+    let f = fun.to_u64()
+    let (start, len) = (p.funs[f].start, p.funs[f].len)
+    if p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN && p.files[p.funs[f].file.to_u64()].fun != fun { return .None }
+    if len < PART_LEAST || vm.heat[f] > 1 || at < start || at >= start + len { return .None }
+    let (lo, hi) = (at, at)
+    let more = true
+    // One that reaches into another belongs to it.
+    while more {
+        more = false
+        for k in start..start + len {
+            let i = p.code[k.to_u64()]
+            if !jumps(i.op) || i.c > k || i.c < start || i.c > hi || k < lo || i.c >= lo && k <= hi { continue }
+            lo = std.num.min(lo, i.c)
+            hi = std.num.max(hi, k)
+            more = true
+        }
+    }
+    if hi == lo || len - (hi + 1 - lo) < PART_LEAST { return .None }
+    .Some((lo, hi))
 }
 
 @inline(never)
@@ -2305,11 +2352,13 @@ fn room(mut v: Vec<u32>, size: u64, spare: u64) {
 
 /// A loop in the running function has gone round for some time.
 @inline(never)
-fn Vm.jit_loop(mut vm: Vm, mut p: Prog) needs { Host } {
+fn Vm.jit_loop(mut vm: Vm, mut p: Prog, at: u32) needs { Host } {
     let fun = vm.frames[vm.frames.len() - 1].fun
     if fun.to_u64() >= vm.heat.len() { vm.jit_heat(p) }
     if vm.heat[fun.to_u64()] <= HOT_CALLS {
         let only = if fun.to_u64() < vm.only.len() { vm.only[fun.to_u64()] } else { NONE }
+        let was = vm.parts.get(fun) ?? (0, 0, 0)
+        if vm.part_at(p, fun, at) is .Some((lo, hi)) && !(was.0 == lo && was.1 == hi) { vm.parts.insert(fun, (lo, hi, 0)) } else { vm.parts.remove(fun) }
         vm.jit_fun(p, fun, if only == vm.frames[vm.frames.len() - 1].me { 1 } else if only == MANY { 2 } else { 0 })
     } else if vm.better(fun) {
         // There is code, but for one object of the function, and this is another: a loop in it would be interpreted to its end.
@@ -2350,6 +2399,7 @@ pub fn Vm.at_rest(mut vm: Vm) {
     vm.flaws = Map.new()
     vm.sites = Map.new()
     vm.redone = Map.new()
+    vm.parts = Map.new()
     // Different in every run; `Runtime.ready` sets them.
     vm.seed = 0
     vm.start = 0
@@ -2602,7 +2652,7 @@ fn Vm.keep_number(mut vm: Vm, o: u32) {
 
 /// The instructions of a function with those of small ones it calls in between, see `Within`. `rare` are calls for what something else is
 /// asked about first.
-struct Unfolded { code: Vec<Ins>, reals: Vec<u32>, ctx: Vec<u32>, within: Vec<Within>, begins: Vec<u32>, place: Vec<u32>, calls: Vec<u32>, regs: u32, inner: bool, arms: Map<u32, Cache>, rare: Vec<u32> }
+struct Unfolded { code: Vec<Ins>, reals: Vec<u32>, ctx: Vec<u32>, within: Vec<Within>, begins: Vec<u32>, place: Vec<u32>, calls: Vec<u32>, regs: u32, inner: bool, arms: Map<u32, Cache>, rare: Vec<u32>, part: (u32, u32) }
 
 /// What machine code does with a private name is what it does with any other; the rest is seen to where it is left.
 fn usual(i: Ins) -> Ins {
@@ -3081,6 +3131,10 @@ fn Vm.unfold(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32) {
         let ip = start + k
         let i = p.code[ip.to_u64()]
         place.push(u.code.len().to_u32())
+        if w == 0 && (ip < u.part.0 || ip > u.part.1) {
+            u.add(Ins { op: .Away, a: i.a, b: if i.op is .NewCell | .FreshCell { 1 } else { 0 }, c: 0 }, ip, w)
+            continue
+        }
         if i.op is .JNotGen && vm.ic[ip.to_u64() + 1].shape == NONE {
             u.add(Ins { op: .Jmp, a: 0, b: 0, c: i.c }, ip, w)
             continue
@@ -3154,6 +3208,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     let f = fun.to_u64()
     let plain = vm.heat[f] >= HOT_CALLS + TRIES - 1
     let first = vm.heat[f] <= HOT_CALLS
+    let (lo, hi, _) = vm.parts.get(fun) ?? (0, NONE, 0)
     vm.heat[f] = HOT_CALLS + 1
     if vm.jit.on == 0 { return }
     if !vm.jit_start() {
@@ -3184,7 +3239,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
         vm.keep_number(me)
         Host.poke(count, 4, OFTEN * 2)
     } else if calm && first { Host.poke(count, 4, OFTEN) }
-    let u = Unfolded { code: [], reals: [], ctx: [], within: [], begins: [], place: [], calls: [], regs: p.funs[f].regs, inner: best, arms: Map.new(), rare: [] }
+    let u = Unfolded { code: [], reals: [], ctx: [], within: [], begins: [], place: [], calls: [], regs: p.funs[f].regs, inner: best, arms: Map.new(), rare: [], part: (lo, hi) }
     // Around the only object of this function is always the same.
     let ups = if one || kind != 2 && mine && f < vm.only.len() && vm.only[f] == me { vm.around(p, me) } else { [] }
     u.within.push(Within { up: 0, deep: 0, off: 0, fun, me: if one { me } else { NONE }, ups, call: 0, args: 0, dst: 0, end: 0, made: false, params: p.funs[f].params })
@@ -3413,6 +3468,11 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     if best { for (k, to) in j.doors { vm.jat[j.reals[k.to_u64()].to_u64()] = j.org + to } } else {
         for k in 0..size { if j.want[k] { vm.jat[j.reals[k].to_u64()] = j.org + j.at[k] } }
         for (k, to) in j.backs { vm.jat[j.reals[k.to_u64()].to_u64()] = j.org + to }
+    }
+    if hi != NONE {
+        // It cannot be called yet.
+        vm.heat[f] = HOT_CALLS - PART_CALLS
+        return
     }
     if p.funs[f].flags & FN_CLASS == 0 { vm.fent[f] = j.org + entry }
     vm.fent2[f] = j.org + j.entry
