@@ -59,7 +59,7 @@ code{font:.92em var(--mono);overflow-wrap:anywhere}
 </section>
 <section class="band"><div class="two">
 <div><h2>和标准比</h2><p>test262 中实际运行的 37,995 条用例的通过率。另有 1 万条没有运行：依赖宽松模式或 <code>eval</code> 的，以及还没实现的特性，其中 <code>Temporal</code> 占近一半。</p><div id="spec"></div></div>
-<div><h2>和 Node 比</h2><p>原生版本跑完七个小程序的总耗时，各取三次最快，含启动。这些程序很短，vein 省下的多半是启动时间，而且它的编译参数就是照着它们调的。换成另外 46 个程序、不算启动，它的耗时居中是 Node 的 1.4 倍左右。这个网页里的版本只解释执行，会更慢。</p><div id="speed"></div></div>
+<div><h2>和 Node 比</h2><p>原生版本跑完七个小程序的总耗时，各取三次最快，含启动。这些程序很短，vein 省下的多半是启动时间，而且它的编译参数就是照着它们调的。换成另外 46 个程序、不算启动，它的耗时居中是 Node 的 1.25 倍（第一轮）和 1.09 倍（最好的一轮）。这个网页里的版本只解释执行，会更慢。</p><div id="speed"></div></div>
 </div></section>
 <section class="band gaps"><div class="two">
 <div><h2>还不支持</h2><ul><li>宽松模式、<code>eval</code>、<code>new Function</code></li><li>装饰器、<code>export =</code>、<code>import x = require()</code></li><li><code>fetch</code>、<code>http</code>、<code>node:crypto</code>、<code>Temporal</code>、<code>SharedArrayBuffer</code></li><li>只去掉类型，不做类型检查</li></ul></div>
