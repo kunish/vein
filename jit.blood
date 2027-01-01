@@ -2275,13 +2275,13 @@ fn Vm.jit_again(mut vm: Vm, p: Prog) needs { Host } {
     let top = vm.frames.len() - 1
     // The one that has learned something may have called another since.
     if vm.jit.again != 0 && top != 0 && vm.frames[top].fun.to_u64() + 1 != vm.jit.again { top -= 1 }
-    let asks = if vm.jit.again != 0 { NEWS } else { LUCK }
+    let news = vm.jit.again != 0
     vm.jit.again = 0
     let fun = vm.frames[top].fun
-    // To compile a large function anew takes as long as asking the interpreter many times.
+    // To compile a large function anew takes as long as asking the interpreter many times. What is new is told only once, though.
     let (size, asked) = vm.costs.get(fun) ?? (0, 0)
-    if asked.to_u64() + asks < size.to_u64() / ASKS_WORTH {
-        vm.costs.insert(fun, (size, asked + asks.to_u32()))
+    if !news && asked.to_u64() + LUCK < size.to_u64() / ASKS_WORTH {
+        vm.costs.insert(fun, (size, asked + LUCK.to_u32()))
         return
     }
     let (lo, hi, n) = vm.parts.get(fun) ?? (0, NONE, 0)
