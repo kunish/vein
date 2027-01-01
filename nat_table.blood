@@ -417,8 +417,9 @@ fn Vm.look_through(mut vm: Vm, s: u32) {
 fn Vm.note_match(mut vm: Vm, o: u32, s: u32, count: u32) {
     if vm.own_regex == NONE || vm.h.proto(o) != vm.own_regex {
         vm.matched = .Str(s)
-        vm.spans.clear()
-        for g in 0..count.to_u64() * 2 { vm.spans.push(vm.slots[g]) }
+        let n = count.to_u64() * 2
+        if vm.spans.len() != n { vm.spans = Vec.filled(n, NONE) }
+        for g in 0..n { vm.spans[g] = vm.slots[g] }
     }
 }
 

@@ -684,6 +684,15 @@ fn Vm.do_native(mut vm: Vm, mut p: Prog, ip: u64) -> u64 needs { Host } fails { 
             return 0
         }
     }
+    if id is .X_tries && vm.regs[b + 2] is .Obj(r) && vm.regs[b + 3] is .Str(s) && n == 2 && vm.regex_known(r) {
+        let x = vm.h.objs[r.to_u64()].a.to_u64()
+        if vm.regexes[x].flags & (R_G | R_Y) == 0 {
+            let hit = vm.find_match(x, s, 0)
+            if hit { vm.note_match(r, s, vm.regexes[x].groups) }
+            vm.regs[a] = .Bool(hit)
+            return 0
+        }
+    }
     let keep = vm.floor
     vm.floor = std.num.max(vm.floor, b + n + 2)
     let r = try { native(mut vm, mut p, id, one, Args { this: vm.just_set(b + 1), at: b + 2, n: n.to_u32(), nt: .Undef })? } catch {
