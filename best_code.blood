@@ -1105,25 +1105,7 @@ fn Comper.put_step(mut j: Comper, b: Best, mut w: Scribe, n: u32) {
             j.keep_from(b, n, RAX)
         }
         .SameText => {
-            let (yes, no): (Vec<u32>, Vec<u32>) = ([], [])
-            if held(b.is(x.a).t) == H_ANY {
-                let v = j.float_of(b, x.a, 1)
-                j.s.rr(0x66, false, 0x0f7e, v, RAX)
-                j.s.b(0x3c)
-                j.s.b(V_STR)
-                no.push(j.s.jcc(CC_NE))
-                j.s.rr(0, false, 0x0f12, 0, v)
-                j.s.rr(0x66, false, 0x0f7e, 0, RAX)
-            } else { j.copy_of(b, x.a, RAX) }
-            j.alu(b, 0x3b, 7, RAX, x.b)
-            yes.push(j.s.jcc(CC_E))
-            j.copy_of(b, x.b, RDX)
-            for r in [RCX, RSI, RDI] { j.s.b(0x50 | r) }
-            j.s.rr(0, false, 0x8b, RCX, RDX)
-            j.stub(SAME_TEXT)
-            for r in [RDI, RSI, RCX] { j.s.b(0x58 | r) }
-            j.quit(mut w, CC_B, x.x)
-            no.push(j.s.jcc(CC_NE))
+            let (yes, no) = j.same_text(b, mut w, n)
             j.land_all(yes)
             j.s.set(RAX, 1)
             let over = j.s.jmp()
@@ -1276,6 +1258,63 @@ fn Comper.box_up(mut j: Comper, b: Best, n: u32, to: u32) {
     j.s.rr(0x66, false, 0x0f6c, to, 0)
 }
 
+/// The jumps for two texts that are the same, and those for others. It may go on for the same ones, too.
+fn Comper.same_text(mut j: Comper, b: Best, mut w: Scribe, n: u32) -> (Vec<u32>, Vec<u32>) {
+    let (yes, no): (Vec<u32>, Vec<u32>) = ([], [])
+    let x = b.is(n)
+    if held(b.is(x.a).t) == H_ANY {
+        let v = j.float_of(b, x.a, 1)
+        j.s.rr(0x66, false, 0x0f7e, v, RAX)
+        j.s.b(0x3c)
+        j.s.b(V_STR)
+        no.push(j.s.jcc(CC_NE))
+        j.s.rr(0, false, 0x0f12, 0, v)
+        j.s.rr(0x66, false, 0x0f7e, 0, RAX)
+    } else { j.copy_of(b, x.a, RAX) }
+    j.alu(b, 0x3b, 7, RAX, x.b)
+    yes.push(j.s.jcc(CC_E))
+    if const_step(b.is(x.b).op) {
+        let id = b.is(x.b).imm.to_u32()
+        // The letters come first, and there is one of each.
+        if id < 128 {
+            j.s.imm(false, 7, RAX, 128)
+            no.push(j.s.jcc(CC_B))
+        }
+        let atom = j.said.get(id) ?? NONE
+        if atom != NONE {
+            // Names are the same or they are not.
+            j.s.mov(RDX, RAX)
+            j.s.text_of(j.l, RDX)
+            j.s.load32(RDX, RDX, j.l.tatom)
+            j.s.imm(false, 7, RDX, atom)
+            yes.push(j.s.jcc(CC_E))
+            j.s.imm(false, 7, RDX, NONE)
+            no.push(j.s.jcc(CC_NE))
+        }
+    }
+    j.copy_of(b, x.b, RDX)
+    for r in [RCX, RSI, RDI] { j.s.b(0x50 | r) }
+    j.s.rr(0, false, 0x8b, RCX, RDX)
+    j.stub(SAME_TEXT)
+    for r in [RDI, RSI, RCX] { j.s.b(0x58 | r) }
+    j.quit(mut w, CC_B, x.x)
+    no.push(j.s.jcc(CC_NE))
+    (yes, no)
+}
+
+/// Compares the double in rax with one that is always the same: equal if it is that.
+fn Comper.same_bits(mut j: Comper, bits: u64) {
+    // Of zero there are two.
+    if bits << 1 == 0 { return j.s.rr(0, true, 0x03, RAX, RAX) }
+    j.s.head(0, true, 0x3b, RAX, 0, 0)
+    j.s.b(5)
+    j.pool.push((j.s.at(), bits))
+    j.s.d(0)
+}
+
+/// Whether a number is one that is the same exactly if its bits are, but for zero.
+fn firm(x: Nod) -> bool { const_step(x.op) && payload(x) & 0x7fff_ffff_ffff_ffff <= 0x7ff0_0000_0000_0000 }
+
 /// Asks a question: gives the condition that means yes; or, if one is not enough, NONE and the jumps for yes and those for no.
 fn Comper.question(mut j: Comper, b: Best, mut w: Scribe, q: Quest) -> (u32, Vec<u32>, Vec<u32>) {
     let l = j.l
@@ -1307,11 +1346,23 @@ fn Comper.question(mut j: Comper, b: Best, mut w: Scribe, q: Quest) -> (u32, Vec
             j.s.rr(0, false, 0x85, r, r)
             return (q.cc, yes, no)
         }
+        Q_TEXT => {
+            let (same, other) = j.same_text(b, mut w, q.a)
+            same.push(j.s.jmp())
+            return if q.cc == CC_E { (NONE, other, same) } else { (NONE, same, other) }
+        }
         Q_TAG => {
             let r = j.float_of(b, q.a, 1)
             j.s.rr(0x66, false, 0x0f7e, r, RAX)
             j.s.b(0x3c)
             j.s.b(q.b)
+            return (q.cc, yes, no)
+        }
+        Q_SAME if firm(b.is(q.b)) || firm(b.is(q.a)) => {
+            let (x, y) = if firm(b.is(q.b)) { (q.a, q.b) } else { (q.b, q.a) }
+            let r = j.float_of(b, x, 0)
+            j.s.rr(0x66, true, 0x0f7e, r, RAX)
+            j.same_bits(payload(b.is(y)))
             return (q.cc, yes, no)
         }
         Q_SAME => {
@@ -1340,6 +1391,13 @@ fn Comper.question(mut j: Comper, b: Best, mut w: Scribe, q: Quest) -> (u32, Vec
             j.s.b(V_NUM)
             no.push(j.s.jcc(CC_NE))
             j.s.rr(0, false, 0x0f12, 1, r)
+            if firm(b.is(q.b)) {
+                j.s.rr(0x66, true, 0x0f7e, 1, RAX)
+                j.same_bits(payload(b.is(q.b)))
+                no.push(j.s.jcc(CC_NE))
+                yes.push(j.s.jmp())
+                return if flip { (NONE, no, yes) } else { (NONE, yes, no) }
+            }
             let s = j.float_of(b, q.b, 0)
             j.s.rr(0x66, false, UCOMISD, 1, s)
             no.push(j.s.jcc(CC_P))
@@ -1487,7 +1545,9 @@ fn Comper.put_loop(mut j: Comper, b: Best, mut w: Scribe) {
         let x = b.line[n]
         w.at[x.to_u64()] = j.s.at()
         if b.empty(x) && n != 0 { continue }
-        for m in b.blks[x.to_u64()].nodes { if b.needed[m.to_u64()] { j.put_step(b, mut w, m) } }
+        let q = b.blks[x.to_u64()].quest
+        if b.texts[x.to_u64()] { q.kind = Q_TEXT }
+        for m in b.blks[x.to_u64()].nodes { if b.needed[m.to_u64()] && !(q.kind == Q_TEXT && m == q.a) { j.put_step(b, mut w, m) } }
         // The next block that is there at all.
         let next = NONE
         let k = n + 1
@@ -1499,7 +1559,6 @@ fn Comper.put_loop(mut j: Comper, b: Best, mut w: Scribe) {
             k += 1
         }
         let (yes, no) = (b.blks[x.to_u64()].yes, b.blks[x.to_u64()].no)
-        let q = b.blks[x.to_u64()].quest
         if no == NONE || q.kind == Q_SURE {
             let (to, out) = if no != NONE && q.cc == CC_NE { (no, b.blks[x.to_u64()].no_out) } else { (yes, b.blks[x.to_u64()].yes_out) }
             if to & OUT == 0 { j.move_all(b, x, to) }

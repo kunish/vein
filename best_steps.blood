@@ -562,7 +562,7 @@ fn Best.same(mut b: Best, j: Comper, x: u32, y: u32) -> Quest {
 
 /// The same for a text and something that may be one.
 fn Best.same_text(mut b: Best, j: Comper, x: u32, y: u32) -> Quest {
-    if b.is(x).op is .TypeOf && b.is(y).op is .KStr { return b.same_text(j, y, x) }
+    if !(b.is(x).op is .KStr) && b.is(y).op is .KStr { return b.same_text(j, y, x) }
     if x == y { return Quest { kind: Q_SURE, a: NONE, b: NONE, cc: CC_E } }
     if b.is(x).op is .KStr {
         // Of the texts that stand in a program there is one of each, and what `typeof` says is among them.
@@ -1835,6 +1835,14 @@ fn Best.assign(mut b: Best) {
         }
         if !changed { break }
     }
+    b.texts = Vec.filled(b.blks.len(), false)
+    for x in b.order {
+        let q = b.blks[x.to_u64()].quest
+        if q.kind != Q_SOME || !(b.is(q.a).op is .SameText) || outs[x.to_u64()][q.a.to_u64() / 64] >> (q.a & 63) & 1 != 0 { continue }
+        let last = NONE
+        for m in b.blks[x.to_u64()].nodes { if b.needed[m.to_u64()] { last = m } }
+        b.texts[x.to_u64()] = last == q.a
+    }
     // Where each is needed, as the blocks will lie: from one place to another, with gaps; and how much it is used.
     let spans: Vec<Vec<(u32, u32)>> = []
     for _ in 0..n { spans.push([]) }
@@ -2078,7 +2086,7 @@ fn Comper.better_loop(j: Comper, p: Prog, l: Lives, lo: u32, hi: u32, head: u32,
             folds = false
             sure = Vec.filled(bad.len(), 0u8)
         }
-        let b = Best { flat, lo, hi, head, bad: bad.clone(), mixed: false, failed: false, regs: [], rid: [], blks: [], order: [], turns: [], vals: [], ua: [], ub: [], uc: [], ud: [], def: [], low: [], nods: [], quests: [], snaps: [], seen: Map.new(), blk: 0, k: 0, cur: [], snap: NONE, parts: [], count: 0, views: [], needed: [], lazy: [], loc: [], line: [], at: [], slots: 0, alive: [], wide: 0, touched: [], fixes: [], into: [], careful, heed: heed.clone(), tally: 0, heads: [], fresh: [], news: [], has: [], held: [], inits: Map.new(), into_new: [], sure: sure.clone(), folds, folded: false, takes: Map.new() }
+        let b = Best { flat, lo, hi, head, bad: bad.clone(), mixed: false, failed: false, regs: [], rid: [], blks: [], order: [], turns: [], vals: [], ua: [], ub: [], uc: [], ud: [], def: [], low: [], nods: [], quests: [], snaps: [], seen: Map.new(), blk: 0, k: 0, cur: [], snap: NONE, parts: [], count: 0, views: [], texts: [], needed: [], lazy: [], loc: [], line: [], at: [], slots: 0, alive: [], wide: 0, touched: [], fixes: [], into: [], careful, heed: heed.clone(), tally: 0, heads: [], fresh: [], news: [], has: [], held: [], inits: Map.new(), into_new: [], sure: sure.clone(), folds, folded: false, takes: Map.new() }
         if !b.cut(j, p) || !b.find_turns() {
             if !folds || !(sure.contains(SURE_YES) || sure.contains(SURE_NO)) { return .None }
             // Without looking at which ways are never taken it may be a loop.

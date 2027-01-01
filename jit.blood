@@ -3160,6 +3160,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     let bounds: Vec<u32> = []
     let steps: Vec<(u32, u32)> = []
     let kinds: Vec<u32> = []
+    let said: Map<u32, u32> = Map.new()
     let supers: Vec<Super> = []
     let places: Vec<Spot> = []
     let size = u.code.len()
@@ -3271,6 +3272,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
         places.push(Spot { cold: false, last: 0, gate: NONE, head: 0, met: false, into: [], again: false, tail: [], fixed: false, must: [] })
         // These strings are never collected.
         texts.push(if i.op is .Str { vm.h.atom_str(i.b) } else if i.op is .Big { vm.h.atom_big(i.b) } else { NONE })
+        if best && i.op is .Str { said.insert(texts[texts.len() - 1], i.b) }
         if (best || i.op is .Typeof || jumps(i.op)) && kinds.len() == 0 { for a in [A_UNDEFINED, A_BOOLEAN, A_NUMBER, A_STRING, A_OBJECT, A_FUNCTION] { kinds.push(vm.h.atom_str(a)) } }
         // The functions made in one that is called often are many, too.
         if often && i.op is .Closure {
@@ -3317,7 +3319,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     if vm.paper.cap() == 0 { vm.paper = Vec.with_capacity_u8(0x20_0000) }
     vm.name_tags()
     if vm.iter_shape.1 != NONE { vm.h.pinned.push(vm.iter_shape.1) }
-    let j = Comper { code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, mine: maker, supers, kinds, result: if vm.iter_shape.1 != NONE { (vm.iter_shape.0, vm.iter_shape.1, vm.h.shapes[vm.iter_shape.1.to_u64()].family) } else { (NONE, NONE, 0) } }
+    let j = Comper { code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, mine: maker, supers, said, kinds, result: if vm.iter_shape.1 != NONE { (vm.iter_shape.0, vm.iter_shape.1, vm.h.shapes[vm.iter_shape.1.to_u64()].family) } else { (NONE, NONE, 0) } }
     for k in 0..size {
         // Where the code of functions called begins, once their arguments are all there.
         let n = notes_fun(j.notes[k])

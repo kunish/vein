@@ -234,6 +234,8 @@ struct Comper {
     supers: Vec<Super>
     /// The texts `typeof` gives: undefined, boolean, number, string, object, function.
     kinds: Vec<u32>
+    /// The names of texts that stand in the program.
+    said: Map<u32, u32>
     few: Vec<u32>
     looks: Vec<Found>
     later: Vec<Later>

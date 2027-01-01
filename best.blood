@@ -191,6 +191,8 @@ const Q_ANY: u32 = 7
 const Q_NUM: u32 = 8
 /// Always (CC_E) or never (CC_NE).
 const Q_SURE: u32 = 9
+/// What the last step before it, a `SameText` nobody else asks for, would say.
+const Q_TEXT: u32 = 10
 
 /// What is written back when the code leaves: registers and their values, and the instruction to go on with. `odd` if that should
 /// not have happened, see ODD_ below.
@@ -319,6 +321,8 @@ struct Best {
     views: Vec<u32>
     /// By step: whether it is needed, whether only a way out works it out, its machine register or place in memory.
     needed: Vec<bool>
+    /// The blocks that end with such a question.
+    texts: Vec<bool>
     lazy: Vec<bool>
     loc: Vec<u32>
     /// The blocks in the order they are written, and where each begins.
@@ -1099,6 +1103,28 @@ fn Best.ask(mut b: Best, v: u32, w: u32) { if v != NONE { b.vals[v.to_u64()].wan
 /// What instructions need their operands to be: noted for values that come from outside or from memory, of which nobody knows
 /// otherwise.
 fn Best.wants(mut b: Best, j: Comper) {
+    // Whoever is compared with one constant after the other is of their kind, most likely.
+    let many: Map<u32, (u32, u32)> = Map.new()
+    for x in b.order.clone() {
+        for k in b.blks[x.to_u64()].from..b.blks[x.to_u64()].to {
+            let at = (k - b.lo).to_u64()
+            let (u, v) = match j.code[k.to_u64()].op {
+                .JSEq | .JSNe => (b.ua[at], b.ub[at])
+                .SEq | .SNe => (b.ub[at], b.uc[at])
+                _ => (NONE, NONE)
+            }
+            for (v, c) in [(u, v), (v, u)] {
+                if v == NONE || c == NONE || b.vals[c.to_u64()].kind != 2 { continue }
+                let w = match j.code[b.vals[c.to_u64()].k.to_u64()].op {
+                    .Int | .Num => W_NUM
+                    .Str => W_STR
+                    _ => continue
+                }
+                let (had, n) = many.get(v) ?? (w, 0)
+                many.insert(v, (had | w, n + 1))
+            }
+        }
+    }
     for x in b.order.clone() {
         let always = b.always(x)
         for k in b.blks[x.to_u64()].from..b.blks[x.to_u64()].to {
@@ -1122,6 +1148,8 @@ fn Best.wants(mut b: Best, j: Comper) {
                 .GetLen => [(b.ub[at], if j.notes[k.to_u64()] == IC_LETTER { W_STR } else { W_OBJ })]
                 .GetCell => [(b.ub[at], W_CELL)]
                 .InstanceOf => [(b.ub[at], W_OBJ), (b.uc[at], W_OBJ)]
+                .JSEq | .JSNe => [(b.ua[at], several(many, b.ua[at])), (b.ub[at], several(many, b.ub[at]))]
+                .SEq | .SNe => [(b.ub[at], several(many, b.ub[at])), (b.uc[at], several(many, b.uc[at]))]
                 .SetCell | .InitCell => [(b.ua[at], W_CELL)]
                 .CallArr => [(b.ub[at], W_OBJ)]
                 .Call => if j.begins[k.to_u64()] != NONE { [(b.ub[at], W_OBJ)] } else if j.nat_at(k) is .Array_prototype_push | .Array_prototype_pop { [(b.ub[at], W_OBJ), (b.ua[at], W_OBJ)] } else if j.nat_at(k) is .X_obj { [(b.ub[at], W_OBJ), (b.uc[at], W_OBJ)] } else if j.nat_at(k) is .String_prototype_charCodeAt { [(b.ub[at], W_OBJ), (b.ua[at], W_STR), (b.uc[at], W_NUM | W_PLACE)] } else { [(b.ub[at], W_OBJ), (b.uc[at], W_NUM), (b.ud[at], W_NUM)] }
@@ -1157,6 +1185,12 @@ fn Best.wants(mut b: Best, j: Comper) {
         }
         if !changed { return }
     }
+}
+
+/// What is wanted of a value because of what it is compared with.
+fn several(many: Map<u32, (u32, u32)>, v: u32) -> u32 {
+    let (w, n) = many.get(v) ?? (0, 0)
+    if n > 1 && (w == W_NUM || w == W_STR) { w } else { 0 }
 }
 
 /// The kind of value a wish stands for, if it is one wish only.
