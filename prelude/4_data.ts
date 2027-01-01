@@ -37,7 +37,7 @@ const mergeSort = (from: any[], lo: number, hi: number, to: any[], f: any) => {
   const mid = lo + (hi - lo >> 1); if (mid - lo > 1) mergeSort(to, lo, mid, from, f); if (hi - mid > 1) mergeSort(to, mid, hi, from, f)
   for (let i = lo, j = mid, k = lo; k < hi; k++) to[k] = i < mid && (j >= hi || !(+f(from[i], from[j]) > 0)) ? from[i++] : from[j++]
 }
-const typedProto: any = %%protoOf(28), plainArray = Array.prototype
+const typedProto: any = %%protoOf(28), plainArray = Array.prototype, joinOf = plainArray.join
 // What the machine leaves of its own methods: conversions, other classes, mistakes.
 const typeds: any = %%typeds = {
   subarray(from, to) { if (%%typedPart(this, 0) === U) info(this, "subarray"); const t = part(this, 0), b = part(this, 1), off = part(this, 2), n = part(this, 3), i = relative(from, n, 0), j = relative(to, n, n); const C = speciesOf(this, global[TYPES[t]]); const r = new C(b, off + i * SIZES[t], Math.max(j - i, 0)); if (C !== global[TYPES[t]]) typed(r, "subarray"); return r },
@@ -61,7 +61,7 @@ const typeds: any = %%typeds = {
     return this
   },
   at(i) { live(this, "at"); return plainArray.at.call(this, i) },
-  join(sep = ",") { const n = live(this, "join")[3]; let s = ""; for (let i = 0; i < n; i++) s += (i ? sep : "") + this[i]; return s },
+  join(sep = ",") { const n = live(this, "join")[3], t = typeof sep === "string" ? sep : `${sep}`, l: any[] = []; for (let i = 0; i < n; i++) l.push(this[i]); return joinOf.call(l, t) },
 })
 for (const [k, i] of [["buffer", 1], ["byteOffset", 2], ["length", 3], ["byteLength", 4]] as any) %%lengthGetter(Object.getOwnPropertyDescriptor(typedProto, k).get, 16 + i)
 for (const k of ["forEach", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "reduce", "reduceRight", "toLocaleString"]) {

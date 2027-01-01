@@ -61,6 +61,8 @@ enum N {
     Phi
     // What register a holds in memory, which has to be of the wanted kind.
     Home
+    /// The array a, new here, is given back: nobody has it any more.
+    GiveBack
     /// The function that runs, as the frame has it.
     Me
     // Whole numbers: with a look whether it still fits, or cut to 32 bits.
@@ -441,16 +443,17 @@ fn Comper.lives(j: Comper, p: Prog, fun: u32) -> Lives {
         extra.push(e)
     }
     // Where each of them goes when something is thrown, its callers' places included.
-    let lands: Vec<Vec<u64>> = []
+    let lands: Vec<Vec<(u64, u32)>> = []
     for w in 0..j.within.len() {
-        let e: Vec<u64> = if w == 0 { [] } else { lands[j.within[w].up.to_u64()].clone() }
-        for h in p.funs[j.within[w].fun.to_u64()].handlers { for k in 0..n { if j.ctx[k] == w.to_u32() && j.reals[k] == h.target { e.push(k); break } } }
+        let e: Vec<(u64, u32)> = if w == 0 { [] } else { lands[j.within[w].up.to_u64()].clone() }
+        for h in p.funs[j.within[w].fun.to_u64()].handlers { for k in 0..n { if j.ctx[k] == w.to_u32() && j.reals[k] == h.target { e.push((k, j.within[w].off + h.reg)); break } } }
         lands.push(move e)
     }
     for _ in 0..50 {
         let changed = false
         let caught: Vec<u64> = Vec.filled(j.within.len() * words, 0u64)
-        for x in 0..lands.len() { for t in lands[x] { for w in 0..words { caught[x * words + w] |= bits[t * words + w] } } }
+        // What was thrown gets its register only then: nothing of before is wanted there.
+        for x in 0..lands.len() { for (t, r) in lands[x] { for w in 0..words { caught[x * words + w] |= if w == r.to_u64() / 64 { bits[t * words + w] & ~(1u64 << (r & 63)) } else { bits[t * words + w] } } } }
         let now: Vec<u64> = Vec.filled(words, 0u64)
         let k = n
         while k != 0 {
@@ -1398,6 +1401,9 @@ fn Best.made(b: Best, j: Comper, p: Prog, v: u32) -> u32 {
     }
 }
 
+/// Whether what this built-in function makes is a whole number nearly always.
+fn whole_nat(n: Nat) -> bool { n is .Math_imul | .Math_floor | .Math_ceil | .Math_trunc | .String_prototype_charCodeAt | .Array_prototype_push | .X_long }
+
 /// What a register is taken to have at the beginning: a whole number, if it has one now, or got one just before the loop.
 fn Best.hoped(b: Best, j: Comper, r: u32, want: u32) -> u32 {
     let t = wish(want)
@@ -1413,7 +1419,7 @@ fn Best.hoped(b: Best, j: Comper, r: u32, want: u32) -> u32 {
             reg = i.b
             continue
         }
-        return if i.op is .GetLen || i.op is .Int && i.b < 0x8000_0000 { T_INT } else { T_DBL }
+        return if i.op is .Call { if j.nats[k.to_u64()].0 != NONE && whole_nat(j.nat_at(k)) { T_INT } else { T_DBL } } else if i.op is .GetLen | .Inc | .Dec | .BitAnd | .BitOr | .BitXor | .BitAndN | .BitNot | .Shl | .Shr | .ShrN || i.op is .Int && i.b < 0x8000_0000 { T_INT } else { T_DBL }
     }
     T_DBL
 }

@@ -197,10 +197,7 @@ const cutOf = Array.prototype.slice
     const n = %%long(a); let i = 0, to = n
     if (start !== U) { if (typeof start !== "number" || (i = start | 0) !== start) return cutOf.call(a, start, end); if (i < 0 && (i += n) < 0) i = 0 }
     if (end !== U) { if (typeof end !== "number" || (to = end | 0) !== end) return cutOf.call(a, start, end); if (to < 0) to += n; else if (to > n) to = n }
-    if (to - i > 12) return %%cut(a, i, to)
-    const out: any[] = []
-    for (; i < to; i++) { const v = a[i]; if (v === U && !(i in a)) return cutOf.call(a, start, end); out.push(v) }
-    return out
+    return %%cut(a, i, to)
   },
   map(f, t = U) {
     const a = %%obj(this), n = %%long(a), fn = callable(f)

@@ -1500,7 +1500,13 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             for u in 0..n { b.fill_item(made, u, list[u.to_u64()]) }
         }
         // The next collection does.
-        .Drop | .Gift | .Ask | .Leave => return
+        .Drop => {
+            // Only what is made in here after all: for others the next collection does.
+            let q = if ua == NONE { NONE } else { b.val_of(ua) }
+            if q != NONE && b.newly(q) != NONE && b.is(q).op is .New { b.only_for(b.step(.GiveBack, q, NONE, NONE, 0, 0, NONE), q) }
+            return
+        }
+        .Gift | .Ask | .Leave => return
         .PushAll if i.c == 3 => {
             // What a function is called with: that very list will do.
             let o = b.obj(ub)

@@ -843,6 +843,24 @@ fn Comper.put_step(mut j: Comper, b: Best, mut w: Scribe, n: u32) {
             j.quit(mut w, CC_B, x.x)
             j.s.land(fine)
         }
+        .GiveBack => {
+            // See `drop_list`.
+            j.copy_of(b, x.a, RAX)
+            j.s.b(0x50 | RSI)
+            j.s.object_of(RSI, RAX)
+            j.s.is32(RSI, 0, K_ARRAY)
+            let seen = j.s.jcc(CC_NE)
+            j.s.load(RDX, RBX, l.mark)
+            j.s.rx(0, false, 0x80, 7, RDX, RAX, 0, 0)
+            j.s.b(0)
+            let old = j.s.jcc(CC_NE)
+            j.s.load32(RDX, RBX, l.lists)
+            j.s.save32(RSI, l.ob, RDX)
+            j.s.save32(RBX, l.lists, RAX)
+            j.s.land(seen)
+            j.s.land(old)
+            j.s.b(0x58 | RSI)
+        }
         .Flat => {
             let r = j.whole_of(b, x.a, RAX)
             j.s.is32(r, l.tleft, NONE)
@@ -1182,6 +1200,22 @@ fn Comper.put_step(mut j: Comper, b: Best, mut w: Scribe, n: u32) {
         .New => {
             let h = b.heads[x.imm]
             let near = INNER.to_u32()
+            let had = 0u32
+            if h.kind == K_ARRAY {
+                // One that a rest parameter had before and gave back, if it has the room: see `old_list`.
+                j.s.load32(RAX, RBX, l.lists)
+                j.s.imm(false, 7, RAX, NONE)
+                let none = j.s.jcc(CC_E)
+                j.s.object_of(RDX, RAX)
+                j.s.rx(0, true, 0x81, 7, RDX, R15, 0, l.elems + 16)
+                j.s.d(h.room)
+                let small = j.s.jcc(CC_B)
+                j.s.load32(RDX, RDX, l.ob)
+                j.s.save32(RBX, l.lists, RDX)
+                had = j.s.jmp()
+                j.s.land(none)
+                j.s.land(small)
+            }
             j.s.load32(RAX, RBX, l.free_at)
             j.s.rm(0, false, 0x3b, RAX, RBX, l.free_end)
             let some = j.s.jcc(CC_B)
@@ -1215,9 +1249,10 @@ fn Comper.put_step(mut j: Comper, b: Best, mut w: Scribe, n: u32) {
                 j.s.land(room)
             }
             j.s.rm(0, true, 0xff, 0, RBX, l.free_at)
-            j.keep_from(b, n, RAX)
             j.s.rm(0, true, 0x81, 0, RBX, l.debt)
             j.s.d(SIZE.to_u32() + h.room * 16)
+            if had != 0 { j.s.land(had) }
+            j.keep_from(b, n, RAX)
             let bare = h.kind == K_FUNC && h.room == 0
             if bare {} else if !far { j.list_len(RAX, h.count) } else if h.count > near { j.far_len(RAX, h.count - near) }
             j.s.object_of(RAX, RAX)
