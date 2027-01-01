@@ -227,6 +227,7 @@ MatchIterator.prototype.next 0
 %easyUrl 2
 %regexHas 2
 %regexFirst 3
+%direct 4
 %newList 1
 %matches 4
 %weave 2

@@ -2,6 +2,13 @@
 const ownExec: any = RegExp.prototype.exec
 const within = String.prototype.includes
 const exec = (r: any, s: string) => { const f = r.exec; if (f === ownExec) return f.call(r, s); if (typeof f === "function") { const m = f.call(r, s); if (m !== null && !isObject(m)) throw new TypeError("RegExp exec method returned something other than an Object or null"); return m } return ownExec.call(r, s) }
+// A text with something else for every match that `%%matches` lists.
+const woven = (l: any[], by: any, s: string, f: boolean) => {
+  const each = l[0], n = l.length; if (n === 1) return s
+  if (f && each === 3) for (let j = 1; j < n; j += 3) { const t = by(l[j + 2], l[j], s); l[j + 2] = typeof t === "string" ? t : `${t}` }
+  else for (let j = 1; j < n; j += each) { const m = l.slice(j + 2, j + each); l[j + 2] = f ? `${by(...m, l[j], s)}` : expand(by, m[0], s, l[j], m) }
+  return %%weave(s, l)
+}
 const advance = (s: string, i: number, u: boolean) => u ? i + (s.codePointAt(i)! > 0xffff ? 2 : 1) : i + 1
 const parts = (r: any, name: string) => { const p = %%regexParts(r); if (p === U) { if (r === RegExp.prototype) return name === "source" ? ["(?:)", ""] : U; throw new TypeError(`RegExp.prototype.${name} getter called on non-RegExp object`) } return p }
 %%def(RegExp.prototype, {
@@ -25,11 +32,7 @@ const parts = (r: any, name: string) => { const p = %%regexParts(r); if (p === U
     const s = String(str), f = typeof by === "function"; if (!f) by = String(by)
     const plain = !f && !by.includes("$"), l = %%matches(this, s, plain ? 2 : 0, by)
     if (l !== U) {
-      if (plain) return l
-      const each = l[0], n = l.length; if (n === 1) return s
-      if (f && each === 3) for (let j = 1; j < n; j += 3) l[j + 2] = `${by(l[j + 2], l[j], s)}`
-      else for (let j = 1; j < n; j += each) { const m = l.slice(j + 2, j + each); l[j + 2] = f ? `${by(...m, l[j], s)}` : expand(by, m[0], s, l[j], m) }
-      return %%weave(s, l)
+      return plain ? l : woven(l, by, s, f)
     }
     const flags = String(this.flags), all = within.call(flags, "g"), u = within.call(flags, "u") || within.call(flags, "v")
     if (all) this.lastIndex = 0
@@ -97,6 +100,7 @@ const speciesOf = (o: any, d: any) => { const c = o.constructor; if (c === U) re
   return %%matchesOver(r, s, within.call(flags, "g"), within.call(flags, "u") || within.call(flags, "v"))
 } })
 %%ownMatchAll = RegExp.prototype[Symbol.matchAll]
+%%ownWays = [RegExp.prototype[Symbol.match], RegExp.prototype[Symbol.search], RegExp.prototype[Symbol.replace], RegExp.prototype[Symbol.split]]
 {
   // Of the last match.
   const part = (n: number) => { const l = %%lastMatch(), a = l[n * 2 + 1]; return a === U || a < 0 ? "" : l[0].slice(a, l[n * 2 + 2]) }
@@ -141,24 +145,26 @@ const tongue = (at: any) => {
 const viaSymbol = (o: any, sym: symbol) => { if (o == null || !isObject(o)) return U; const f = o[sym]; return f == null ? U : f }
 const need = (s: any, name: string) => { if (s == null) throw new TypeError(`String.prototype.${name} called on null or undefined`) }
 %%def(String.prototype, {
-  match(r) { need(this, "match"); const f = viaSymbol(r, Symbol.match); return f ? f.call(r, this) : new RegExp(r)[Symbol.match](String(this)) },
+  match(r) { if (typeof r === "object") { const q = %%direct(this, r, 0); if (q !== U) return q } need(this, "match"); const f = viaSymbol(r, Symbol.match); return f ? f.call(r, this) : new RegExp(r)[Symbol.match](String(this)) },
   matchAll(r) { const all = %%matchList(this, r); if (all !== U) return all; need(this, "matchAll"); if (r != null && isObject(r) && %%regexHas(r, "g") !== U && !within.call(%%regexFlags(r) ?? String(r.flags), "g")) throw new TypeError("String.prototype.matchAll called with a non-global RegExp argument"); const f = viaSymbol(r, Symbol.matchAll); return f ? f.call(r, this) : new RegExp(r, "g")[Symbol.matchAll](String(this)) },
   replace(r, by) {
+    if (typeof r === "object") { const q = %%direct(this, r, 2, by); if (typeof q === "string") return q; if (q !== U) return woven(q, by, this, typeof by === "function") }
     need(this, "replace"); const f = viaSymbol(r, Symbol.replace); if (f) return f.call(r, this, by)
     const s = String(this), t = String(r); if (typeof by !== "function") { by = String(by); const all = %%swap(s, t, by, false); if (all !== U) return all }
     const i = s.indexOf(t); if (i < 0) return s
     return s.slice(0, i) + (typeof by === "function" ? String(by(t, i, s)) : expand(by, t, s, i, [t])) + s.slice(i + t.length)
   },
   replaceAll(r, by) {
-    need(this, "replaceAll"); if (r != null && isObject(r) && %%regexParts(r) && !within.call(String(r.flags), "g")) throw new TypeError("replaceAll must be called with a global RegExp")
+    need(this, "replaceAll"); if (typeof r === "object" && %%regexHas(r, "g")) { const q = %%direct(this, r, 2, by); if (typeof q === "string") return q; if (q !== U) return woven(q, by, this, typeof by === "function") } if (r != null && isObject(r) && %%regexParts(r) && !within.call(String(r.flags), "g")) throw new TypeError("String.prototype.replaceAll called with a non-global RegExp argument")
     const f = viaSymbol(r, Symbol.replace); if (f) return f.call(r, this, by)
     const s = String(this), t = String(r); if (typeof by !== "function") { by = String(by); const all = %%swap(s, t, by, true); if (all !== U) return all }
     let out = "", at = 0, i = s.indexOf(t)
     while (i >= 0) { out += s.slice(at, i) + (typeof by === "function" ? String(by(t, i, s)) : by.includes("$") ? expand(by, t, s, i, [t]) : by); at = i + t.length; i = t === "" ? (i < s.length ? i + 1 : -1) : s.indexOf(t, at) }
     return out + s.slice(at)
   },
-  search(r) { need(this, "search"); const f = viaSymbol(r, Symbol.search); return f ? f.call(r, this) : new RegExp(r)[Symbol.search](String(this)) },
+  search(r) { if (typeof r === "object") { const q = %%direct(this, r, 1); if (q !== U) return q } need(this, "search"); const f = viaSymbol(r, Symbol.search); return f ? f.call(r, this) : new RegExp(r)[Symbol.search](String(this)) },
   split(r, limit) {
+    if (typeof r === "object") { const q = %%direct(this, r, 3, limit); if (q !== U) return q }
     need(this, "split"); const f = viaSymbol(r, Symbol.split); if (f) return f.call(r, this, limit)
     const s = String(this), n = limit === U ? 4294967295 : limit >>> 0, t = String(r)
     return n === 0 ? [] : r === U ? [s] : %%split(s, t, n)
@@ -178,7 +184,7 @@ const need = (s: any, name: string) => { if (s == null) throw new TypeError(`Str
   },
 })
 const compareText = String.prototype.localeCompare
-%%def(String.prototype, { localeCompare(that, locales = U, options = U) { need(this, "localeCompare"); const s = String(this), t = String(that); if (%%plainOrder && (locales === U || locales === "en" || locales === "en-US") && options === U) { const r = %%compareText(s, t); if (r !== U) return r } return %%intl ? %%intl().compare(s, t, locales, options) : compareText.call(s, t) } })
+%%def(String.prototype, { localeCompare(that, locales = U, options = U) { if (locales === U && options === U && %%plainOrder) { const r = %%compareText(this, that); if (r !== U) return r } need(this, "localeCompare"); const s = String(this), t = String(that); if (%%plainOrder && (locales === U || locales === "en" || locales === "en-US") && options === U) { const r = %%compareText(s, t); if (r !== U) return r } return %%intl ? %%intl().compare(s, t, locales, options) : compareText.call(s, t) } })
 hidden(String.prototype, "trimLeft", String.prototype.trimStart); hidden(String.prototype, "trimRight", String.prototype.trimEnd)
 for (const [k, t, a] of [["anchor", "a", "name"], ["big", "big"], ["blink", "blink"], ["bold", "b"], ["fixed", "tt"], ["fontcolor", "font", "color"], ["fontsize", "font", "size"], ["italics", "i"], ["link", "a", "href"], ["small", "small"], ["strike", "strike"], ["sub", "sub"], ["sup", "sup"]] as any)
   %%def(String.prototype, { [k](v) { need(this, k); return `<${t}${a ? ` ${a}="${String(v).replaceAll('"', "&quot;")}"` : ""}>${this}</${t}>` } })

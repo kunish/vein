@@ -633,6 +633,22 @@ fn n_X_regexFirst(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fail
     n_RegExp_prototype_exec(mut vm, mut p, Args { this: .Obj(o), at: a.at + 1, n: 1, nt: .Undef })?
 }
 
+/// What was put together in `paste` as a text. The memory stays for the next one unless it is much.
+fn Vm.pasted(mut vm: Vm) -> Value {
+    vm.h.debt += vm.paste.len()
+    let text = std.text.from_utf8_lossy(vm.paste.view_of())
+    if vm.paste.len() > 100000 { vm.paste = std.bytes.Bytes.new() }
+    .Str(vm.h.ascii(move text))
+}
+
+/// Group `g` of the match just found becomes the next of the parts of its text.
+@inline
+fn Vm.part_group(mut vm: Vm, g: u64) {
+    let (x, y) = (vm.slots[g * 2], vm.slots[g * 2 + 1])
+    vm.cuts.push(if y == NONE { NONE } else { x })
+    vm.cuts.push(y)
+}
+
 /// The text of a group of the match just found.
 fn Vm.group(mut vm: Vm, s: u32, g: u64) -> Value {
     let (x, y) = (vm.slots[g * 2], vm.slots[g * 2 + 1])
@@ -655,7 +671,8 @@ fn n_X_weave(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { 
         k += each
     }
     let (done, k): (u64, u64) = (0, 1)
-    let (text, units): (str, Vec<u16>) = ("", [])
+    let units: Vec<u16> = []
+    vm.paste.clear()
     if wide { vm.look_through(s) }
     while k < list.len() {
         if list[k] is .Num(x) && list[k + 1] is .Num(y) && list[k + 2] is .Str(t) {
@@ -663,8 +680,8 @@ fn n_X_weave(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { 
                 for j in done..x.to_u64() { units.push(vm.units[j]) }
                 vm.h.append_units(t, mut units)
             } else {
-                text.push(vm.h.texts[s.to_u64()].ascii[done..x.to_u64()])
-                text.push(vm.h.texts[t.to_u64()].ascii)
+                vm.paste.push_str(vm.h.texts[s.to_u64()].ascii[done..x.to_u64()])
+                vm.paste.push_str(vm.h.texts[t.to_u64()].ascii)
             }
             done = y.to_u64()
         }
@@ -675,9 +692,8 @@ fn n_X_weave(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { 
         vm.h.debt += units.len() * 2
         return .Str(vm.h.wide(move units))
     }
-    text.push(vm.h.texts[s.to_u64()].ascii[done..vm.h.str_len(s).to_u64()])
-    vm.h.debt += text.len()
-    .Str(vm.h.ascii(move text))
+    vm.paste.push_str(vm.h.texts[s.to_u64()].ascii[done..vm.h.str_len(s).to_u64()])
+    vm.pasted()
 }
 
 /// `%matches(r, s, how, by)`: all matches of an ordinary global expression, or the first of another, or undefined for all else.
@@ -685,10 +701,65 @@ fn n_X_weave(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { 
 /// texts, or null; 2: the text with `by` in place of them; 3: what is between them, with the groups, at most `by` things.
 fn n_X_matches(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
     let (o, s) = if vm.arg(a, 0) is .Obj(o) && vm.arg(a, 1) is .Str(s) && vm.plain_regex(mut p, .Obj(o))? { (o, s) } else { return .Undef }
+    vm.matches(mut p, o, s, if vm.arg(a, 2) is .Num(n) { n.to_u32() } else { 0 }, vm.arg(a, 3))?
+}
+
+/// `%direct(s, r, what, x)`: what `match` (0), `search` (1), `replace` (2) and `split` (3) of a text give for an ordinary expression, as
+/// long as nothing is changed that they would go through; otherwise undefined.
+fn n_X_direct(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
+    let (s, o) = if vm.arg(a, 0) is .Str(s) && vm.arg(a, 1) is .Obj(o) && vm.h.objs[o.to_u64()].kind is .RegExp { (s, o) } else { return .Undef }
+    if !vm.plain_regex(mut p, .Obj(o))? { return .Undef }
+    let shape = vm.h.objs[o.to_u64()].shape
+    if vm.regex_direct != (shape, vm.h.epoch) {
+        if !vm.plain_split(mut p, .Obj(o))? { return .Undef }
+        let list = if vm.quiet_get(.Obj(vm.hidden), vm.h.atoms.intern("%ownWays")) is .Obj(l) { l.to_u64() } else { return .Undef }
+        let k: u64 = 0
+        for way in [SYM_MATCH, SYM_SEARCH, SYM_REPLACE, SYM_SPLIT] {
+            if vm.quiet_get(.Obj(o), way) != vm.h.rest[list].elems[k] { return .Undef }
+            k += 1
+        }
+        if vm.regex_known(o) && vm.h.proto(o) == vm.protos[P_REGEXP] && vm.h.find(o, A_CONSTRUCTOR) == NONE { vm.regex_direct = (shape, vm.h.epoch) }
+    }
+    let r = vm.h.objs[o.to_u64()].a.to_u64()
+    let flags = vm.regexes[r].flags
+    let x = vm.arg(a, 3)
+    match if vm.arg(a, 2) is .Num(n) { n.to_u32() } else { 9 } {
+        0 => {
+            if flags & R_G != 0 { return vm.matches(mut p, o, s, 1, .Undef)? }
+            if flags & R_Y != 0 { return .Undef }
+            if !vm.find_match(r, s, 0) { return .Null }
+            vm.match_found(o, s)
+        }
+        1 => {
+            if flags & R_Y != 0 { return .Undef }
+            if !vm.find_match(r, s, 0) { return .Num(-1.0) }
+            vm.note_match(o, s, vm.regexes[r].groups)
+            .Num(vm.slots[0].to_f64())
+        }
+        2 => {
+            // With a function, or what to put in place of the signs in a text, it is the list for `%weave`.
+            let how: u32 = 0
+            if x is .Str(t) {
+                vm.h.flat(t)
+                let i = t.to_u64()
+                if !if vm.h.texts[i].is_wide { vm.h.texts[i].wide.contains(36) } else { vm.h.texts[i].ascii.contains("$") } { how = 2 }
+            } else if !vm.callable(x) { return .Undef }
+            vm.matches(mut p, o, s, how, x)?
+        }
+        3 => {
+            if !(x is .Undef | .Num(_)) { return .Undef }
+            vm.matches(mut p, o, s, 4, if x is .Undef { .Num(4294967295.0) } else { x })?
+        }
+        _ => .Undef
+    }
+}
+
+/// See `%matches`.
+fn Vm.matches(mut vm: Vm, mut p: Prog, o: u32, s: u32, kind: u32, x3: Value) -> Value needs { Host } fails { Thrown } {
+    let how = kind
     let r = vm.h.objs[o.to_u64()].a.to_u64()
     let flags = vm.regexes[r].flags
     let all = flags & R_G != 0
-    let how = if vm.arg(a, 2) is .Num(n) { n.to_u32() } else { 0 }
     // 4 is 3 for an expression as it is, which goes on from nowhere and stays unchanged.
     let split = how == 4
     if split {
@@ -699,7 +770,7 @@ fn n_X_matches(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails {
             if !vm.plain_split(mut p, .Obj(o))? { return .Undef }
             if vm.regex_known(o) && vm.h.proto(o) == vm.protos[P_REGEXP] && vm.h.find(o, A_CONSTRUCTOR) == NONE { vm.regex_parts = (shape, vm.h.epoch) }
         }
-        if vm.arg(a, 3) is .Num(m) && m == 0.0 { return vm.array([]) }
+        if x3 is .Num(m) && to_uint32(m) == 0 { return vm.array([]) }
         if vm.h.str_len(s) == 0 {
             let some = vm.find_match(r, s, 0)
             if some { vm.note_match(o, s, vm.regexes[r].groups) }
@@ -707,17 +778,19 @@ fn n_X_matches(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails {
         }
     }
     if !all && flags & R_Y != 0 || how == 0 && vm.regexes[r].names.len() != 0 { return .Undef }
-    if all && !split { vm.set(mut p, .Obj(o), A_LAST_INDEX, .Num(0.0))? }
+    if all && !split {
+        if vm.regex_sure == (vm.h.objs[o.to_u64()].shape, vm.h.epoch) { vm.h.slot_put(o.to_u64(), vm.regex_last.to_u64(), .Num(0.0)) } else { vm.set(mut p, .Obj(o), A_LAST_INDEX, .Num(0.0))? }
+    }
     vm.h.flat(s)
     let n = vm.h.str_len(s)
     let is_wide = vm.h.texts[s.to_u64()].is_wide
     let wide = is_wide && flags & (R_U | R_V) != 0
     let groups = vm.regexes[r].groups.to_u64()
-    let most = if how == 3 && vm.arg(a, 3) is .Num(m) { to_uint32(m).to_u64() } else { 0 }
+    let most = if how == 3 && x3 is .Num(m) { to_uint32(m).to_u64() } else { 0 }
     // As long as there is nothing but ASCII, the new text is put together from bytes.
     let (with, by): (Vec<u16>, str) = ([], "")
     let narrow = false
-    if how == 2 && vm.arg(a, 3) is .Str(t) {
+    if how == 2 && x3 is .Str(t) {
         vm.h.flat(t)
         narrow = !is_wide && !vm.h.texts[t.to_u64()].is_wide
         if narrow { by = vm.h.texts[t.to_u64()].ascii.clone() } else {
@@ -725,44 +798,65 @@ fn n_X_matches(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails {
             vm.look_through(s)
         }
     }
-    let plain = ""
+    if narrow { vm.paste.clear() }
     let list: Vec<Value> = if how == 0 { [.Num(groups.to_f64() + 2.0)] } else { [] }
     let text: Vec<u16> = []
     let (from, done, some) = (0u32, 0u32, false)
-    while from <= n && vm.find_match(r, s, from) {
+    // Of an expression without groups only the last match has to be remembered, and that once.
+    let (px, py) = (NONE, NONE)
+    vm.cuts.clear()
+    let code: u64 = 0
+    while from <= n {
+        let hit = if code > 1 { Host.jit(code, mut vm.jit, from.to_u64() << 32 | s.to_u64()) } else { 2 }
+        if hit == 0 || hit > 1 && !vm.find_match(r, s, from) { break }
+        if code == 0 && r < vm.regex_hot.len() { code = if is_wide { vm.regex_hot[r].two } else { vm.regex_hot[r].one } }
         some = true
         let (x, y) = (vm.slots[0], vm.slots[1])
         if how == 0 {
             list.push(.Num(x.to_f64()))
             list.push(.Num(y.to_f64()))
-            for g in 0..groups { list.push(vm.group(s, g)) }
+            for g in 0..groups {
+                list.push(.Undef)
+                vm.part_group(g)
+            }
         } else if how == 3 {
             if x >= n && n != 0 { break }
             if y != done || n == 0 {
-                list.push(.Str(vm.h.sub(s, done, x)))
-                for g in 1..groups { list.push(vm.group(s, g)) }
+                vm.cuts.push(done)
+                vm.cuts.push(x)
+                for g in 1..groups { vm.part_group(g) }
                 done = y
             }
-            if list.len() >= most { break }
-        } else if how == 1 { list.push(.Str(vm.h.sub(s, x, y))) } else if narrow {
-            plain.push(vm.h.texts[s.to_u64()].ascii[done.to_u64()..x.to_u64()])
-            plain.push(by)
+            if vm.cuts.len() / 2 >= most { break }
+        } else if how == 1 {
+            vm.cuts.push(x)
+            vm.cuts.push(y)
+        } else if narrow {
+            vm.paste.push_str(vm.h.texts[s.to_u64()].ascii[done.to_u64()..x.to_u64()])
+            vm.paste.push_str(by)
             done = y
         } else {
             for k in done..x { text.push(vm.units[k.to_u64()]) }
             for c in with { text.push(c) }
             done = y
         }
-        vm.note_match(o, s, vm.regexes[r].groups)
+        if groups == 1 {
+            px = x
+            py = y
+        } else { vm.note_match(o, s, vm.regexes[r].groups) }
         if !all && !split { break }
         from = if y > x { y } else if y < n && wide { y + point_at(vm.h.texts[s.to_u64()].wide, y.to_u64()).1.to_u32() } else { y + 1 }
+    }
+    if px != NONE {
+        vm.slots[0] = px
+        vm.slots[1] = py
+        vm.note_match(o, s, 1)
     }
     if how == 2 {
         if !some { return .Str(s) }
         if narrow {
-            plain.push(vm.h.texts[s.to_u64()].ascii[done.to_u64()..n.to_u64()])
-            vm.h.debt += plain.len()
-            return .Str(vm.h.ascii(move plain))
+            vm.paste.push_str(vm.h.texts[s.to_u64()].ascii[done.to_u64()..n.to_u64()])
+            return vm.pasted()
         }
         for k in done..n { text.push(vm.units[k.to_u64()]) }
         vm.h.debt += text.len()
@@ -770,15 +864,31 @@ fn n_X_matches(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails {
     }
     if how == 1 && !some { return .Null }
     if how == 3 {
-        if n != 0 || !some { list.push(.Str(vm.h.sub(s, done, n))) }
-        list.truncate(most)
+        if n != 0 || !some {
+            vm.cuts.push(done)
+            vm.cuts.push(n)
+        }
+        vm.cuts.truncate(most * 2)
+    }
+    vm.cut_all(s)
+    let count = vm.cuts.len() / 2
+    if how == 0 {
+        let (k, at): (u64, u64) = (0, 3)
+        while k < count {
+            for g in 0..groups { list[at + g] = vm.cut_at(k + g) }
+            k += groups
+            at += groups + 2
+        }
+    } else {
+        list = vm.h.room(count)
+        for k in 0..count { list.push(vm.cut_at(k)) }
     }
     vm.h.debt += list.len() * 16
     vm.array(move list)
 }
 
 /// The list `exec` gives for the match just found.
-fn Vm.match_found(mut vm: Vm, o: u32, s: u32) -> Value {
+fn Vm.match_found(mut vm: Vm, o: u32, s: u32) -> Value needs { Host } {
     let r = vm.h.objs[o.to_u64()].a.to_u64()
     let flags = vm.regexes[r].flags
     let count = vm.regexes[r].groups
@@ -793,8 +903,11 @@ fn Vm.match_found(mut vm: Vm, o: u32, s: u32) -> Value {
         vm.h.touch(k)
         vm.h.rest[k].elems.clear()
         if vm.h.rest[k].elems.cap() < count.to_u64() { vm.h.rest[k].elems.reserve(count.to_u64()) }
+        vm.cuts.clear()
+        for g in 0..count.to_u64() { vm.part_group(g) }
+        vm.cut_all(s)
         for g in 0..count.to_u64() {
-            let v = vm.group(s, g)
+            let v = vm.cut_at(g)
             vm.h.rest[k].elems.push(v)
         }
         vm.h.objs[k].near[0] = .Num(start.to_f64())

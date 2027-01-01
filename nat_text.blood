@@ -371,23 +371,49 @@ fn n_X_split(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { T
     let (n, m) = (vm.h.str_len(s), vm.h.str_len(t))
     let out = vm.h.room(if m == 0 { std.num.min(n, limit).to_u64() } else { 8 })
     if m == 0 {
-        if !vm.h.texts[s.to_u64()].is_wide { for i in 0..std.num.min(n, limit).to_u64() { out.push(.Str(vm.h.chars[vm.h.texts[s.to_u64()].ascii.byte(i).to_u64()])) } } else { for i in 0..std.num.min(n, limit) { out.push(.Str(vm.h.sub(s, i, i + 1))) } }
+        if !vm.h.texts[s.to_u64()].is_wide {
+            let most = std.num.min(n, limit).to_u64()
+            for c in std.bytes.of_str(vm.h.texts[s.to_u64()].ascii)[0..most] { out.push(.Str(vm.h.chars[c.to_u64()])) }
+        } else { for i in 0..std.num.min(n, limit) { out.push(.Str(vm.h.sub(s, i, i + 1))) } }
         return vm.array(move out)
     }
-    let from: u32 = 0
-    while out.len() < limit.to_u64() {
-        match vm.h.find_text(s, t, from) {
-            .Some(at) => {
-                out.push(.Str(vm.h.sub(s, from, at)))
-                from = at + m
+    vm.cuts.clear()
+    let (from, most): (u32, u64) = (0, limit.to_u64() * 2)
+    if m == 1 && !vm.h.texts[s.to_u64()].is_wide && !vm.h.texts[t.to_u64()].is_wide {
+        let (want, at) = (vm.h.texts[t.to_u64()].ascii.byte(0), 0u32)
+        for c in std.bytes.of_str(vm.h.texts[s.to_u64()].ascii) {
+            if c == want {
+                if vm.cuts.len() >= most { break }
+                vm.cuts.push(from)
+                vm.cuts.push(at)
+                from = at + 1
             }
-            .None => {
-                out.push(.Str(vm.h.sub(s, from, n)))
-                break
+            at += 1
+        }
+        if vm.cuts.len() < most {
+            vm.cuts.push(from)
+            vm.cuts.push(n)
+        }
+    } else {
+        while vm.cuts.len() < most {
+            vm.cuts.push(from)
+            match vm.h.find_text(s, t, from) {
+                .Some(at) => {
+                    vm.cuts.push(at)
+                    from = at + m
+                }
+                .None => {
+                    vm.cuts.push(n)
+                    break
+                }
             }
         }
     }
-    vm.array(move out)
+    vm.cut_all(s)
+    let k = vm.cuts.len() / 2
+    let list = if k <= 8 { move out } else { vm.h.room(k) }
+    for i in 0..k { list.push(.Str(vm.cuts[i * 2 + 1])) }
+    vm.array(move list)
 }
 
 // Numbers.
@@ -1144,6 +1170,7 @@ fn in_order(weights: [u8], x: str, y: str) -> f64 {
     let n = std.num.min(x.len(), y.len())
     // The letters decide, wherever they differ; how they are written only after them.
     let (first, second) = (0i32, 0i32)
+    // Nothing that follows the first letters that differ changes anything, not even what has no weight.
     for k in 0..n {
         let (c, d) = (x.byte(k), y.byte(k))
         if c == d {
@@ -1153,7 +1180,7 @@ fn in_order(weights: [u8], x: str, y: str) -> f64 {
         let (v, w) = (weights[c.to_u64()], weights[d.to_u64()])
         if v == 0 || w == 0 { return 2.0 }
         if v != w {
-            if first == 0 { first = if v < w { -1 } else { 1 } }
+            return if v < w { -1.0 } else { 1.0 }
         } else if second == 0 { second = if c > d { -1 } else { 1 } }
     }
     for k in n..x.len() { if weights[x.byte(k).to_u64()] == 0 { return 2.0 } }

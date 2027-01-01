@@ -136,6 +136,18 @@ fn cut_stub(l: Lay) -> Vec<u8> {
     s.rr(0, true, 0x03, RSI, R10)
     s.mov(R8, RCX)
     fresh_text(mut s, l)
+    fill_text(mut s, l)
+    s.rm(0, true, 0x81, 0, RBX, l.debt)
+    s.d(l.text)
+    s.found_text()
+    for x in bad { s.land(x) }
+    s.b(0xf9)
+    s.b(0xc3)
+    s.out
+}
+
+/// The new text with the number in edx gets the r8 letters from rsi on, of which there are 2 to 23. Needs rcx, rdi, r10 and r11.
+fn fill_text(mut s: Asm, l: Lay) {
     s.load(RCX, RBX, l.texts)
     s.rr(0, true, 0x69, RDI, RDX)
     s.d(l.text)
@@ -173,14 +185,101 @@ fn cut_stub(l: Lay) -> Vec<u8> {
     s.rm(0x66, false, 0x89, R10, RDI, 0)
     s.rx(0, false, 0x88, R11, RDI, R8, 0, neg(1))
     for x in done { s.land(x) }
+}
+
+/// Makes texts of many parts of text rsi: `cuts` has where each begins and ends, and then `CUT_DONE` and its number. What begins at
+/// `CUT_DONE` or behind stays as it is. Goes on from part rsi >> 32, and gives the first one it could not do.
+fn cuts_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let (end, next): (Vec<u32>, Vec<u32>) = ([], [])
+    for x in [0x53u32, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57] { s.b(x) }
+    s.mov(RBX, RDI)
+    s.rr(0, false, 0x8b, RBP, RSI)
+    s.load(R12, RBX, l.cuts)
+    s.load(R13, RBX, l.cuts + 8)
+    s.rx(0, true, 0x8d, R13, R12, R13, 2, 0)
+    s.shift(true, 5, RSI, 32)
+    s.rx(0, true, 0x8d, R12, R12, RSI, 3, 0)
+    s.rr(0, false, 0x8b, RAX, RBP)
+    s.text_of(l, RAX)
+    s.load32(R15, RAX, l.tlen)
+    s.letters(l, R14, RAX)
+    let round = s.at()
+    s.rr(0, true, 0x3b, R12, R13)
+    end.push(s.jcc(CC_AE))
+    s.load32(R10, R12, 0)
+    s.load32(RCX, R12, 4)
+    s.imm(false, 7, R10, CUT_DONE)
+    next.push(s.jcc(CC_AE))
+    s.rr(0, true, 0x2b, RCX, R10)
+    s.rr(0, true, 0x3b, RCX, R15)
+    let part = s.jcc(CC_NE)
+    s.rr(0, false, 0x8b, RDX, RBP)
+    let whole = s.jmp()
+    s.land(part)
+    s.imm(true, 7, RCX, 1)
+    // None at all.
+    end.push(s.jcc(CC_B))
+    let more = s.jcc(CC_NE)
+    s.rx(0, false, 0x0fb6, RAX, R14, R10, 0, 0)
+    s.load(RDX, RBX, l.chars)
+    s.rx(0, false, 0x8b, RDX, RDX, RAX, 2, 0)
+    let one = s.jmp()
+    s.land(more)
+    s.imm(false, 7, RCX, 23)
+    end.push(s.jcc(CC_A))
+    s.load(RDX, RBX, l.free_texts + 8)
+    s.rr(0, true, 0x85, RDX, RDX)
+    end.push(s.jcc(CC_E))
+    s.load(R9, RBX, l.young_texts + 8)
+    s.rm(0, true, 0x3b, R9, RBX, l.young_texts + 16)
+    end.push(s.jcc(CC_AE))
+    s.rx(0, true, 0x8d, RSI, R14, R10, 0, 0)
+    s.mov(R8, RCX)
+    fresh_text(mut s, l)
+    fill_text(mut s, l)
     s.rm(0, true, 0x81, 0, RBX, l.debt)
     s.d(l.text)
-    s.found_text()
-    for x in bad { s.land(x) }
-    s.b(0xf9)
-    s.b(0xc3)
+    s.land(whole)
+    s.land(one)
+    s.put32(R12, 0, CUT_DONE)
+    s.save32(R12, 4, RDX)
+    for x in next { s.land(x) }
+    s.imm(true, 0, R12, 8)
+    let again = s.jmp()
+    s.aim(again, round)
+    for x in end { s.land(x) }
+    s.mov(RAX, R12)
+    s.rm(0, true, 0x2b, RAX, RBX, l.cuts)
+    s.shift(true, 5, RAX, 3)
+    for x in [0x41u32, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3] { s.b(x) }
     s.out
 }
+
+/// Makes texts of the parts of text `s` that `cuts` tells of, which has their numbers then.
+pub fn Vm.cut_all(mut vm: Vm, s: u32) needs { Host } {
+    let n = vm.cuts.len() / 2
+    let fast = vm.jit.land > 1 && vm.lay.ok && vm.h.texts[s.to_u64()].left == NONE && !vm.h.texts[s.to_u64()].is_wide
+    let k: u64 = 0
+    while k < n {
+        if fast { k = Host.jit(vm.jit.land + CUTS, mut vm.jit, k << 32 | s.to_u64()) }
+        if k >= n { break }
+        let from = vm.cuts[k * 2]
+        if from < CUT_DONE {
+            let id = vm.h.sub(s, from, vm.cuts[k * 2 + 1])
+            vm.cuts[k * 2] = CUT_DONE
+            vm.cuts[k * 2 + 1] = id
+        }
+        k += 1
+    }
+}
+
+/// What became of part `k`.
+@inline
+pub fn Vm.cut_at(vm: Vm, k: u64) -> Value { if vm.cuts[k * 2] == NONE { .Undef } else { .Str(vm.cuts[k * 2 + 1]) } }
+
+/// In `cuts`: the number of a text follows. NONE there stands for no text.
+const CUT_DONE: u32 = 0xffff_fffe
 
 /// Gives back the text whose number is in edx.
 fn Asm.found_text(mut s: Asm) {
