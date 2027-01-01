@@ -900,18 +900,13 @@ fn mutate(mut vm: Vm, mut p: Prog, a: Args, n: Nat, o: u32) -> Value needs { Hos
         .Array_prototype_shift => {
             if len == 0 { return .Undef }
             let v = vm.h.rest[i].elems[0]
-            vm.h.rest[i].elems.copy_within(0, 1, len - 1)
-            vm.h.rest[i].elems.truncate(len - 1)
+            vm.take_out(i, 0, 1)
             if v is .Hole { .Undef } else { v }
         }
         .Array_prototype_unshift => {
             if a.n == 0 { return .Num(len.to_f64()) }
-            let out: Vec<Value> = vm.h.room(len + a.n.to_u64())
-            for k in 0..a.n { out.push(vm.arg(a, k)) }
-            for v in vm.h.rest[i].elems { out.push(v) }
-            vm.h.debt += out.len() * 16
-            vm.h.touch(i)
-            vm.h.rest[i].elems = move out
+            vm.put_in(i, 0, a.n.to_u64())
+            for k in 0..a.n.to_u64() { vm.h.rest[i].elems[k] = vm.regs[a.at + k] }
             .Num(vm.h.rest[i].elems.len().to_f64())
         }
         .Array_prototype_splice => {
@@ -928,13 +923,9 @@ fn mutate(mut vm: Vm, mut p: Prog, a: Args, n: Nat, o: u32) -> Value needs { Hos
             if added == count {
                 for k in 0..added { vm.h.touch(i); vm.h.rest[i].elems[from + k] = vm.regs[a.at + 2 + k] }
             } else {
+                if added < count { vm.take_out(i, from + added, count - added) } else { vm.put_in(i, from + count, added - count) }
                 if added != 0 { vm.h.touch(i) }
-                let rest = len - from - count
-                for _ in count..std.num.max(count, added) { vm.h.rest[i].elems.push(.Undef) }
-                vm.h.rest[i].elems.copy_within(from + added, from + count, rest)
-                vm.h.rest[i].elems.truncate(from + added + rest)
                 for k in 0..added { vm.h.rest[i].elems[from + k] = vm.regs[a.at + 2 + k] }
-                vm.h.debt += added * 16
             }
             vm.array(move removed)
         }

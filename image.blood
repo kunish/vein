@@ -29,6 +29,26 @@ fn word_at(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).
 @inline
 fn word_to(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
 
+/// A list can begin further on in its block than the block does, see `Vm.drop_front`. The eight bytes before it tell how far then: in the upper
+/// sixteen bits this, which can be in no size of a block.
+pub const INNER_LIST: u64 = 0xf1d0
+
+/// Where the block begins in which something lies at `at`.
+@inline
+@overflow(wrap)
+fn block_of(at: u64) -> u64 needs { std.Unsafe } {
+    let m = word_at(at - 8)
+    if m >> 48 == INNER_LIST { at - (m & 0xffff_ffff_ffff) } else { at }
+}
+
+/// How much a block that begins at `at` holds.
+@overflow(wrap)
+fn block_room(at: u64) -> u64 needs { std.Unsafe } {
+    if at >> LAND_BITS == LAND_ID { return word_at(at - 16) }
+    let w = word_at(at - 8)
+    (w & 0xffff_ffff_ffff_fff8) - if w & 2 != 0 { 16 } else { 8 }
+}
+
 /// How much room a block of a size gets, and which list it goes to.
 @overflow(wrap)
 fn room_for(n: u64) -> (u64, u64) {
@@ -69,7 +89,9 @@ pub fn image_malloc(n: u64) -> u64 {
 @export("vein_free")
 @overflow(wrap)
 pub fn image_free(at: u64) {
+    if at == 0 { return }
     provide { std.Unsafe } { provide { C } {
+        let at = block_of(at)
         if at >> LAND_BITS != LAND_ID {
             let _ = C.call_one(word_at(I_FREE), at)
             return
@@ -103,6 +125,15 @@ fn with_big_pages(at: u64, n: u64) -> u64 needs { C, std.Unsafe } {
 @overflow(wrap)
 pub fn image_realloc(at: u64, n: u64) -> u64 {
     provide { std.Unsafe } { provide { C } {
+        let at = at
+        let from = if at == 0 { 0 } else { block_of(at) }
+        if from != at {
+            // Back to the beginning first; often that is room enough.
+            let room = block_room(from)
+            let _ = C.move_raw(from, at, std.num.min(room - (at - from), n))
+            if n <= room { return from }
+            at = from
+        }
         if at >> LAND_BITS != LAND_ID && (at != 0 || word_at(I_FILLING) == 0) { return with_big_pages(C.call_two(word_at(I_REALLOC), at, n), n) }
         let had = if at == 0 { 0 } else { word_at(at - 16) }
         if n <= had { return at }
@@ -233,6 +264,7 @@ fn make_image(args: Vec<str>, node: Option<(str, str)>) -> i32 needs { Host } {
         r.vm.collect(mut r.p, true)
         for k in r.vm.h.free_bigs { r.vm.h.bigs[k.to_u64()] = Big.zero() }
         r.vm.h.settle_base()
+        r.vm.slides = 0
         r.vm.at_rest()
         r.p.code.reserve(700000)
         r.p.pos.reserve(700000)
@@ -347,4 +379,103 @@ fn from_image() -> Option<Box<Runtime>> needs { Host } {
     fill_holder(mut h[0])
     let _ = Host.ccall(Host.symbol("", "munmap"), [t, 0x10_0000])
     std.mem.take(mut h[0].r)
+}
+
+/// Whether lists may begin further on than their blocks: only if what gives blocks back is the above. Asked once.
+@inline(never)
+fn Vm.may_slide(mut vm: Vm) -> bool needs { Host } {
+    if vm.slides == 0 {
+        vm.slides = 2
+        if vm.lay.ok && std.os.linux() {
+            // Where there is no image nothing lies there, which is no error here.
+            let (bad, _) = Host.ccall(Host.symbol("", "msync"), [LAND, 4096, 1])
+            if bad & 0xffff_ffff == 0 && Host.peek(I_FREE, 8) != 0 && Host.peek(I_FILLING, 8) == 0 { vm.slides = 1 }
+        }
+    }
+    vm.slides == 1
+}
+
+/// The fewest items a list has room for that begins further on. Smaller blocks are kept by size by Blood itself, and must be whole.
+const SLIDING: u64 = 320
+
+/// Takes `n` items off the front of a list (or, with `back`, gives it `n` more there, if so many were taken off before) without moving the
+/// others. What the new ones are is for the caller to say. False if it did nothing.
+@inline(never)
+@overflow(wrap)
+fn Vm.slide(mut vm: Vm, i: u64, n: u64, back: bool) -> bool needs { Host } {
+    if !vm.may_slide() { return false }
+    let here = Host.jit(vm.jit.land, mut vm.jit, 0)
+    let at = Host.peek(here + vm.lay.rest.to_u64(), 8) + i * 64 + vm.lay.elems.to_u64()
+    let (data, len, room) = (Host.peek(at, 8), Host.peek(at + 8, 8), Host.peek(at + 16, 8))
+    if room < SLIDING { return false }
+    let m = Host.peek(data - 8, 8)
+    let off = if m >> 48 == INNER_LIST { m & 0xffff_ffff_ffff } else { 0 }
+    let by = n * 16
+    if back {
+        if off < by { return false }
+        if off != by { Host.poke(data - by - 8, 8, INNER_LIST << 48 | off - by) }
+        Host.poke(at, 8, data - by)
+        Host.poke(at + 8, 8, len + n)
+        Host.poke(at + 16, 8, room + n)
+        return true
+    }
+    if room - n < SLIDING || len < n { return false }
+    Host.poke(data + by - 8, 8, INNER_LIST << 48 | off + by)
+    Host.poke(at, 8, data + by)
+    Host.poke(at + 8, 8, len - n)
+    Host.poke(at + 16, 8, room - n)
+    true
+}
+
+/// Takes `n` items out of a list at `from`: whichever part is shorter is moved.
+fn Vm.take_out(mut vm: Vm, i: u64, from: u64, n: u64) needs { Host } {
+    let len = vm.h.rest[i].elems.len()
+    let rest = len - from - n
+    if n != 0 && rest > 128 && from < rest {
+        if from == 0 {
+            // As much room at the end as it takes for something to be put there now and then, or that would move all of it each time.
+            let room = vm.h.rest[i].elems.cap()
+            if room - len < len / 4 && room >= SLIDING && vm.may_slide() {
+                vm.h.rest[i].elems.reserve(len)
+                vm.h.debt += (vm.h.rest[i].elems.cap() - room) * 16
+            }
+        }
+        // First those before it, for which there is no room any more afterwards; if it stays as it is, they are where the others go anyway.
+        if vm.may_slide() && vm.h.rest[i].elems.cap() - n >= SLIDING {
+            vm.h.rest[i].elems.copy_within(n, 0, from)
+            if vm.slide(i, n, false) { return }
+            vm.h.rest[i].elems.copy_within(0, n, from)
+        }
+    }
+    vm.h.rest[i].elems.copy_within(from, from + n, rest)
+    vm.h.rest[i].elems.truncate(from + rest)
+}
+
+/// Makes room for `n` items more in a list at `from`. They are to be written right after.
+fn Vm.put_in(mut vm: Vm, i: u64, from: u64, n: u64) needs { Host } {
+    let len = vm.h.rest[i].elems.len()
+    vm.h.touch(i)
+    vm.h.debt += n * 16
+    if n == 0 { return }
+    if from < len - from && len >= SLIDING {
+        if !vm.slide(i, n, true) && from == 0 && vm.may_slide() {
+            // Nothing free in front yet: half as much again, for the next ones.
+            let free = len / 2
+            let out: Vec<Value> = Vec.with_capacity(len * 2 + n)
+            for _ in 0..free + n { out.push(.Undef) }
+            append_part(mut out, vm.h.rest[i].elems)
+            vm.h.rest[i].elems = move out
+            vm.h.debt += free * 16
+            if vm.slide(i, free, false) { return }
+            vm.h.rest[i].elems.copy_within(0, free, len + n)
+            vm.h.rest[i].elems.truncate(len + n)
+            return
+        }
+        if vm.h.rest[i].elems.len() != len {
+            vm.h.rest[i].elems.copy_within(0, n, from)
+            return
+        }
+    }
+    for _ in 0..n { vm.h.rest[i].elems.push(.Undef) }
+    vm.h.rest[i].elems.copy_within(from + n, from, len - from)
 }

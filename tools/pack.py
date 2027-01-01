@@ -73,7 +73,7 @@ def write(t):
         out.append(f"fn put_{k}(mut o: Vec<u8>, x: {t}) {{\n" + "".join(f"    put_{e}(mut o, x.{n})\n" for n, e in fs) + f"}}\nfn take_{k}(mut r: Packed) -> {t} {{\n" + "".join(f"    let {n} = take_{e}(mut r)\n" for n, e in fs) + f"    {t} {{ " + ", ".join(n for n, _ in fs) + " }\n}")
     else: sys.exit("pack: what is " + t)
 # What of the machine is kept. The rest belongs to the process: registers, calls under way, addresses, caches.
-VM = "protos global hidden lex realm home plain natives realms symbols int_atoms tidy redefines seed pins tpls metas modules timers timer_ids timer_seq regexes regex_index lines slots spans hooks tracing trace_promises iter_epoch make_epoch main turned syms len_fun one_of resolver_funs strict".split()
+VM = "protos global hidden lex realm home plain natives realms symbols int_atoms tidy redefines seed pins tpls metas modules timers timer_ids timer_seq regexes regex_index lines slots spans hooks tracing trace_promises iter_epoch slides make_epoch main turned syms len_fun one_of resolver_funs strict".split()
 HEAP = [n for n, _ in structs["Heap"] if n not in ("lost", "watched", "ended", "far", "live_units", "live_realms", "sym_marks", "debt", "limit", "live")]
 hot = dict(structs["Vm"]); heap = dict(structs["Heap"])
 put = "".join(f"    put_{need(heap[n])}(mut o, vm.h.{n})\n" for n in HEAP) + "".join(f"    put_{need(hot[n])}(mut o, vm.{n})\n" for n in VM) + f"    put_{need('Prog')}(mut o, p)\n"
