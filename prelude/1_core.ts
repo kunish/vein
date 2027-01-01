@@ -7,8 +7,11 @@ const isObject = (v: any) => (typeof v === "object" && v !== null) || typeof v =
 const hidden = (o: any, k: any, value: any) => Object.defineProperty(o, k, { value, writable: true, configurable: true, enumerable: false })
 const tag = (o: any, value: string) => Object.defineProperty(o, Symbol.toStringTag, { value, writable: false, configurable: true, enumerable: false })
 const { trunc, min: least, max: most } = Math
-const toInt = (v: any) => { const n = trunc(+v); return n !== n ? 0 : n }
-const toLength = (v: any) => { const n = toInt(v); return n <= 0 ? 0 : n > 9007199254740991 ? 9007199254740991 : n }
+// Mostly it is a small number already, which is known much sooner than anything else.
+const wholeOf = (v: any) => { const n = trunc(+v); return n !== n ? 0 : n }
+const toInt = (v: any) => typeof v === "number" && (v | 0) === v ? v | 0 : wholeOf(v)
+const lengthOf = (v: any) => { const n = wholeOf(v); return n <= 0 ? 0 : n > 9007199254740991 ? 9007199254740991 : n }
+const toLength = (v: any) => typeof v === "number" && (v | 0) === v && v >= 0 ? v | 0 : lengthOf(v)
 const relative = (v: any, n: number, d: number) => { if (v === U) return d; const i = toInt(v); return i < 0 ? most(0, n + i) : least(i, n) }
 const { get: getOf } = { get: (o: any, k: any) => Object.getOwnPropertyDescriptor(o, k)?.get }
 const global = %%global()
@@ -38,8 +41,8 @@ for (const c of [Array, Map, Set, RegExp, ArrayBuffer]) Object.defineProperty(c,
 // Puts what is in a list, and in the lists in it, into another from place `k` on; gives the next place.
 const flatten = (out: any, a: any, n: number, d: number, k: number, quick: boolean): number => {
   // Nobody hears of it when all are usual lists.
-  if (quick) { for (let i = 0; i < n; i++) { const v = a[i]; if (d > 0 && isObject(v) && Array.isArray(v)) k = flatten(out, v, toLength(v.length), d - 1, k, %%fast(v)); else if (v !== U || i in a) put(out, k++, v) } return k }
-  for (let i = 0; i < n; i++) if (i in a) { const v = a[i]; if (d > 0 && Array.isArray(v)) k = flatten(out, v, toLength(v.length), d - 1, k, %%fast(v)); else put(out, k++, v) }
+  if (quick) { for (let i = 0; i < n; i++) { const v = a[i]; if (d > 0 && isObject(v) && Array.isArray(v)) k = flatten(out, v, %%long(v), d - 1, k, %%fast(v)); else if (v !== U || i in a) put(out, k++, v) } return k }
+  for (let i = 0; i < n; i++) if (i in a) { const v = a[i]; if (d > 0 && Array.isArray(v)) k = flatten(out, v, %%long(v), d - 1, k, %%fast(v)); else put(out, k++, v) }
   return k
 }
 
@@ -94,25 +97,25 @@ const create = (a: any, n: number): any => {
   if (!%%isCtor(C)) throw new TypeError("object.constructor[Symbol.species] is not a constructor")
   return new C(n)
 }
-const copyOf = (a: any, n = toLength(a.length)) => { const out = rowOf(n); for (let i = 0; i < n; i++) out[i] = a[i]; return out }
+const copyOf = (a: any, n = %%long(a)) => { const out = rowOf(n); for (let i = 0; i < n; i++) out[i] = a[i]; return out }
 // The methods the machine has fast versions of, step by step: for subclasses, frozen or sparse arrays and other objects.
 %%arrays = {
   push(...v: any[]) {
-    const a = %%obj(this); let n = toLength(a.length)
+    const a = %%obj(this); let n = %%long(a)
     if (n + v.length > MAX) throw new TypeError(`Pushing ${v.length} elements on an array-like of length ${n} is disallowed by ECMA-262`)
     for (let i = 0; i < v.length; i++) a[n++] = v[i]
     a.length = n; return n
   },
-  pop() { const a = %%obj(this), n = toLength(a.length); if (n === 0) { a.length = 0; return } const v = a[n - 1]; delete a[n - 1]; a.length = n - 1; return v },
+  pop() { const a = %%obj(this), n = %%long(a); if (n === 0) { a.length = 0; return } const v = a[n - 1]; delete a[n - 1]; a.length = n - 1; return v },
   shift() {
-    const a = %%obj(this), n = toLength(a.length)
+    const a = %%obj(this), n = %%long(a)
     if (n === 0) { a.length = 0; return }
     const v = a[0]
     for (let i = 1; i < n; i++) if (i in a) a[i - 1] = a[i]; else delete a[i - 1]
     delete a[n - 1]; a.length = n - 1; return v
   },
   unshift(...v: any[]) {
-    const a = %%obj(this), n = toLength(a.length), c = v.length
+    const a = %%obj(this), n = %%long(a), c = v.length
     if (c > 0) {
       if (n + c > MAX) throw new TypeError(`Unshifting ${c} elements on an array-like of length ${n} is disallowed by ECMA-262, as the total surpasses 2**53-1`)
       for (let i = n; i > 0; i--) if (i - 1 in a) a[i - 1 + c] = a[i - 1]; else delete a[i - 1 + c]
@@ -121,7 +124,7 @@ const copyOf = (a: any, n = toLength(a.length)) => { const out = rowOf(n); for (
     a.length = n + c; return n + c
   },
   splice(start: any, count: any, ...items: any[]) {
-    const a = %%obj(this), n = toLength(a.length), from = relative(start, n, 0), c = items.length
+    const a = %%obj(this), n = %%long(a), from = relative(start, n, 0), c = items.length
     const gone = arguments.length === 0 ? 0 : arguments.length === 1 ? n - from : Math.min(Math.max(toInt(count), 0), n - from)
     if (n + c - gone > MAX) throw new TypeError("Splicing would make an array-like longer than 2**53-1")
     const out = create(a, gone)
@@ -136,7 +139,7 @@ const copyOf = (a: any, n = toLength(a.length)) => { const out = rowOf(n); for (
     return out
   },
   reverse() {
-    const a = %%obj(this), n = toLength(a.length), half = Math.floor(n / 2)
+    const a = %%obj(this), n = %%long(a), half = Math.floor(n / 2)
     for (let i = 0; i < half; i++) {
       const j = n - 1 - i, hasI = i in a, x = hasI ? a[i] : U, hasJ = j in a, y = hasJ ? a[j] : U
       if (hasJ) a[i] = y; else if (hasI) delete a[i]
@@ -144,9 +147,9 @@ const copyOf = (a: any, n = toLength(a.length)) => { const out = rowOf(n); for (
     }
     return a
   },
-  fill(v: any, start: any, end: any) { const a = %%obj(this), n = toLength(a.length), from = relative(start, n, 0), to = relative(end, n, n); for (let i = from; i < to; i++) a[i] = v; return a },
+  fill(v: any, start: any, end: any) { const a = %%obj(this), n = %%long(a), from = relative(start, n, 0), to = relative(end, n, n); for (let i = from; i < to; i++) a[i] = v; return a },
   slice(start: any, end: any) {
-    const a = %%obj(this), n = toLength(a.length), from = relative(start, n, 0), to = relative(end, n, n), out = create(a, Math.max(to - from, 0)); let k = 0
+    const a = %%obj(this), n = %%long(a), from = relative(start, n, 0), to = relative(end, n, n), out = create(a, Math.max(to - from, 0)); let k = 0
     for (let i = from; i < to; i++, k++) if (i in a) put(out, k, a[i])
     out.length = k; return out
   },
@@ -157,81 +160,84 @@ const copyOf = (a: any, n = toLength(a.length)) => { const out = rowOf(n); for (
       const v = items[j]; let spread = false
       if (isObject(v)) { const s = v[Symbol.isConcatSpreadable]; spread = s === U ? Array.isArray(v) : !!s }
       if (!spread) { if (n >= MAX) throw new TypeError("Array too long"); put(out, n++, v); continue }
-      const m = toLength(v.length)
+      const m = %%long(v)
       if (n + m > MAX) throw new TypeError("Array too long")
       for (let i = 0; i < m; i++, n++) if (i in v) put(out, n, v[i])
     }
     out.length = n; return out
   },
   indexOf(v: any, from: any) {
-    const a = %%obj(this), n = toLength(a.length)
+    const a = %%obj(this), n = %%long(a)
     if (n === 0) return -1
     for (let i = relative(from, n, 0); i < n; i++) if (i in a && a[i] === v) return i
     return -1
   },
   lastIndexOf(v: any, from: any) {
-    const a = %%obj(this), n = toLength(a.length)
+    const a = %%obj(this), n = %%long(a)
     if (n === 0) return -1
     const k = arguments.length > 1 ? toInt(from) : n - 1
     for (let i = k < 0 ? n + k : Math.min(k, n - 1); i >= 0; i--) if (i in a && a[i] === v) return i
     return -1
   },
   includes(v: any, from: any) {
-    const a = %%obj(this), n = toLength(a.length)
+    const a = %%obj(this), n = %%long(a)
     if (n === 0) return false
     for (let i = relative(from, n, 0); i < n; i++) { const x = a[i]; if (x === v || (x !== x && v !== v)) return true }
     return false
   },
 }
+// Of what is no ordinary array. Apart from the rest, which is small enough to be put in place then.
+const mapOdd = (a: any, n: number, fn: any, t: any) => { const out = create(a, n); for (let i = 0; i < n; i++) if (i in a) put(out, i, fn.call(t, a[i], i, a)); return out }
+const filterOdd = (a: any, n: number, fn: any, t: any) => { const out = create(a, 0); let k = 0; for (let i = 0; i < n; i++) if (i in a) { const v = a[i]; if (fn.call(t, v, i, a)) put(out, k++, v) } return out }
 %%def(Array.prototype, {
   map(f, t = U) {
-    const a = %%obj(this), n = toLength(a.length), fn = callable(f)
-    if (!%%fast(a)) { const out = create(a, n); for (let i = 0; i < n; i++) if (i in a) put(out, i, fn.call(t, a[i], i, a)); return out }
+    const a = %%obj(this), n = %%long(a), fn = callable(f)
+    if (!%%fast(a)) return mapOdd(a, n, fn, t)
     const out: any[] = n < 33 ? [] : %%newList(n)
     for (let i = 0; i < n; i++) { const v = a[i]; if (v !== U || i in a) out[i] = t === U ? f(v, i, a) : f.call(t, v, i, a); else out.length = i + 1 }
     return out
   },
   filter(f, t = U) {
-    const a = %%obj(this), n = toLength(a.length), fn = callable(f)
-    if (!%%fast(a)) { const out = create(a, 0); let k = 0; for (let i = 0; i < n; i++) if (i in a) { const v = a[i]; if (fn.call(t, v, i, a)) put(out, k++, v) } return out }
+    const a = %%obj(this), n = %%long(a), fn = callable(f)
+    if (!%%fast(a)) return filterOdd(a, n, fn, t)
     const out: any[] = n < 9 || n > 128 ? [] : %%newList(n)
     for (let i = 0; i < n; i++) { const v = a[i]; if ((v !== U || i in a) && (t === U ? f(v, i, a) : f.call(t, v, i, a))) out.push(v) }
     return out
   },
   forEach(f, t = U) {
-    const a = %%obj(this), n = toLength(a.length); callable(f)
+    const a = %%obj(this), n = %%long(a); callable(f)
     for (let i = 0; i < n; i++) { const v = a[i]; if (v !== U || i in a) if (t === U) f(v, i, a); else f.call(t, v, i, a) }
   },
   some(f, t = U) {
-    const a = %%obj(this), n = toLength(a.length); callable(f)
+    const a = %%obj(this), n = %%long(a); callable(f)
     for (let i = 0; i < n; i++) { const v = a[i]; if ((v !== U || i in a) && (t === U ? f(v, i, a) : f.call(t, v, i, a))) return true }
     return false
   },
   every(f, t = U) {
-    const a = %%obj(this), n = toLength(a.length); callable(f)
+    const a = %%obj(this), n = %%long(a); callable(f)
     for (let i = 0; i < n; i++) { const v = a[i]; if ((v !== U || i in a) && !(t === U ? f(v, i, a) : f.call(t, v, i, a))) return false }
     return true
   },
   find(f, t = U) {
-    const a = %%obj(this), n = toLength(a.length); callable(f)
+    const a = %%obj(this), n = %%long(a); callable(f)
     for (let i = 0; i < n; i++) { const v = a[i]; if (t === U ? f(v, i, a) : f.call(t, v, i, a)) return v }
   },
   findIndex(f, t = U) {
-    const a = %%obj(this), n = toLength(a.length); callable(f)
+    const a = %%obj(this), n = %%long(a); callable(f)
     for (let i = 0; i < n; i++) { const v = a[i]; if (t === U ? f(v, i, a) : f.call(t, v, i, a)) return i }
     return -1
   },
   findLast(f, t = U) {
     const a = %%obj(this); callable(f)
-    for (let i = toLength(a.length) - 1; i >= 0; i--) { const v = a[i]; if (t === U ? f(v, i, a) : f.call(t, v, i, a)) return v }
+    for (let i = %%long(a) - 1; i >= 0; i--) { const v = a[i]; if (t === U ? f(v, i, a) : f.call(t, v, i, a)) return v }
   },
   findLastIndex(f, t = U) {
     const a = %%obj(this); callable(f)
-    for (let i = toLength(a.length) - 1; i >= 0; i--) { const v = a[i]; if (t === U ? f(v, i, a) : f.call(t, v, i, a)) return i }
+    for (let i = %%long(a) - 1; i >= 0; i--) { const v = a[i]; if (t === U ? f(v, i, a) : f.call(t, v, i, a)) return i }
     return -1
   },
   reduce(f, ...rest) {
-    const a = %%obj(this), n = toLength(a.length); callable(f)
+    const a = %%obj(this), n = %%long(a); callable(f)
     let i = 0, acc: any
     if (rest.length) acc = rest[0]
     else { while (i < n && !(i in a)) i++; if (i >= n) throw new TypeError("Reduce of empty array with no initial value"); acc = a[i++] }
@@ -240,19 +246,19 @@ const copyOf = (a: any, n = toLength(a.length)) => { const out = rowOf(n); for (
   },
   reduceRight(f, ...rest) {
     const a = %%obj(this); callable(f)
-    let i = toLength(a.length) - 1, acc: any
+    let i = %%long(a) - 1, acc: any
     if (rest.length) acc = rest[0]
     else { while (i >= 0 && !(i in a)) i--; if (i < 0) throw new TypeError("Reduce of empty array with no initial value"); acc = a[i--] }
     for (; i >= 0; i--) { const v = a[i]; if (v !== U || i in a) acc = f(acc, v, i, a) }
     return acc
   },
   flat(depth = U) {
-    const a = %%obj(this), n = toLength(a.length), d = depth === U ? 1 : toInt(depth), quick = %%fast(a), out = quick ? [] : create(a, 0)
+    const a = %%obj(this), n = %%long(a), d = depth === U ? 1 : toInt(depth), quick = %%fast(a), out = quick ? [] : create(a, 0)
     flatten(out, a, n, d, 0, quick)
     return out
   },
   flatMap(f, t = U) {
-    const a = %%obj(this), n = toLength(a.length), fn = callable(f)
+    const a = %%obj(this), n = %%long(a), fn = callable(f)
     if (%%fast(a)) {
       const out: any[] = []
       for (let i = 0; i < n; i++) {
@@ -268,13 +274,13 @@ const copyOf = (a: any, n = toLength(a.length)) => { const out = rowOf(n); for (
     for (let i = 0; i < n; i++) if (i in a) { const r = fn.call(t, a[i], i, a); if (Array.isArray(r)) { const m = toLength(r.length); for (let j = 0; j < m; j++) if (j in r) put(out, k++, r[j]) } else put(out, k++, r) }
     return out
   },
-  at(i) { const o = %%obj(this); let n = o.length, k = i; if (typeof k !== "number" || typeof n !== "number" || n >>> 0 !== n || (k | 0) !== k) { n = toLength(n); k = toInt(k) } return o[k < 0 ? n + k : k] },
+  at(i) { const o = %%obj(this); let n = o.length, k = i; if (typeof k !== "number" || typeof n !== "number" || n >>> 0 !== n || (k | 0) !== k) { n = toLength(n); k = toInt(k) } if (k < 0) k += n; return k >= 0 && k < n ? o[k] : U },
   sort(f) {
     if (f !== U && typeof f !== "function") throw new TypeError(`The comparison function must be either a function or undefined [${%%short(f)}]`)
     const a = %%obj(this)
     if (%%fast(a)) sortInPlace(a, f)
     else {
-      const n = toLength(a.length), items = []
+      const n = %%long(a), items = []
       for (let i = 0; i < n; i++) if (i in a) items.push(a[i])
       sortInPlace(items, f)
       for (let i = 0; i < n; i++) if (i < items.length) a[i] = items[i]; else delete a[i]
@@ -282,7 +288,7 @@ const copyOf = (a: any, n = toLength(a.length)) => { const out = rowOf(n); for (
     return a
   },
   copyWithin(target, start, end = U) {
-    const a = %%obj(this), n = toLength(a.length)
+    const a = %%obj(this), n = %%long(a)
     let to = relative(target, n, 0), from = relative(start, n, 0)
     let count = Math.min(relative(end, n, n) - from, n - to), step = 1
     if (from < to && to < from + count) { step = -1; from += count - 1; to += count - 1 }
@@ -295,7 +301,7 @@ const copyOf = (a: any, n = toLength(a.length)) => { const out = rowOf(n); for (
     const a = copyOf(%%obj(this)); sortInPlace(a, f); return a
   },
   toSpliced(start, count, ...items) {
-    const a = %%obj(this), n = toLength(a.length), from = relative(start, n, 0), gone = arguments.length === 0 ? 0 : arguments.length === 1 ? n - from : Math.min(Math.max(toInt(count), 0), n - from), m = n + items.length - gone
+    const a = %%obj(this), n = %%long(a), from = relative(start, n, 0), gone = arguments.length === 0 ? 0 : arguments.length === 1 ? n - from : Math.min(Math.max(toInt(count), 0), n - from), m = n + items.length - gone
     if (m > MAX) throw new TypeError("Array too long")
     const out = rowOf(m); let k = 0
     for (let i = 0; i < from; i++) out[k++] = a[i]
@@ -304,12 +310,12 @@ const copyOf = (a: any, n = toLength(a.length)) => { const out = rowOf(n); for (
     return out
   },
   with(i, v) {
-    const a = %%obj(this), n = toLength(a.length), k = toInt(i), at = k < 0 ? n + k : k
+    const a = %%obj(this), n = %%long(a), k = toInt(i), at = k < 0 ? n + k : k
     if (at < 0 || at >= n) throw new RangeError("Invalid index : " + i)
     const out = rowOf(n); for (let j = 0; j < n; j++) out[j] = j === at ? v : a[j]; return out
   },
   toString() { const j = this.join; return typeof j === "function" ? j.call(this) : Object.prototype.toString.call(this) },
-  toLocaleString() { let s = ""; const n = toLength(this.length), l = arguments[0], o = arguments[1]; for (let i = 0; i < n; i++) { if (i) s += ","; const v = this[i]; if (v != null) s += v.toLocaleString(l, o) } return s },
+  toLocaleString() { let s = ""; const n = %%long(this), l = arguments[0], o = arguments[1]; for (let i = 0; i < n; i++) { if (i) s += ","; const v = this[i]; if (v != null) s += v.toLocaleString(l, o) } return s },
 })
 
 // Timsort, step for step as V8 has it (third_party/v8/builtins/array-sort.tq): what a comparison that contradicts itself leads to, and which
@@ -464,7 +470,7 @@ const makeArray = (C: any, n?: number) => { if (typeof C !== "function" || C ===
       out.length = i
       return out
     }
-    const a = Object(src), n = toLength(a.length), out = makeArray(this, n)
+    const a = Object(src), n = %%long(a), out = makeArray(this, n)
     for (let i = 0; i < n; i++) put(out, i, f === U ? a[i] : f.call(t, a[i], i))
     out.length = n
     return out
@@ -692,7 +698,7 @@ tag(global.Reflect, "Reflect")
     if (typeof f !== "function") return v
     const walk = (o: any, k: string): any => {
       const v = o[k]
-      if (isObject(v)) for (const i of Array.isArray(v) ? Array.from({ length: toLength(v.length) }, (_, i) => String(i)) : Object.keys(v)) { const r = walk(v, i); if (r === U) %%delete(v, i); else %%define(v, i, { value: r, writable: true, enumerable: true, configurable: true }) }
+      if (isObject(v)) for (const i of Array.isArray(v) ? Array.from({ length: %%long(v) }, (_, i) => String(i)) : Object.keys(v)) { const r = walk(v, i); if (r === U) %%delete(v, i); else %%define(v, i, { value: r, writable: true, enumerable: true, configurable: true }) }
       return f.call(o, k, v)
     }
     return walk({ "": v }, "")

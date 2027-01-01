@@ -5295,6 +5295,19 @@ fn Comper.call_native(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
         if one != NONE { j.s.set(RAX, one) } else { j.s.load(RAX, REGS, at_val(b + 2)) }
         return j.set_as(a, V_OBJ, RAX)
     }
+    if c >= 1 && what is .X_long && j.lists {
+        // Of a true array it is there.
+        j.need(b + 2, V_OBJ)
+        j.near_by = NONE
+        j.object(RSI, b + 2)
+        j.s.is8(RSI, l.kind, K_ARRAY)
+        j.out_if(CC_NE)
+        j.s.rx(0, true, 0x8b, RAX, RSI, R15, 0, l.elems + 8)
+        let x = j.fresh()
+        j.s.rr(0, false, 0x0f57, x, x)
+        j.s.rr(0xf2, true, 0x0f2a, x, RAX)
+        return j.set_num(a, x)
+    }
     if c >= 1 && what is .X_fast && j.lists {
         // One without properties, as `[]` makes it; and its prototype has no items either.
         j.need(b + 2, V_OBJ)

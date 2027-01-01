@@ -859,6 +859,9 @@ fn n_X_fromList(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails 
     .Obj(o)
 }
 
+/// `%long(a)`: how long an array or something like one says it is, between 0 and 2 ** 53 - 1.
+fn n_X_long(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Num(vm.length_of(mut p, vm.arg(a, 0))?) }
+
 fn n_X_fast(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { .Bool(vm.arg(a, 0) is .Obj(o) && vm.fast(o)) }
 
 /// The same method written step by step in TypeScript, for arrays with surprises and for other objects.

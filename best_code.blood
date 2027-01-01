@@ -108,7 +108,6 @@ fn Comper.hook(mut j: Comper, k: u32, n: u64) {
     let to = j.s.jmp()
     j.hooks.push((k, at, to))
     j.s.land(over)
-    if j.ctx[k.to_u64()] != 0 { return }
     // The first time it asks for better code; after that it goes on without.
     let done = j.s.jcc(CC_NE)
     j.counted(0xff, 0, count, 0)

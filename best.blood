@@ -506,7 +506,7 @@ fn known_nat(id: Nat, c: u32) -> bool {
         .Math_imul | .Math_max | .Math_min => c == 2
         .Array_prototype_push => c == 1
         .Array_prototype_pop => c == 0
-        .X_obj => c >= 1
+        .X_obj | .X_long => c >= 1
         _ => false
     }
 }
@@ -1219,7 +1219,7 @@ fn Best.made(b: Best, j: Comper, p: Prog, v: u32) -> u32 {
             if j.begins[k.to_u64()] != NONE { return T_UNDEF }
             match j.nat_at(k) {
                 .Math_floor | .Math_ceil | .Math_trunc => if place && !less { T_INT } else { T_DBL }
-                .Math_imul | .String_prototype_charCodeAt | .Array_prototype_push => T_INT
+                .Math_imul | .String_prototype_charCodeAt | .Array_prototype_push | .X_long => T_INT
                 .X_obj => T_OBJ
                 .Math_max | .Math_min => {
                     let (s, t) = (b.ty(b.uc[at]), b.ty(b.ud[at]))

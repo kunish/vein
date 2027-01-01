@@ -2197,9 +2197,12 @@ fn Vm.learn_flaws(mut vm: Vm, fun: u32) needs { Host } {
 fn Vm.jit_loops(mut vm: Vm, p: Prog) needs { Host } {
     let fun = (vm.jit.again & 0xffff_ffff).to_u32() - 1
     vm.jit.again = 0
-    let me = vm.frames[vm.frames.len() - 1].me
+    // The loop may be in a function that was put in, and have a frame of its own by now.
+    let at = vm.frames.len() - 1
+    while at != 0 && vm.frames[at].fun != fun && vm.frames.len() - at < 8 { at -= 1 }
+    let me = vm.frames[at].me
     let done = vm.redone.get(fun) ?? 0
-    if done >= 8 || vm.frames[vm.frames.len() - 1].fun != fun || !vm.better(fun) { return }
+    if done >= 8 || vm.frames[at].fun != fun || !vm.better(fun) { return }
     vm.redone.insert(fun, done + 1)
     let n = vm.heat[fun.to_u64()]
     vm.jit_fun(p, fun, if Host.peek(vm.jit.land + COUNTS + WHOSE + fun.to_u64() * 4, 4) == me.to_u64() { 1 } else { 2 })

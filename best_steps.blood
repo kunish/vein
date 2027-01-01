@@ -1481,6 +1481,9 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             } else if what is .X_obj {
                 // An object is one already.
                 made = b.need(b.val_of(uc), T_OBJ)
+            } else if what is .X_long {
+                let (_, _, n) = b.list(uc)
+                made = n
             } else if what is .Array_prototype_push | .Array_prototype_pop {
                 let (o, e, n) = b.list(ua)
                 let _ = b.step(.Loose, o, NONE, NONE, (F_CLOSED | F_FROZEN).to_u64(), 0, NONE)
