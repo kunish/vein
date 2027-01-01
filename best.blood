@@ -421,8 +421,8 @@ fn parts_of(op: Op) -> u32 {
 }
 
 /// Which registers somebody may still read, by instruction: a set of bits before each.
-/// The same for one instruction: behind what an array has already goes all of another.
-fn parts_in(i: Ins) -> u32 { if i.op is .PushAll && i.c != 3 { R_A | R_B } else { parts_of(i.op) } }
+/// The same for one instruction: behind what an array has already goes all of another, or what is left of an iterator, which is two registers.
+fn parts_in(i: Ins) -> u32 { if i.op is .PushAll && i.c != 3 { if i.c == 1 { R_ALL } else { R_A | R_B } } else { parts_of(i.op) } }
 
 struct Lives { words: u64, bits: Vec<u64> }
 

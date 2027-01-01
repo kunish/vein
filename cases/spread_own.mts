@@ -72,3 +72,15 @@ for (let i = 0; i < 20004; i++) {
 Array.prototype[Symbol.iterator] = was
 console.log(seen.join('\n'))
 console.log(forward('a', 'b'), cat([1, 2], [3]).join(''))
+
+// What is left of something: of a list, a text, a map and a generator, in functions small enough to be put in place.
+const left = (x: any) => { const [a, ...r] = x; return r.length + (a === undefined ? 100 : 0) }
+const inner = (x: any) => { const [, b, ...r] = x; let n = 0; for (const v of r) n += v; return n + b }
+function* gen(n: number) { for (let i = 0; i < n; i++) yield i }
+const things: any[] = [[1, 2, 3], [4], [], 'text', new Map([[1, 2], [3, 4]]), new Set([1, 2, 3, 4])]
+let rest = 0
+for (let i = 0; i < 30000; i++) {
+    rest += left(things[i % 6]) + inner([i, 1, 2, 3, i])
+    if (i % 10 === 0) { const [p, q, ...more] = gen(6); rest += more.length * p + q + more[3] + left(gen(3)) }
+}
+console.log(rest)
