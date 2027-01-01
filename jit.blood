@@ -2517,13 +2517,13 @@ fn Vm.home_of(vm: Vm, one: u32) -> u32 { if one == NONE { NONE } else { vm.h.obj
 /// Whether the instructions of a function can stand in another one; `homed` says that it is known where it stands itself.
 fn can_stand(p: Prog, fun: u32, args: u32, made: bool, homed: bool, loops: bool, most: u32) -> bool {
     let f = fun.to_u64()
-    if p.funs[f].flags & (FN_ASYNC | FN_GEN | FN_DERIVED | if made { 0 } else { FN_CLASS }) != 0 || p.funs[f].len > most || p.funs[f].params > 8 || args > 12 || p.funs[f].handlers.len() != 0 { return false }
+    if p.funs[f].flags & (FN_ASYNC | FN_GEN | FN_DERIVED | if made { 0 } else { FN_CLASS }) != 0 || p.funs[f].len > most || p.funs[f].params > 8 || args > 12 { return false }
     let start = p.funs[f].start
     for k in 0..p.funs[f].len {
         let i = p.code[(start + k).to_u64()]
         // What a constructor returns may not be an object.
         if made && i.op is .Ret { return false }
-        if !loops && jumps(i.op) && i.c <= start + k || !(i.op is .Ret | .RetUndef || homed && i.op is .Home || i.op is .ArgCount) && moved(i, 0) is .None { return false }
+        if !loops && jumps(i.op) && i.c <= start + k || !(i.op is .Ret | .RetUndef || homed && i.op is .Home || i.op is .ArgCount | .IterOwn) && moved(i, 0) is .None { return false }
     }
     true
 }
@@ -2534,8 +2534,9 @@ fn moved(i: Ins, by: u32) -> Option<Ins> {
     let (a, b, c) = (i.a, i.b, i.c)
     match i.op {
         .Jmp | .Nop | .Ask => {}
+        .IterClose => a += by
         .IterRes | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Big | .NewCell | .FreshCell | .GetUp | .CheckHole | .Closure | .Rest | .Keep | .Drop | .Gift | .GetGlobal | .Object | .Array | .Make | .Throw | .NoParts | .SelfThis => a += by
-        .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .Mov | .GetCell | .SetCell | .InitCell | .Lend | .Take | .Leave | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .Plus | .BitNot | .Typeof | .ToStr | .ToNumeric | .Inc | .Dec | .Get | .GetSuper | .GetLen | .Push | .Call | .CallArr | .New => {
+        .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .Mov | .GetCell | .SetCell | .InitCell | .Lend | .Take | .Leave | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .Plus | .BitNot | .IterInit | .IterNext | .PairNext | .Typeof | .ToStr | .ToNumeric | .Inc | .Dec | .Get | .GetSuper | .GetLen | .Push | .Call | .CallArr | .New => {
             a += by
             b += by
         }
@@ -2616,6 +2617,8 @@ fn Vm.unfold_call(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, i: Ins, ip: u32,
     }
     let much = off + i.b + 1 + std.num.max(p.funs[g.to_u64()].regs, args + 2)
     if again || much > 4000 { return }
+    // What a generator yields comes to the frame of whoever asked.
+    for k in 0..p.funs[g.to_u64()].len { if p.code[(p.funs[g.to_u64()].start + k).to_u64()].op is .IterNext && vm.ic[(p.funs[g.to_u64()].start + k).to_u64() + 1].shape == IC_GEN { return } }
     let n = u.within.len().to_u32()
     let (size, was) = (u.code.len(), u.code[here].c)
     u.begins[here] = n

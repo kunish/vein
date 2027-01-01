@@ -424,13 +424,17 @@ fn Comper.lives(j: Comper, p: Prog, fun: u32) -> Lives {
         }
         extra.push(e)
     }
+    // Where each of them goes when something is thrown, its callers' places included.
+    let lands: Vec<Vec<u64>> = []
+    for w in 0..j.within.len() {
+        let e: Vec<u64> = if w == 0 { [] } else { lands[j.within[w].up.to_u64()].clone() }
+        for h in p.funs[j.within[w].fun.to_u64()].handlers { for k in 0..n { if j.ctx[k] == w.to_u32() && j.reals[k] == h.target { e.push(k); break } } }
+        lands.push(move e)
+    }
     for _ in 0..50 {
         let changed = false
-        let caught: Vec<u64> = Vec.filled(words, 0u64)
-        for h in p.funs[f].handlers {
-            let t = j.place[(h.target - p.funs[f].start).to_u64()].to_u64()
-            for w in 0..words { caught[w] |= bits[t * words + w] }
-        }
+        let caught: Vec<u64> = Vec.filled(j.within.len() * words, 0u64)
+        for x in 0..lands.len() { for t in lands[x] { for w in 0..words { caught[x * words + w] |= bits[t * words + w] } } }
         let now: Vec<u64> = Vec.filled(words, 0u64)
         let k = n
         while k != 0 {
@@ -466,7 +470,7 @@ fn Comper.lives(j: Comper, p: Prog, fun: u32) -> Lives {
             // In the middle of what one instruction of the program was made into: whoever leaves here does all of that one again.
             if k != 0 && j.reals[k] == j.reals[k - 1] && j.ctx[k] == j.ctx[k - 1] { for w in 0..words { now[w] |= bits[(k - 1) * words + w] } }
             for w in 0..words {
-                now[w] |= caught[w]
+                now[w] |= caught[j.ctx[k].to_u64() * words + w]
                 if bits[k * words + w] != now[w] {
                     bits[k * words + w] = now[w]
                     changed = true
