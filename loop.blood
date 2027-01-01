@@ -309,7 +309,7 @@ fn exec(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } {
                             continue
                         }
                     }
-                } else if vm.regs[b] is .Str(_) && vm.ic[ip].shape == IC_STRING && vm.ic[ip].epoch == vm.h.epoch && vm.home == 0.0 {
+                } else if (vm.regs[b] is .Str(_) && vm.ic[ip].shape == IC_STRING || vm.regs[b] is .Num(_) && vm.ic[ip].shape == IC_NUMBER) && vm.ic[ip].epoch == vm.h.epoch && vm.home == 0.0 {
                     vm.regs[a] = vm.h.slot(vm.ic[ip].holder.to_u64(), vm.ic[ip].slot.to_u64())
                     continue
                 }
@@ -1128,7 +1128,14 @@ fn Vm.rare(mut vm: Vm, mut p: Prog, i: Ins, base: u64) -> Next needs { Host } fa
         .Regex => {
             // Those of the binding layer do not see what a program does to `RegExp.prototype`.
             let own = vm.own_regex != NONE && p.files[p.funs[vm.frames[vm.frames.len() - 1].fun.to_u64()].file.to_u64()].path.starts_with("node:boot/")
+            let at = vm.ip
             vm.regs[a] = vm.new_regex(mut p, i.b, i.c, if own { vm.own_regex } else { vm.protos[P_REGEXP] })?
+            // For machine code: which one, and what they all look like.
+            if !own && vm.home == 0.0 && vm.regs[a] is .Obj(o) {
+                vm.ic[at].shape = vm.h.objs[o.to_u64()].shape
+                vm.ic[at].slot = vm.h.objs[o.to_u64()].a
+                vm.news(at)
+            }
         }
         .NoParts => fail vm.no_parts(mut p, vm.regs[a], i.b)
         .ConstErr => fail vm.type_error(mut p, "Assignment to constant variable.")

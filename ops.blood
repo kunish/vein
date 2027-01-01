@@ -201,8 +201,8 @@ fn poly_at(shape: u32, key: u32) -> u64 { (((shape * POLY_A) ^ (key * POLY_B)) >
 /// Machine code that took for granted what it sees would be wrong again and again.
 fn Vm.vary(mut vm: Vm, s: u32) {
     let k = vm.ic[vm.ip]
-    if k.shape == NONE || k.shape == s && k.epoch != IC_VARIED || k.shape != IC_STRING && k.shape >= IC_CALL { return }
-    if k.shape != IC_STRING && k.holder == NONE && k.epoch != IC_VARIED && s < 0x2000_0000 {
+    if k.shape == NONE || k.shape == s && k.epoch != IC_VARIED || !(k.shape is IC_STRING | IC_NUMBER) && k.shape >= IC_CALL { return }
+    if !(k.shape is IC_STRING | IC_NUMBER) && k.holder == NONE && k.epoch != IC_VARIED && s < 0x2000_0000 {
         let f = vm.h.family_at(k.shape, k.slot)
         let g = vm.h.shapes[s.to_u64()].family
         if f != 0 && (f == g || f & 0xffff == 0 && f >> 16 == g >> 16) { return }
@@ -300,16 +300,8 @@ fn Vm.get_op(mut vm: Vm, mut p: Prog, a: u64, v: Value, key: u32) -> bool needs 
         }
     }
     if vm.poly.len() != 0 {
-        let s = if v is .Obj(o) { vm.h.objs[o.to_u64()].shape } else if v is .Str(_) && vm.home == 0.0 { IC_STRING } else { NONE }
+        let s = if v is .Obj(o) { vm.h.objs[o.to_u64()].shape } else if v is .Str(_) && vm.home == 0.0 { IC_STRING } else if v is .Num(_) && vm.home == 0.0 { IC_NUMBER } else { NONE }
         vm.vary(s)
-        if v is .Num(_) && vm.home == 0.0 {
-            let i = poly_at(IC_NUMBER, key)
-            let k = vm.poly[i]
-            if k.shape == IC_NUMBER && vm.poly[i + 1].shape == key && k.epoch == vm.h.epoch {
-                vm.regs[a] = vm.h.slot(k.holder.to_u64(), k.slot.to_u64())
-                return false
-            }
-        }
         let i = poly_at(s, key)
         let k = vm.poly[i]
         if s != NONE && k.shape == s && vm.poly[i + 1].shape == key {
@@ -345,7 +337,7 @@ fn Vm.get_op(mut vm: Vm, mut p: Prog, a: u64, v: Value, key: u32) -> bool needs 
                         vm.learn(key, Cache { shape: IC_STRING, slot: slot & 0xffffff, holder: at, epoch: vm.h.epoch })
                     } else if v is .Num(_) && vm.home == 0.0 {
                         let _ = vm.h.root_shape(vm.protos[P_NUMBER])
-                        vm.learn_for_all(key, Cache { shape: IC_NUMBER, slot: slot & 0xffffff, holder: at, epoch: vm.h.epoch })
+                        vm.learn(key, Cache { shape: IC_NUMBER, slot: slot & 0xffffff, holder: at, epoch: vm.h.epoch })
                     }
                 }
             }

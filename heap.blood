@@ -820,7 +820,7 @@ pub fn Heap.obj_shaped(mut h: Heap, kind: Kind, shape: u32) -> u32 {
     h.objs[i].shape = shape
     h.objs[i].a = 0
     h.objs[i].b = NONE
-    if kind is .Plain { h.objs[i].a = h.shapes[shape.to_u64()].family } else if !(kind is .Promise | .WeakCell | .MapIter | .ArrayIter) { h.odd[i] = if kind is .Array | .Func | .Typed | .Bound | .Date | .RegExp | .MatchIter | .Gen | .View { LISTED } else { 1 } }
+    if kind is .Plain { h.objs[i].a = h.shapes[shape.to_u64()].family } else if !(kind is .Promise | .WeakCell | .MapIter | .ArrayIter | .RegExp) { h.odd[i] = if kind is .Array | .Func | .Typed | .Bound | .Date | .MatchIter | .Gen | .View { LISTED } else { 1 } }
     if kind is .Buffer | .Map | .Set | .WeakMap | .WeakSet { h.heavy.push(id) }
     id
 }

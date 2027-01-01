@@ -1190,8 +1190,8 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
         .Get => {
             let f = j.looks[k.to_u64()]
             let part = slot_part(f.slot)
-            if f.shape == IC_STRING {
-                let _ = b.need(b.val_of(ub), T_STR)
+            if f.shape is IC_STRING | IC_NUMBER {
+                let _ = b.need(b.val_of(ub), if f.shape == IC_STRING { T_STR } else { T_DBL })
                 let e = b.step(.Same, NONE, NONE, NONE, 0, 0, NONE)
                 made = b.held_by(j, f.holder, f.slot, e, t, part)
             } else {

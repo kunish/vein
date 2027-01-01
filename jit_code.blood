@@ -3148,6 +3148,26 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.s.put32(RSI, l.oa, k.grown)
             j.owe(k.slot * 16)
         }
+        .Regex if j.looks[(ip - j.start).to_u64()].shape != NONE => {
+            let f = j.looks[(ip - j.start).to_u64()]
+            j.next_free(0)
+            // Nothing else is inherited by them now.
+            j.s.load(RDX, RBX, l.protos)
+            j.s.load32(RDX, RDX, P_REGEXP.to_u32() * 4)
+            j.s.load(RCX, RBX, l.root)
+            j.s.rx(0, false, 0x81, 7, RCX, RDX, 2, 0)
+            j.s.d(f.shape)
+            j.out_if(CC_NE)
+            j.taken()
+            j.s.set64(RDX, l.regexp.to_u64() | 1 << 16 | f.to.to_u64() << 32)
+            j.s.save(RSI, 0, RDX)
+            j.s.set64(RDX, f.slot.to_u64() | 0xffff_ffff_0000_0000)
+            j.s.save(RSI, 8, RDX)
+            j.s.put(RSI, l.near, V_NUM)
+            j.s.put(RSI, l.near + 8, 0)
+            j.owe(SIZE.to_u32())
+            j.set_as(a, V_OBJ, RAX)
+        }
         .Object => {
             j.next_free(0)
             j.make(P_OBJECT.to_u32(), 1)
@@ -4164,6 +4184,24 @@ fn Comper.get(mut j: Comper, ip: u32, i: Ins) {
     let l = j.l
     let k = j.looks[(ip - j.start).to_u64()]
     let text = NONE
+    if k.shape == IC_NUMBER {
+        // What numbers have is always at the same place, too.
+        j.near_by = NONE
+        j.beyond = NONE
+        if j.tag(i.b) != V_NUM {
+            j.is_tag(i.b, V_NUM)
+            j.out_if(CC_NE)
+        }
+        if !j.best {
+            j.s.rm(0, true, 0x83, 7, RBX, l.home)
+            j.s.b(0)
+            j.out_if(CC_NE)
+        }
+        j.s.is32(RBX, l.epoch, j.epoch)
+        j.out_if(CC_NE)
+        j.load_held(k.holder, k.slot)
+        return j.give(i.a)
+    }
     if k.shape == IC_STRING {
         // Strings have it where they had it before, unless something has changed. The long way around uses rsi and rdi.
         j.near_by = NONE
@@ -5517,6 +5555,14 @@ fn Comper.call_native(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
         j.stub(BIGS + (if what is .BigInt { 15u64 } else if what is .BigInt_asUintN { 16 } else { 17 }) * 16)
         j.out_if(CC_B)
         return j.set_as(a, V_BIG, RAX)
+    }
+    if c == 0 && what is .Number_prototype_toString {
+        if j.tag(b + 1) != V_NUM {
+            j.s.is8(REGS, at_reg(b + 1), V_NUM)
+            j.out_if(CC_NE)
+        }
+        j.said(b + 1)
+        return j.set_as(a, V_STR, RAX)
     }
     if c >= 1 && what is .Number_isInteger { return j.is_int(a, b + 2, false) }
     if c >= 1 && what is .Number_isSafeInteger { return j.is_int(a, b + 2, true) }

@@ -528,7 +528,7 @@ fn Best.able(b: Best, j: Comper, p: Prog, k: u32) -> bool {
         .JNotLike | .JNotObj | .IterRes => true
         .JSEq | .JSNe | .SEq | .SNe | .Typeof => true
         .Add | .Sub | .Mul | .Div | .Mod | .AddN | .SubN | .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor | .BitAndN | .ShrN | .BitNot | .Neg | .Inc | .Dec | .ToNumeric | .Plus | .Lt | .Gt | .Le | .Ge | .JLt | .JNLt | .JLe | .JNLe => !(note is IC_ODD | IC_BIG)
-        .Get => j.looks[x].shape == IC_STRING || j.looks[x].shape != NONE && (j.looks[x].holder != NONE || j.looks[x].grown == 0)
+        .Get => j.looks[x].shape is IC_STRING | IC_NUMBER || j.looks[x].shape != NONE && (j.looks[x].holder != NONE || j.looks[x].grown == 0)
         .Set => j.looks[x].shape != NONE && (if j.looks[x].to == NONE { j.looks[x].grown == 0 } else { b.of_new(j, k) })
         .Def => j.def_of(k) != NONE || j.looks[x].shape != NONE && j.looks[x].to != NONE && b.of_new(j, k)
         .Make | .Object | .Array => j.looks[x].shape != NONE
@@ -1105,7 +1105,7 @@ fn Best.wants(mut b: Best, j: Comper) {
                 .AddN | .SubN | .BitAndN | .ShrN | .BitNot | .Neg | .Inc | .Dec | .ToNumeric | .Plus => [(b.ub[at], W_NUM)]
                 .New => [(b.ub[at], W_OBJ)]
                 .Def => [(b.ua[at], W_OBJ)]
-                .Get => [(b.ub[at], if j.looks[k.to_u64()].shape == IC_STRING { W_STR } else { W_OBJ })]
+                .Get => [(b.ub[at], if j.looks[k.to_u64()].shape == IC_STRING { W_STR } else if j.looks[k.to_u64()].shape == IC_NUMBER { W_NUM } else { W_OBJ })]
                 .Set | .JNotLike | .JNotObj | .IterRes => [(b.ua[at], W_OBJ)]
                 .IterInit | .Keys | .StillIn => [(b.ub[at], W_OBJ)]
                 .IterNext => [(b.ub[at], W_OBJ), (b.uc[at], W_NUM | W_PLACE)]

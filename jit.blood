@@ -155,7 +155,7 @@ pub struct Lay {
     pub frame: u32, pub ffun: u32, pub fme: u32, pub fbase: u32, pub fret: u32, pub fdst: u32, pub fargs: u32, pub fkind: u32, pub fnt: u32, pub fgen: u32, pub fcode: u32, pub gen: u32, pub promise: u32
     // The layouts, and the prototype in one; the date that was taken apart last.
     pub bigs: u32, pub free_bigs: u32, pub young_bigs: u32, pub bneg: u32, pub blow: u32, pub bmore: u32,
-    pub shapes: u32, pub sproto: u32, pub day: u32, pub day_of: u32, pub day_local: u32, pub kdate: u32
+    pub shapes: u32, pub sproto: u32, pub day: u32, pub day_of: u32, pub day_local: u32, pub kdate: u32, pub regexp: u32
     // The jobs waiting, and which is the next.
     pub jobs: u32, pub job_at: u32
     // In a text.
@@ -166,7 +166,7 @@ pub struct Lay {
     pub cshape: u32, pub cslot: u32, pub cholder: u32, pub cepoch: u32
 }
 
-pub fn Lay.new() -> Lay { Lay { ok: false, bigs: 0, free_bigs: 0, young_bigs: 0, bneg: 0, blow: 0, bmore: 0, shapes: 0, sproto: 0, day: 0, day_of: 0, day_local: 0, kdate: 0, regs: 0, frames: 0, ic: 0, jat: 0, fent: 0, objs: 0, rest: 0, mid: 0, varied: 0, cells: 0, texts: 0, free_texts: 0, young_texts: 0, int_atoms: 0, chars: 0, slots: 0, odd: 0, free_at: 0, free_end: 0, lists: 0, iters: 0, gift: 0, gift_to: 0, runs: 0, free_cells: 0, cell_marks: 0, mark: 0, ready: 0, spare: 0, grey: 0, grey_cells: 0, fent2: 0, table: 0, tkeys: 0, tvals: 0, thash: 0, tsize: 0, map: 0, set: 0, weak: 0, protos: 0, debt: 0, limit: 0, epoch: 0, traps: 0, global: 0, most: 0, home: 0, due: 0, kind: 0, flags: 0, shape: 0, near: 0, far_slots: 0, count: 0, elems: 0, oa: 0, ob: 0, num: 0, root: 0, frame: 0, ffun: 0, fme: 0, fbase: 0, fret: 0, fdst: 0, fargs: 0, fkind: 0, fnt: 0, fgen: 0, fcode: 0, gen: 0, promise: 0, jobs: 0, job_at: 0, text: 0, tlen: 0, tleft: 0, tright: 0, tkinds: 0, tatom: 0, tascii: 0, twide: 0, tkind: 0, native: 0, table_iter: 0, buffer: 0, list_iter: 0, buffers: 0, far: 0, typed: 0, view: 0, high: 0, poly: 0, cshape: 0, cslot: 0, cholder: 0, cepoch: 0 } }
+pub fn Lay.new() -> Lay { Lay { ok: false, bigs: 0, free_bigs: 0, young_bigs: 0, bneg: 0, blow: 0, bmore: 0, shapes: 0, sproto: 0, day: 0, day_of: 0, day_local: 0, kdate: 0, regexp: 0, regs: 0, frames: 0, ic: 0, jat: 0, fent: 0, objs: 0, rest: 0, mid: 0, varied: 0, cells: 0, texts: 0, free_texts: 0, young_texts: 0, int_atoms: 0, chars: 0, slots: 0, odd: 0, free_at: 0, free_end: 0, lists: 0, iters: 0, gift: 0, gift_to: 0, runs: 0, free_cells: 0, cell_marks: 0, mark: 0, ready: 0, spare: 0, grey: 0, grey_cells: 0, fent2: 0, table: 0, tkeys: 0, tvals: 0, thash: 0, tsize: 0, map: 0, set: 0, weak: 0, protos: 0, debt: 0, limit: 0, epoch: 0, traps: 0, global: 0, most: 0, home: 0, due: 0, kind: 0, flags: 0, shape: 0, near: 0, far_slots: 0, count: 0, elems: 0, oa: 0, ob: 0, num: 0, root: 0, frame: 0, ffun: 0, fme: 0, fbase: 0, fret: 0, fdst: 0, fargs: 0, fkind: 0, fnt: 0, fgen: 0, fcode: 0, gen: 0, promise: 0, jobs: 0, job_at: 0, text: 0, tlen: 0, tleft: 0, tright: 0, tkinds: 0, tatom: 0, tascii: 0, twide: 0, tkind: 0, native: 0, table_iter: 0, buffer: 0, list_iter: 0, buffers: 0, far: 0, typed: 0, view: 0, high: 0, poly: 0, cshape: 0, cslot: 0, cholder: 0, cepoch: 0 } }
 
 const V_UNDEF: u32 = 0
 const V_NULL: u32 = 1
@@ -421,6 +421,8 @@ fn Vm.look_around(mut vm: Vm) -> Lay needs { Host } {
     l.native = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
     vm.h.objs[i].kind = .Date
     l.kdate = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
+    vm.h.objs[i].kind = .RegExp
+    l.regexp = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
     vm.h.objs[i].kind = .Gen
     l.gen = (vm.word(o + (l.kind / 8 * 8).to_u64()) >> (l.kind % 8 * 8).to_u64() & 255).to_u32()
     vm.h.objs[i].kind = .Promise
@@ -2323,8 +2325,8 @@ pub fn Vm.jit_off(mut vm: Vm) {
 /// Some object with properties for others has changed since an instruction found its property in one: where is it now? Gives the note as
 /// it would be written now, or as it was if that is hard to say.
 fn Vm.look_again(mut vm: Vm, key: u32, k: Cache) -> Cache {
-    if k.holder == NONE || k.epoch == vm.h.epoch || vm.home != 0.0 || k.shape >= IC_CALL && k.shape != IC_STRING { return k }
-    let at = if k.shape == IC_STRING { vm.protos[P_STRING] } else { vm.h.shapes[k.shape.to_u64()].proto }
+    if k.holder == NONE || k.epoch == vm.h.epoch || vm.home != 0.0 || k.shape >= IC_CALL && !(k.shape is IC_STRING | IC_NUMBER) { return k }
+    let at = if k.shape == IC_STRING { vm.protos[P_STRING] } else if k.shape == IC_NUMBER { vm.protos[P_NUMBER] } else { vm.h.shapes[k.shape.to_u64()].proto }
     for _ in 0..12 {
         if at == NONE || !vm.cacheable(at) { return k }
         let slot = vm.h.find(at, key)
@@ -2346,7 +2348,7 @@ fn Vm.look_at(mut vm: Vm, op: Op, k: Cache, plain: bool, ip: u32) -> Found {
         vm.keep_number(k.slot)
         return Found { shape: k.shape, to: NONE, slot: k.slot, holder: NONE, family: 0, grown: 0, sure: false, asked: false }
     }
-    if op is .Get && k.shape == IC_STRING && !plain && vm.home == 0.0 && k.epoch == vm.h.epoch && k.holder < 0x1ff_ffff { return Found { shape: k.shape, to: NONE, slot: k.slot, holder: k.holder, family: 0, grown: 0, sure: false, asked: false } }
+    if op is .Get && k.shape is IC_STRING | IC_NUMBER && !plain && vm.home == 0.0 && k.epoch == vm.h.epoch && k.holder < 0x1ff_ffff { return Found { shape: k.shape, to: NONE, slot: k.slot, holder: k.holder, family: 0, grown: 0, sure: false, asked: false } }
     if op is .GetLen && !plain && k.shape != NONE && k.shape >= IC_GETTER && k.epoch == vm.h.epoch && k.holder < OF_ITS_OWN {
         // Of typed arrays, where it is a getter, while that is the one it always was.
         let pair = vm.h.slot(k.holder.to_u64(), k.slot.to_u64())
@@ -2395,6 +2397,14 @@ fn Vm.look_at(mut vm: Vm, op: Op, k: Cache, plain: bool, ip: u32) -> Found {
     }
     if plain || k.shape >= IC_CALL { return none }
     let s = k.shape.to_u64()
+    if op is .Regex {
+        // Object number `slot` of all there are, with the layout `to`; empty ones have `family`.
+        let root = vm.h.roots[vm.protos[P_REGEXP].to_u64()]
+        if vm.home != 0.0 || root == NONE || vm.regex_like[0].0 != root || vm.regex_like[0].1 != k.shape { return none }
+        vm.h.pinned.push(k.shape)
+        vm.h.pinned.push(root)
+        return Found { shape: root, to: k.shape, slot: k.slot, holder: NONE, family: 0, grown: 0, sure: false, asked: false }
+    }
     if op is .GetGlobal {
         // Only for the second compiler: the first one looks at the note itself. In `family` the layout, in `to` the global object.
         if vm.home != 0.0 || vm.global == 0 || vm.h.objs[vm.global.to_u64()].shape != k.shape { return none }
@@ -2578,7 +2588,7 @@ fn moved(i: Ins, by: u32) -> Option<Ins> {
     match i.op {
         .Jmp | .Nop | .Ask => {}
         .IterClose => a += by
-        .IterRes | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Big | .NewCell | .FreshCell | .GetUp | .CheckHole | .Closure | .Rest | .Keep | .Drop | .Gift | .GetGlobal | .Object | .Array | .Make | .Throw | .NoParts | .SelfThis => a += by
+        .IterRes | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Big | .NewCell | .FreshCell | .GetUp | .CheckHole | .Closure | .Rest | .Keep | .Drop | .Gift | .GetGlobal | .Object | .Array | .Make | .Regex | .Throw | .NoParts | .SelfThis => a += by
         .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .Mov | .GetCell | .SetCell | .InitCell | .Lend | .Take | .Leave | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .Plus | .BitNot | .IterInit | .IterNext | .PairNext | .Typeof | .ToStr | .ToNumeric | .Inc | .Dec | .Get | .GetSuper | .GetLen | .Push | .Call | .CallArr | .New => {
             a += by
             b += by

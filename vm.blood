@@ -2003,7 +2003,7 @@ pub fn Vm.collect(mut vm: Vm, mut p: Prog, full: bool) {
         for i in 0..vm.ic.len() {
             let k = vm.ic[i]
             if k.shape == NONE { continue }
-            let (s, t) = ((if k.shape != IC_STRING { k.shape & (IC_GETTER - 1) } else { k.shape }).to_u64(), k.holder.to_u64())
+            let (s, t) = ((if !(k.shape is IC_STRING | IC_NUMBER) { k.shape & (IC_GETTER - 1) } else { k.shape }).to_u64(), k.holder.to_u64())
             if s < used.len() && !used[s] || t < used.len() && !used[t] { vm.ic[i] = Cache { shape: NONE, slot: 0, holder: NONE, epoch: 0 } }
         }
     }
