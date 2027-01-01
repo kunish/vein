@@ -14,7 +14,7 @@ fn plain_step(op: N) -> bool {
 }
 
 /// The same, but it can find that it can not.
-fn wary_step(op: N) -> bool { op is .AddI | .SubI | .MulI | .ModI | .HalfI | .ModF | .FToI | .FToX | .Trunc | .Round | .Unbox | .TypeOf | .SameText }
+fn wary_step(op: N) -> bool { op is .AddI | .SubI | .MulI | .ModI | .HalfI | .ModF | .FToI | .FToX | .Trunc | .Round | .Unbox | .TypeOf | .SameText | .Inherits }
 
 /// Only makes sure of something.
 fn guard_step(op: N) -> bool { op is .KindIs | .ShapeIs | .FamilyIs | .Loose | .Word | .Same | .Bound | .Young | .Flat | .Narrow | .FunIs }
@@ -1211,6 +1211,20 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
                     }
                 }
             }
+        }
+        .InstanceOf => {
+            // Always this function (`holder`), which still has the prototype it had.
+            let f = j.looks[k.to_u64()]
+            let q = b.need(b.val_of(uc), T_OBJ)
+            if !(b.is(q).op is .KObj && b.is(q).imm == f.holder.to_u64()) { let _ = b.step(.Same, q, NONE, NONE, f.holder.to_u64(), 0, NONE) }
+            let e = b.step(.Same, NONE, NONE, NONE, 0, 0, NONE)
+            let c = b.step(.ObjP, b.fixed(.KObj, f.holder.to_u64(), T_OBJ), NONE, NONE, 0, T_PTR, NONE)
+            let g = b.step(.ShapeIs, c, e, NONE, f.family.to_u64(), 0, NONE)
+            let y = b.held_by(j, f.holder, f.slot, g, T_OBJ, slot_part(f.slot))
+            let _ = b.step(.Same, y, NONE, NONE, f.to.to_u64(), 0, NONE)
+            let o = b.obj(ub)
+            let n = b.step(.Inherits, o, NONE, NONE, f.to.to_u64(), T_BOOL, NONE)
+            made = n
         }
         .GetGlobal if j.looks[k.to_u64()].shape != NONE => {
             let _ = b.step(.Same, NONE, NONE, NONE, HOME_IS, 0, NONE)

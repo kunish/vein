@@ -147,6 +147,8 @@ enum N {
     /// What `typeof` says of something, and whether two texts have the same letters.
     TypeOf
     SameText
+    /// Whether the object at `a` inherits from object `imm`.
+    Inherits
     LoadCell
     StoreCell
     Test
@@ -536,6 +538,7 @@ fn Best.able(b: Best, j: Comper, p: Prog, k: u32) -> bool {
             true
         }
         .Rest => j.ctx[x] != 0 && j.looks[x].shape != NONE
+        .InstanceOf => j.looks[x].shape != NONE
         .PushAll => i.c == 3 && j.looks[x].shape != NONE
         // Whoever is not in a loop does that.
         .Drop | .Gift | .Ask | .Take | .Leave => true
@@ -1107,6 +1110,7 @@ fn Best.wants(mut b: Best, j: Comper) {
                 .SetIdx => [(b.ua[at], W_OBJ), (b.ub[at], W_NUM | W_PLACE), (b.uc[at], if j.notes[k.to_u64()] == IC_MIXED { 0 } else { W_NUM })]
                 .GetLen => [(b.ub[at], if j.notes[k.to_u64()] == IC_LETTER { W_STR } else { W_OBJ })]
                 .GetCell => [(b.ub[at], W_CELL)]
+                .InstanceOf => [(b.ub[at], W_OBJ), (b.uc[at], W_OBJ)]
                 .SetCell | .InitCell => [(b.ua[at], W_CELL)]
                 .CallArr => [(b.ub[at], W_OBJ)]
                 .Call => if j.begins[k.to_u64()] != NONE { [(b.ub[at], W_OBJ)] } else if j.nat_at(k) is .Array_prototype_push | .Array_prototype_pop { [(b.ub[at], W_OBJ), (b.ua[at], W_OBJ)] } else if j.nat_at(k) is .X_obj { [(b.ub[at], W_OBJ), (b.uc[at], W_OBJ)] } else if j.nat_at(k) is .String_prototype_charCodeAt { [(b.ub[at], W_OBJ), (b.ua[at], W_STR), (b.uc[at], W_NUM | W_PLACE)] } else { [(b.ub[at], W_OBJ), (b.uc[at], W_NUM), (b.ud[at], W_NUM)] }
@@ -1170,7 +1174,7 @@ fn Best.made(b: Best, j: Comper, p: Prog, v: u32) -> u32 {
     match i.op {
         .Undef => T_UNDEF
         .Null => T_NULL
-        .True | .False | .Lt | .Gt | .Le | .Ge | .SEq | .SNe | .Not | .Take => T_BOOL
+        .True | .False | .Lt | .Gt | .Le | .Ge | .SEq | .SNe | .Not | .Take | .InstanceOf => T_BOOL
         .Hole => T_REST
         .Int => if i.b < 0x8000_0000 { T_INT } else { T_DBL }
         .Num => if small(p.nums[i.b.to_u64()]) { T_INT } else { T_DBL }

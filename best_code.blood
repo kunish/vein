@@ -1064,6 +1064,18 @@ fn Comper.put_step(mut j: Comper, b: Best, mut w: Scribe, n: u32) {
             j.land_all(done)
             j.keep_from(b, n, r)
         }
+        .Inherits => {
+            let r = j.whole_of(b, x.a, RAX)
+            if r != RAX { j.s.rr(0, true, 0x8b, RAX, r) }
+            let (yes, bad) = j.inherits(RAX, x.imm.to_u32())
+            w.outs[x.x.to_u64()].push(bad)
+            j.s.set(RAX, 0)
+            let over = j.s.jmp()
+            j.s.land(yes)
+            j.s.set(RAX, 1)
+            j.s.land(over)
+            j.keep_from(b, n, RAX)
+        }
         .SameText => {
             let (yes, no): (Vec<u32>, Vec<u32>) = ([], [])
             if held(b.is(x.a).t) == H_ANY {

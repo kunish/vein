@@ -387,6 +387,28 @@ fn Comper.address(mut j: Comper, r: u32) {
     j.is_near(r)
 }
 
+/// Looks for object `want` among what the object at `r` inherits from. Gives the jump for when it is there and that for when only the
+/// interpreter can tell; goes on here if it is not. Uses `r` and rdx.
+fn Comper.inherits(mut j: Comper, r: u32, want: u32) -> (u32, u32) {
+    let again = j.s.at()
+    j.s.load32(RDX, r, j.l.shape)
+    j.s.rr(0, true, 0x69, RDX, RDX)
+    j.s.d(std.mem.size_of<Shape>().to_u32())
+    j.s.rm(0, true, 0x03, RDX, RBX, j.l.shapes)
+    j.s.load32(RDX, RDX, j.l.sproto)
+    j.s.imm(false, 7, RDX, want)
+    let yes = j.s.jcc(CC_E)
+    j.s.imm(false, 7, RDX, NONE)
+    let end = j.s.jcc(CC_E)
+    j.s.object_of(r, RDX)
+    let on = j.s.jmp()
+    j.s.aim(on, again)
+    j.s.land(end)
+    // A proxy looks like something without a prototype.
+    j.s.is8(r, j.l.kind, K_PROXY)
+    (yes, j.s.jcc(CC_E))
+}
+
 /// Rsi has the address of the object in register `r` now.
 fn Comper.is_near(mut j: Comper, r: u32) {
     j.near_by = r
@@ -2193,9 +2215,6 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
         .InstanceOf if j.looks[(ip - j.start).to_u64()].shape != NONE => {
             let k = j.looks[(ip - j.start).to_u64()]
             j.need(b, V_OBJ)
-            j.address(b)
-            j.s.is32(RSI, l.shape, k.shape)
-            j.out_if(CC_NE)
             j.s.is8(REGS, at_reg(c), V_OBJ)
             j.out_if(CC_NE)
             j.s.is32(REGS, at_val(c), k.holder)
@@ -2218,8 +2237,22 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.out_if(CC_NE)
             j.s.is32(base, at + 8, k.to)
             j.out_if(CC_NE)
+            // Of this layout it was the last time. What any other inherits from is looked through.
+            j.address(b)
+            j.s.set(RCX, k.grown)
+            j.s.is32(RSI, l.shape, k.shape)
+            let known = j.s.jcc(CC_E)
+            j.s.rr(0, true, 0x8b, RAX, RSI)
+            let (yes, bad) = j.inherits(RAX, k.to)
+            j.slow.push(bad)
+            j.s.set(RCX, 0)
+            let over = j.s.jmp()
+            j.s.land(yes)
+            j.s.set(RCX, 1)
+            j.s.land(over)
+            j.s.land(known)
             j.set_tag(a, V_BOOL)
-            j.s.put(REGS, at_val(a), k.grown)
+            j.s.save(REGS, at_val(a), RCX)
             j.learn(a, V_BOOL, NONE)
         }
         .SelfThis if j.tag(a) != V_UNDEF && j.tag(a) != V_NULL => {
