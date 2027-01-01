@@ -113,6 +113,22 @@ fn Best.val_of(b: Best, v: u32) -> u32 { b.low[v.to_u64()] }
 
 fn Best.dbl(mut b: Best, v: u32) -> u32 { let n = b.val_of(v); b.need(n, T_DBL) }
 
+/// The number that a step's value stands for, see `Comper.numeral`.
+fn Best.numeral(mut b: Best, n: u32, mixed: bool) -> u32 {
+    match b.is(n).t {
+        T_BOOL => if b.is(n).op is .KBool { b.k_int((b.is(n).imm & 1).to_i64()) } else { let one = b.k_int(1); b.step(.AndW, n, one, NONE, 0, T_INT, NONE) }
+        T_UNDEF => b.k_num(std.f64.from_bits(0x7ff8_0000_0000_0000))
+        T_NULL => b.k_int(0)
+        T_ANY if mixed => b.step(.Unbox, n, NONE, NONE, 1, T_DBL, NONE)
+        _ => n
+    }
+}
+
+fn Best.numeral_of(mut b: Best, j: Comper, k: u32, v: u32) -> u32 {
+    let n = b.val_of(v)
+    b.numeral(n, j.notes[k.to_u64()] == IC_PLAIN)
+}
+
 /// A place in a list.
 fn Best.place(mut b: Best, v: u32) -> u32 {
     let n = b.val_of(v)
@@ -212,6 +228,8 @@ fn Best.word(mut b: Best, j: Comper, p: Prog, v: u32) -> u32 {
         if m != 0 && b.is(b.val_of(b.ub[at])).t == T_INT { return b.step(.HalfW, b.val_of(b.ub[at]), NONE, NONE, m.to_u64(), T_INT, NONE) }
     }
     if b.is(n).op is .UToF { return b.is(n).a }
+    n = b.numeral(n, b.mixed)
+    if b.is(n).t == T_INT { return n }
     let d = b.need(n, T_DBL)
     b.step(.Trunc, d, NONE, NONE, 0, T_INT, NONE)
 }
@@ -1012,15 +1030,15 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             if b.is(n).t == T_REST { let _ = b.stop() } else if b.is(n).t == T_ANY { let _ = b.step(.Word, n, NONE, NONE, 0, 0, NONE) }
         }
         .ToNumeric | .Plus => {
-            let n = b.val_of(ub)
+            let n = b.numeral_of(j, k, ub)
             made = if b.is(n).t == T_INT { n } else { b.need(n, T_DBL) }
         }
         .Inc | .Dec | .AddN | .SubN | .Add | .Sub | .Mul => {
-            let x = b.val_of(ub)
+            let x = b.numeral_of(j, k, ub)
             let y = match i.op {
                 .Inc | .Dec => b.k_int(1)
                 .AddN | .SubN => if small(p.nums[i.c.to_u64()]) { b.k_int(p.nums[i.c.to_u64()].to_i64()) } else { b.k_num(p.nums[i.c.to_u64()]) }
-                _ => b.val_of(uc)
+                _ => b.numeral_of(j, k, uc)
             }
             let (add, sub) = (i.op is .Inc | .AddN | .Add, i.op is .Dec | .SubN | .Sub)
             if t == T_INT { made = b.step(if add { .AddI } else if sub { .SubI } else { .MulI }, x, y, NONE, 0, T_INT, NONE) } else {
@@ -1030,20 +1048,24 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
         }
         .Div if t == T_INT => made = b.step(.HalfI, b.val_of(ub), NONE, NONE, b.halves(j, uc).to_u64(), T_INT, NONE)
         .Div => {
-            let (c, d) = (b.dbl(ub), b.dbl(uc))
+            let (m, n) = (b.numeral_of(j, k, ub), b.numeral_of(j, k, uc))
+            let (c, d) = (b.need(m, T_DBL), b.need(n, T_DBL))
             made = b.step(.DivF, c, d, NONE, 0, T_DBL, NONE)
         }
         .Neg => {
-            let c = b.dbl(ub)
+            let m = b.numeral_of(j, k, ub)
+            let c = b.need(m, T_DBL)
             made = b.step(.NegF, c, NONE, NONE, 0, T_DBL, NONE)
         }
         .Mod => {
-            if t == T_INT { made = b.step(.ModI, b.val_of(ub), b.val_of(uc), NONE, 0, T_INT, NONE) } else {
-                let (c, d) = (b.dbl(ub), b.dbl(uc))
+            let (m, n) = (b.numeral_of(j, k, ub), b.numeral_of(j, k, uc))
+            if t == T_INT { made = b.step(.ModI, m, n, NONE, 0, T_INT, NONE) } else {
+                let (c, d) = (b.need(m, T_DBL), b.need(n, T_DBL))
                 made = b.step(.ModF, c, d, NONE, 0, T_DBL, NONE)
             }
         }
         .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr | .BitAndN | .ShrN | .BitNot => {
+            b.mixed = note == IC_PLAIN
             let x = b.word(j, p, ub)
             let y = if i.op is .BitNot { b.k_int(-1) } else if i.op is .BitAndN | .ShrN { b.k_int(to_int32(p.nums[i.c.to_u64()]).to_i64()) } else { b.word(j, p, uc) }
             let op: N = match i.op {
@@ -1056,6 +1078,7 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             }
             let zero = b.int_of(y) is .Some(0) || op is .ShlW | .ShrW && b.int_of(y) is .Some(n) && n & 31 == 0
             made = if zero && op is .OrW | .XorW | .ShlW | .ShrW { x } else { b.step(op, x, y, NONE, 0, T_INT, NONE) }
+            b.mixed = false
             if i.op is .UShr && t != T_INT { made = b.step(.UToF, made, NONE, NONE, 0, T_DBL, NONE) }
         }
         .GetLen => {
@@ -2055,7 +2078,7 @@ fn Comper.better_loop(j: Comper, p: Prog, l: Lives, lo: u32, hi: u32, head: u32,
             folds = false
             sure = Vec.filled(bad.len(), 0u8)
         }
-        let b = Best { flat, lo, hi, head, bad: bad.clone(), failed: false, regs: [], rid: [], blks: [], order: [], turns: [], vals: [], ua: [], ub: [], uc: [], ud: [], def: [], low: [], nods: [], quests: [], snaps: [], seen: Map.new(), blk: 0, k: 0, cur: [], snap: NONE, parts: [], count: 0, views: [], needed: [], lazy: [], loc: [], line: [], at: [], slots: 0, alive: [], wide: 0, touched: [], fixes: [], into: [], careful, heed: heed.clone(), tally: 0, heads: [], fresh: [], news: [], has: [], held: [], inits: Map.new(), into_new: [], sure: sure.clone(), folds, folded: false, takes: Map.new() }
+        let b = Best { flat, lo, hi, head, bad: bad.clone(), mixed: false, failed: false, regs: [], rid: [], blks: [], order: [], turns: [], vals: [], ua: [], ub: [], uc: [], ud: [], def: [], low: [], nods: [], quests: [], snaps: [], seen: Map.new(), blk: 0, k: 0, cur: [], snap: NONE, parts: [], count: 0, views: [], needed: [], lazy: [], loc: [], line: [], at: [], slots: 0, alive: [], wide: 0, touched: [], fixes: [], into: [], careful, heed: heed.clone(), tally: 0, heads: [], fresh: [], news: [], has: [], held: [], inits: Map.new(), into_new: [], sure: sure.clone(), folds, folded: false, takes: Map.new() }
         if !b.cut(j, p) || !b.find_turns() {
             if !folds || !(sure.contains(SURE_YES) || sure.contains(SURE_NO)) { return .None }
             // Without looking at which ways are never taken it may be a loop.

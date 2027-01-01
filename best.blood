@@ -277,6 +277,8 @@ struct Has { n: u32, slot: u32, y: u32 }
 
 /// One loop on its way to machine code.
 struct Best {
+    /// Truth values and the like may come where a whole number is made of something.
+    mixed: bool
     /// No loop, but what runs once from here on: up to the first instruction it can not do, or a loop.
     flat: bool
     /// The first and last instruction of it, and the one it begins with, counted from the function's first.
@@ -1100,6 +1102,7 @@ fn Best.wants(mut b: Best, j: Comper) {
             let i = j.code[k.to_u64()]
             let list: Vec<(u32, u32)> = match i.op {
                 .JLt | .JNLt | .JLe | .JNLe => [(b.ua[at], W_NUM | W_PLACE), (b.ub[at], W_NUM | W_PLACE)]
+                _ if j.notes[k.to_u64()] == IC_PLAIN => []
                 .Mod => [(b.ub[at], W_NUM | W_PLACE), (b.uc[at], W_NUM | W_PLACE)]
                 .Add | .Sub | .Mul | .Div | .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor | .Lt | .Gt | .Le | .Ge => [(b.ub[at], W_NUM), (b.uc[at], W_NUM)]
                 .AddN | .SubN | .BitAndN | .ShrN | .BitNot | .Neg | .Inc | .Dec | .ToNumeric | .Plus => [(b.ub[at], W_NUM)]
@@ -1175,6 +1178,10 @@ fn Best.made(b: Best, j: Comper, p: Prog, v: u32) -> u32 {
     let less = j.flaws[k.to_u64()] & 15 != 0
     let place = b.vals[v.to_u64()].want & W_PLACE != 0
     let (s, t) = (b.ty(b.ub[at]), b.ty(b.uc[at]))
+    if i.op is .Inc | .Dec | .AddN | .SubN | .ToNumeric | .Plus | .Add | .Sub | .Mul | .Mod {
+        if s is T_BOOL | T_NULL { s = T_INT }
+        if t is T_BOOL | T_NULL { t = T_INT }
+    }
     match i.op {
         .Undef => T_UNDEF
         .Null => T_NULL

@@ -508,9 +508,9 @@ fn Comper.order(mut j: Comper, a: u32, b: u32) {
 
 /// The value at the address in rdi as a text, its number in eax: a string is one, and a whole number that is not too large is written out.
 /// "Below" for all else. Uses rax, rcx, rdx, rsi, r8 to r11, xmm0 and xmm1.
-fn said_stub(l: Lay) -> Vec<u8> {
+fn said_stub(l: Lay, names: [u32]) -> Vec<u8> {
     let s = Asm { out: [], hit: 0 }
-    let bad: Vec<u32> = []
+    let (bad, said): (Vec<u32>, Vec<u32>) = ([], [])
     s.is8(RDI, 0, V_STR)
     let not_text = s.jcc(CC_NE)
     s.load32(RAX, RDI, 8)
@@ -518,7 +518,26 @@ fn said_stub(l: Lay) -> Vec<u8> {
     s.b(0xc3)
     s.land(not_text)
     s.is8(RDI, 0, V_NUM)
-    bad.push(s.jcc(CC_NE))
+    let number = s.jcc(CC_E)
+    bad.push(s.jcc(CC_A))
+    // The texts of names stay where they are.
+    for n in 0..4 {
+        if n == 2 {
+            s.is8(RDI, 0, V_BOOL)
+            s.set(RAX, names[2])
+            bad.push(s.jcc(CC_NE))
+            s.is8(RDI, 8, 0)
+            said.push(s.jcc(CC_E))
+        } else if n < 2 {
+            s.is8(RDI, 0, if n == 0 { V_UNDEF } else { V_NULL })
+            s.set(RAX, names[n])
+            said.push(s.jcc(CC_E))
+        } else { s.set(RAX, names[3]) }
+    }
+    for x in said { s.land(x) }
+    s.b(0xf8)
+    s.b(0xc3)
+    s.land(number)
     s.rm(0xf2, false, 0x0f10, 0, RDI, 8)
     s.rr(0xf2, true, 0x0f2c, RAX, 0)
     s.rr(0, false, 0x0f57, 1, 1)

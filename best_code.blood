@@ -690,11 +690,34 @@ fn Comper.put_step(mut j: Comper, b: Best, mut w: Scribe, n: u32) {
             // cmp al, kind
             j.s.b(0x3c)
             j.s.b(tag_of_type(x.t))
-            j.quit(mut w, CC_NE, x.x)
+            let over: Vec<u32> = []
+            if x.imm != 0 {
+                let good = j.s.jcc(CC_E)
+                let to = b.goal(n, 0)
+                j.s.b(0x3c)
+                j.s.b(V_BOOL)
+                j.quit(mut w, CC_A, x.x)
+                let truth = j.s.jcc(CC_E)
+                j.s.rr(0, false, XORPS, to, to)
+                j.s.b(0x3c)
+                j.s.b(V_NULL)
+                over.push(j.s.jcc(CC_E))
+                j.pooled(0xf2, MOVSD_LOAD, to, 0x7ff8_0000_0000_0000)
+                over.push(j.s.jmp())
+                j.s.land(truth)
+                j.s.rr(0, false, 0x0f12, 0, r)
+                j.s.rr(0x66, false, 0x0f7e, 0, RAX)
+                j.s.imm(false, 4, RAX, 1)
+                j.s.rr(0, false, XORPS, to, to)
+                j.s.rr(0xf2, false, 0x0f2a, to, RAX)
+                over.push(j.s.jmp())
+                j.s.land(good)
+            } else { j.quit(mut w, CC_NE, x.x) }
             if x.t == T_DBL {
                 let to = b.goal(n, 0)
                 if to != r { j.s.rr(0, false, MOVAPS, to, r) }
                 j.s.rr(0x66, false, 0x0f15, to, to)
+                for q in over { j.s.land(q) }
                 j.keep_from(b, n, to)
             } else {
                 j.s.rr(0, false, 0x0f12, 0, r)

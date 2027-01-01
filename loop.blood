@@ -97,103 +97,103 @@ fn exec(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } {
                     vm.regs[a] = .Str(vm.concat(mut p, x, y)?)
                 } else {
                     vm.ip = ip
-                    vm.odd_two(ip, vm.regs[b], vm.regs[c])
+                    vm.odd_math(ip, vm.regs[b], vm.regs[c])
                     vm.regs[a] = add(mut vm, mut p, vm.regs[b], vm.regs[c])?
                 }
             }
             .AddN => {
                 if vm.regs[b] is .Num(x) { vm.regs[a] = .Num(x + p.nums[ic.to_u64()]) } else {
                     vm.ip = ip
-                    vm.odd(ip)
+                    vm.odd_math(ip, vm.regs[b], vm.regs[b])
                     vm.regs[a] = add(mut vm, mut p, vm.regs[b], .Num(p.nums[ic.to_u64()]))?
                 }
             }
             .Sub => {
                 if vm.regs[b] is .Num(x) && vm.regs[c] is .Num(y) { vm.regs[a] = .Num(x - y) } else {
                     vm.ip = ip
-                    vm.odd_two(ip, vm.regs[b], vm.regs[c])
+                    vm.odd_math(ip, vm.regs[b], vm.regs[c])
                     vm.regs[a] = math(mut vm, mut p, .Sub, vm.regs[b], vm.regs[c])?
                 }
             }
             .SubN => {
                 if vm.regs[b] is .Num(x) { vm.regs[a] = .Num(x - p.nums[ic.to_u64()]) } else {
                     vm.ip = ip
-                    vm.odd(ip)
+                    vm.odd_math(ip, vm.regs[b], vm.regs[b])
                     vm.regs[a] = math(mut vm, mut p, .Sub, vm.regs[b], .Num(p.nums[ic.to_u64()]))?
                 }
             }
             .Mul => {
                 if vm.regs[b] is .Num(x) && vm.regs[c] is .Num(y) { vm.regs[a] = .Num(x * y) } else {
                     vm.ip = ip
-                    vm.odd_two(ip, vm.regs[b], vm.regs[c])
+                    vm.odd_math(ip, vm.regs[b], vm.regs[c])
                     vm.regs[a] = math(mut vm, mut p, .Mul, vm.regs[b], vm.regs[c])?
                 }
             }
             .Div => {
                 if vm.regs[b] is .Num(x) && vm.regs[c] is .Num(y) { vm.regs[a] = .Num(x / y) } else {
                     vm.ip = ip
-                    vm.odd_two(ip, vm.regs[b], vm.regs[c])
+                    vm.odd_math(ip, vm.regs[b], vm.regs[c])
                     vm.regs[a] = math(mut vm, mut p, .Div, vm.regs[b], vm.regs[c])?
                 }
             }
             .Mod => {
                 if vm.regs[b] is .Num(x) && vm.regs[c] is .Num(y) { vm.regs[a] = .Num(modulo(x, y)) } else {
                     vm.ip = ip
-                    vm.odd_two(ip, vm.regs[b], vm.regs[c])
+                    vm.odd_math(ip, vm.regs[b], vm.regs[c])
                     vm.regs[a] = math(mut vm, mut p, .Mod, vm.regs[b], vm.regs[c])?
                 }
             }
             .BitAnd => {
                 if vm.regs[b] is .Num(x) && vm.regs[c] is .Num(y) { vm.regs[a] = .Num((to_int32(x) & to_int32(y)).to_f64()) } else {
                     vm.ip = ip
-                    vm.odd_two(ip, vm.regs[b], vm.regs[c])
+                    vm.odd_math(ip, vm.regs[b], vm.regs[c])
                     vm.regs[a] = math(mut vm, mut p, .BitAnd, vm.regs[b], vm.regs[c])?
                 }
             }
             .BitOr => {
                 if vm.regs[b] is .Num(x) && vm.regs[c] is .Num(y) { vm.regs[a] = .Num((to_int32(x) | to_int32(y)).to_f64()) } else {
                     vm.ip = ip
-                    vm.odd_two(ip, vm.regs[b], vm.regs[c])
+                    vm.odd_math(ip, vm.regs[b], vm.regs[c])
                     vm.regs[a] = math(mut vm, mut p, .BitOr, vm.regs[b], vm.regs[c])?
                 }
             }
             .BitXor => {
                 if vm.regs[b] is .Num(x) && vm.regs[c] is .Num(y) { vm.regs[a] = .Num((to_int32(x) ^ to_int32(y)).to_f64()) } else {
                     vm.ip = ip
-                    vm.odd_two(ip, vm.regs[b], vm.regs[c])
+                    vm.odd_math(ip, vm.regs[b], vm.regs[c])
                     vm.regs[a] = math(mut vm, mut p, .BitXor, vm.regs[b], vm.regs[c])?
                 }
             }
             .BitAndN => {
                 if vm.regs[b] is .Num(x) { vm.regs[a] = .Num((to_int32(x) & to_int32(p.nums[ic.to_u64()])).to_f64()) } else {
                     vm.ip = ip
-                    vm.odd(ip)
+                    vm.odd_math(ip, vm.regs[b], vm.regs[b])
                     vm.regs[a] = math(mut vm, mut p, .BitAnd, vm.regs[b], .Num(p.nums[ic.to_u64()]))?
                 }
             }
             .ShrN => {
                 if vm.regs[b] is .Num(x) { vm.regs[a] = .Num((to_int32(x) >> (to_uint32(p.nums[ic.to_u64()]) & 31).to_i32()).to_f64()) } else {
                     vm.ip = ip
-                    vm.odd(ip)
+                    vm.odd_math(ip, vm.regs[b], vm.regs[b])
                     vm.regs[a] = math(mut vm, mut p, .Shr, vm.regs[b], .Num(p.nums[ic.to_u64()]))?
                 }
             }
             .Shl | .Shr | .UShr | .Exp => {
                 vm.ip = ip
-                if !(vm.regs[b] is .Num(_) && vm.regs[c] is .Num(_)) { vm.odd_two(ip, vm.regs[b], vm.regs[c]) }
+                if !(vm.regs[b] is .Num(_) && vm.regs[c] is .Num(_)) { vm.odd_math(ip, vm.regs[b], vm.regs[c]) }
                 vm.regs[a] = math(mut vm, mut p, op, vm.regs[b], vm.regs[c])?
             }
             .Inc => {
                 if vm.regs[b] is .Num(x) { vm.regs[a] = .Num(x + 1.0) } else {
                     vm.ip = ip
-                    vm.odd_two(ip, vm.regs[b], vm.regs[b])
+                    vm.odd_math(ip, vm.regs[b], vm.regs[b])
                     vm.regs[a] = bump(mut vm, mut p, vm.regs[b], true)?
                 }
             }
             .Dec => {
                 if vm.regs[b] is .Num(x) { vm.regs[a] = .Num(x - 1.0) } else {
                     vm.ip = ip
-                    vm.odd_two(ip, vm.regs[b], vm.regs[b])
+                    vm.odd_math(ip, vm.regs[b], vm.regs[b])
                     vm.regs[a] = bump(mut vm, mut p, vm.regs[b], false)?
                 }
             }
@@ -223,7 +223,7 @@ fn exec(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } {
             .Neg => {
                 if vm.regs[b] is .Num(x) { vm.regs[a] = .Num(-x) } else {
                     vm.ip = ip
-                    vm.odd_two(ip, vm.regs[b], vm.regs[b])
+                    vm.odd_math(ip, vm.regs[b], vm.regs[b])
                     vm.regs[a] = negate(mut vm, mut p, vm.regs[b])?
                 }
             }
@@ -936,20 +936,20 @@ fn Vm.do_it(mut vm: Vm, mut p: Prog, i: Ins, ip: u64) -> u64 needs { Host } fail
             vm.set_idx(mut p, vm.regs[a], vm.regs[b], vm.regs[c])?
         }
         .Sub | .Mul | .Div | .BitAnd | .BitOr | .BitXor => {
-            vm.odd_two(ip, vm.regs[b], vm.regs[c])
+            vm.odd_math(ip, vm.regs[b], vm.regs[c])
             vm.regs[a] = math(mut vm, mut p, i.op, vm.regs[b], vm.regs[c])?
         }
         .Neg | .Inc | .Dec => {
-            vm.odd_two(ip, vm.regs[b], vm.regs[b])
+            vm.odd_math(ip, vm.regs[b], vm.regs[b])
             vm.regs[a] = if i.op is .Neg { negate(mut vm, mut p, vm.regs[b])? } else { bump(mut vm, mut p, vm.regs[b], i.op is .Inc)? }
         }
         .Add => {
-            vm.odd_two(ip, vm.regs[b], vm.regs[c])
+            vm.odd_math(ip, vm.regs[b], vm.regs[c])
             if !(vm.regs[b] is .Big(_)) { vm.news(ip) }
             if vm.regs[b] is .Str(x) && vm.regs[c] is .Str(y) { vm.regs[a] = .Str(vm.concat(mut p, x, y)?) } else { vm.regs[a] = add(mut vm, mut p, vm.regs[b], vm.regs[c])? }
         }
         .AddN => {
-            vm.odd(ip)
+            vm.odd_math(ip, vm.regs[b], vm.regs[b])
             vm.regs[a] = add(mut vm, mut p, vm.regs[b], .Num(p.nums[i.c.to_u64()]))?
         }
         .Lt | .Gt | .Le | .Ge => {
@@ -964,7 +964,7 @@ fn Vm.do_it(mut vm: Vm, mut p: Prog, i: Ins, ip: u64) -> u64 needs { Host } fail
         .SEq => vm.regs[a] = .Bool(vm.same(vm.regs[b], vm.regs[c]))
         .SNe => vm.regs[a] = .Bool(!vm.same(vm.regs[b], vm.regs[c]))
         .Shl | .Shr | .UShr | .Exp | .Mod => {
-            vm.odd_two(ip, vm.regs[b], vm.regs[c])
+            vm.odd_math(ip, vm.regs[b], vm.regs[c])
             vm.regs[a] = math(mut vm, mut p, i.op, vm.regs[b], vm.regs[c])?
         }
         .StillIn => {
@@ -1231,8 +1231,10 @@ fn Vm.rare(mut vm: Vm, mut p: Prog, i: Ins, base: u64) -> Next needs { Host } fa
         .Plus => {
             if !(vm.regs[b] is .Num(_)) {
                 let at = vm.ip
-                vm.odd(at)
-                vm.news(at)
+                if vm.ic[at].shape is NONE | IC_PLAIN && vm.regs[b] is .Bool(_) | .Undef | .Null { vm.odd_math(at, vm.regs[b], vm.regs[b]) } else {
+                    vm.odd(at)
+                    vm.news(at)
+                }
             }
             vm.regs[a] = .Num(vm.to_num(mut p, vm.regs[b])?)
         }

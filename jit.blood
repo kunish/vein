@@ -1077,7 +1077,8 @@ fn Vm.jit_stubs(mut vm: Vm) needs { Host } {
     vm.settle_stub(KEPT, CUT, kept_stub(l))
     vm.settle_stub(CUT, ORDER, cut_stub(l))
     vm.settle_stub(ORDER, SAID, order_stub(l))
-    vm.settle_stub(SAID, CASE, said_stub(l))
+    let names = [vm.h.atom_str(A_UNDEFINED), vm.h.atom_str(A_NULL), vm.h.atom_str(A_FALSE), vm.h.atom_str(A_TRUE)]
+    vm.settle_stub(SAID, CASE, said_stub(l, names))
     vm.settle_stub(CASE, FIND, case_stub(l))
     vm.settle_stub(FIND, VIEW_BYTES, find_stub(l))
     vm.h.ready = []
@@ -3379,6 +3380,13 @@ fn Vm.odd_two(mut vm: Vm, ip: u64, x: Value, y: Value) {
         if was == NONE { vm.ic[ip].shape = IC_BIG }
         if was != IC_MIXED { vm.news(ip) }
     } else { vm.odd(ip) }
+}
+
+/// The same for what makes a number of `x` and `y`: of truth values, `undefined` and `null`, too, machine code can make one.
+fn Vm.odd_math(mut vm: Vm, ip: u64, x: Value, y: Value) {
+    if !(x is .Num(_) | .Bool(_) | .Undef | .Null) || !(y is .Num(_) | .Bool(_) | .Undef | .Null) || x is .Num(_) && y is .Num(_) || !(vm.ic[ip].shape is NONE | IC_PLAIN) { return vm.odd_two(ip, x, y) }
+    vm.ic[ip].shape = IC_PLAIN
+    vm.news(ip)
 }
 
 /// Counts how often the interpreter had to do an instruction that machine code could do had it known what is known now. After some

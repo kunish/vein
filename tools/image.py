@@ -39,8 +39,9 @@ def make():
     while at < len(d): off, n = struct.unpack_from("<QQ", d, at); pieces[off] = d[at + 16:at + 16 + n]; at += 16 + n
     return base, top, pieces, stack >> 32, stack
 plain = lambda v: (v >> 17 | v << 47) & (1 << 64) - 1
-one = make(); two = make()
-while two[0] == one[0]: two = make()
+began = int(time.time()); one = make(); two = make()
+# With the same upper half in both, a whole address could not be told from what has only the lower half of one.
+while two[0] >> 32 == one[0] >> 32: two = make()
 keys = (keys[0], keys[-1]); hidden = lambda p, q: None not in keys and all(1 << 32 < plain(v) ^ k < 1 << 47 for v, k in zip((p, q), keys))
 assert one[1] == two[1] and [(k, len(v)) for k, v in one[2].items()] == [(k, len(v)) for k, v in two[2].items()], "two runs were not alike"
 places, body, left, lows, shift, guards, halves, askew = [], [], [], [], two[0] - one[0], 0, 0, set()
@@ -50,6 +51,8 @@ for off, x in one[2].items():
         a, c = struct.unpack(f"<{len(x) // 8}Q", x), struct.unpack(f"<{len(y) // 8}Q", y)
         for i, (p, q) in enumerate(zip(a, c)):
             if p == q: continue
+            # The time in seconds, where one of the two ran into the next.
+            if all(began <= v <= time.time() + 1 for v in (p, q)): struct.pack_into("<Q", x, 8 * i, 0); continue
             # The addresses of the C library's functions stand at the beginning and are written anew at every start.
             if off == 0 and i < 4: struct.pack_into("<Q", x, 8 * i, 0); continue
             # A small field and, behind it, half of some address, be it of a library: the field is the same in both runs, and stays. A whole address would differ there.
