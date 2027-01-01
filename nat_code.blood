@@ -248,9 +248,12 @@ fn n_X_drain(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { T
         let done = try vm.drain(mut p)
         vm.use_queue(was)
         done?
+        if vm.exit is .Some(_) { fail vm.throw(.Undef) }
         return .Undef
     }
     vm.drain(mut p)?
+    // A job that wants it all to end is heard by whoever asked for the jobs to be done, or that one would go on waiting for other things.
+    if vm.exit is .Some(_) { fail vm.throw(.Undef) }
     .Undef
 }
 
