@@ -319,7 +319,8 @@ fn Vm.json_hex(mut vm: Vm, mut p: Prog, mut r: Reader) -> u32 needs { Host } fai
 }
 
 /// `lead` is the key to write before the next value, once it is known to be one; `more` whether a comma goes first.
-struct Writer {
+/// One that came to its end with nothing out of the ordinary is kept for the next time, with its plans.
+pub struct Writer {
     out: std.bytes.Bytes
     gap: str
     only: Option<Vec<u32>>
@@ -427,7 +428,7 @@ fn Vm.json_plan(mut vm: Vm, mut w: Writer, o: u32) -> u32 {
     let (shape, named) = (vm.h.objs[o.to_u64()].shape, vm.h.objs[o.to_u64()].kind is .Plain)
     if w.since != vm.h.collections {
         // Layouts may be gone, and their numbers others.
-        w.by = Vec.filled(PLANS, NONE)
+        for k in 0..PLANS { w.by[k] = NONE }
         w.since = vm.h.collections
     }
     let k = shape.to_u64() % PLANS
@@ -468,7 +469,12 @@ fn Vm.json_lead(mut vm: Vm, mut w: Writer, nl: str) {
 }
 
 fn n_JSON_stringify(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
-    let w = Writer { out: std.bytes.Bytes.new(), gap: "", only: .None, f: .Undef, stack: [], lead: NONE, more: false, ready: (NONE, 0), plans: [], by: Vec.filled(PLANS, NONE), since: vm.h.collections }
+    let w = std.mem.replace(mut vm.writer, .None) ?? Writer { out: std.bytes.Bytes.with_capacity(256), gap: "", only: .None, f: .Undef, stack: [], lead: NONE, more: false, ready: (NONE, 0), plans: [], by: Vec.filled(PLANS, NONE), since: vm.h.collections }
+    if w.since != vm.h.collections || w.plans.len() > 200 {
+        w.plans.clear()
+        for k in 0..PLANS { w.by[k] = NONE }
+        w.since = vm.h.collections
+    }
     let r = vm.arg(a, 1)
     if vm.callable(r) { w.f = r } else if r is .Obj(o) && is_array(vm, r) {
         let keys: Vec<u32> = []
@@ -497,6 +503,16 @@ fn n_JSON_stringify(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fa
     let ok = try vm.json_write(mut p, mut w, holder, A_EMPTY, vm.arg(a, 0), if w.gap == "" { "" } else { "\n" })
     vm.pins.truncate(mark)
     if !ok? { return .Undef }
+    if w.out.len() < 4000 {
+        let bytes = w.out.view_of()
+        let narrow = std.bytes.is_ascii(bytes)
+        let text = std.text.from_utf8_lossy(bytes)
+        if r is .Undef && g is .Undef {
+            w.out.clear()
+            vm.writer = .Some(move w)
+        }
+        return .Str(if narrow { vm.h.ascii(move text) } else { vm.h.wide(true_units(text)) })
+    }
     let out = std.bytes.Bytes.new()
     std.mem.swap(mut out, mut w.out)
     let narrow = std.bytes.is_ascii(out.view_of())

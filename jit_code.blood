@@ -5564,6 +5564,10 @@ fn Comper.call_native(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
         j.said(b + 1)
         return j.set_as(a, V_STR, RAX)
     }
+    if c >= 1 && what is .String {
+        j.said(b + 2)
+        return j.set_as(a, V_STR, RAX)
+    }
     if c >= 1 && what is .Number_isInteger { return j.is_int(a, b + 2, false) }
     if c >= 1 && what is .Number_isSafeInteger { return j.is_int(a, b + 2, true) }
     if c >= 1 && what is .Number_isFinite | .G_isFinite {

@@ -693,7 +693,12 @@ fn n_X_matches(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails {
     let split = how == 4
     if split {
         how = 3
-        if flags & R_Y != 0 || !vm.plain_split(mut p, .Obj(o))? { return .Undef }
+        if flags & R_Y != 0 { return .Undef }
+        let shape = vm.h.objs[o.to_u64()].shape
+        if vm.regex_parts != (shape, vm.h.epoch) {
+            if !vm.plain_split(mut p, .Obj(o))? { return .Undef }
+            if vm.regex_known(o) && vm.h.proto(o) == vm.protos[P_REGEXP] && vm.h.find(o, A_CONSTRUCTOR) == NONE { vm.regex_parts = (shape, vm.h.epoch) }
+        }
         if vm.arg(a, 3) is .Num(m) && m == 0.0 { return vm.array([]) }
         if vm.h.str_len(s) == 0 {
             let some = vm.find_match(r, s, 0)
