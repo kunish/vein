@@ -88,6 +88,8 @@ N.alive = () => {
 };
 const events = new Uint8Array(12 * 256), ev = new DataView(events.buffer);
 N.poll = (wait) => {
+  // Nobody to hear from, and no time to wait.
+  if (!wait && watched.size === 0) { N.updateNow(); return 0 }
   let n;
   const t = wait ? clock() : 0;
   if (N.worker && wait) %%poke(N.worker.at + 80, 8, t);
@@ -157,7 +159,7 @@ N.turn = (block) => {
   if (closing.length) { l = closing; closing = []; runAll(l) }
   N.afterCollecting();
   // Once a round, here: one that has just been told and set again waits until the round after has had its turn.
-  N.updateNow(); runTimers();
+  if (timerAt >= 0 || due.length) { N.updateNow(); runTimers() }
 };
 const beforeExit = () => { N.emitDestroyed(); const over = traced('BeforeExit'); N.inside(0, 0, N.process, () => N.process.emit('beforeExit', N.exitCode())); over?.() };
 N.exitCode = () => { const f = N.process[N.privateSymbols.exit_info_private_symbol]; return f[2] ? f[1] : 0 };

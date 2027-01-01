@@ -61,6 +61,8 @@ enum N {
     Phi
     // What register a holds in memory, which has to be of the wanted kind.
     Home
+    /// The function that runs, as the frame has it.
+    Me
     // Whole numbers: with a look whether it still fits, or cut to 32 bits.
     AddI
     SubI
@@ -439,6 +441,8 @@ fn Comper.lives(j: Comper, p: Prog, fun: u32) -> Lives {
             if m & W_A != 0 && !(i.op is .IterNext && bits[(i.c - j.start).to_u64() * words + i.a.to_u64() / 64] >> (i.a & 63) & 1 != 0) { now[i.a.to_u64() / 64] &= ~(1u64 << (i.a & 63)) }
             if m & W_PAIR != 0 { now[(i.a + 1).to_u64() / 64] &= ~(1u64 << (i.a + 1 & 63)) }
             if m & R_PAIR != 0 { put_bit(mut now, i.a + 1) }
+            // The list of names, too: what layout they are of.
+            if i.op is .StillIn { put_bit(mut now, i.b - 2) }
             if m & R_A != 0 { put_bit(mut now, i.a) }
             if m & R_B != 0 { put_bit(mut now, i.b) }
             if m & R_C != 0 { put_bit(mut now, i.c) }
@@ -523,7 +527,7 @@ fn Best.able(b: Best, j: Comper, p: Prog, k: u32) -> bool {
         .NewCell | .FreshCell => true
         .Closure => {
             if j.looks[x].shape == NONE || !j.many[x] || p.funs[i.b.to_u64()].flags & (FN_ASYNC | FN_GEN) != 0 || p.funs[i.b.to_u64()].ups.len() > 24 { return false }
-            let known = j.ctx[x] != 0 && j.within[j.ctx[x].to_u64()].me == NONE
+            let known = j.ctx[x] == 0 || j.within[j.ctx[x].to_u64()].me == NONE
             for u in p.funs[i.b.to_u64()].ups { if u & UP_LOCAL == 0 && !known { if !b.is_around(j.knows(j.start + k, u & UP_PLACE)) { return false } } }
             true
         }
@@ -534,6 +538,12 @@ fn Best.able(b: Best, j: Comper, p: Prog, k: u32) -> bool {
         .CallArr => j.begins[x] != NONE
         .New => j.begins[x] != NONE && j.within[j.begins[x].to_u64()].made && j.looks[x].shape != NONE && j.looks[x].grown != NONE
         .GetGlobal => j.looks[x].to != NONE
+        .Keys => j.looks[x].shape != NONE
+        // Whether a name is still there is known if the names were listed in here.
+        .StillIn => {
+            let m = j.keys_of(k)
+            m != NONE && m >= b.lo && j.looks[m.to_u64()].shape != NONE
+        }
         .IterInit => i.c == 4 || i.c == 0 && j.looks[x].shape != NONE
         // What it gets is there only where it goes on, and that may be reached in no other way.
         .IterNext => note == IC_LIST && k < b.hi && !j.label[x + 1] && !j.lives.has(i.c - j.start, i.a)
@@ -545,7 +555,7 @@ fn Best.able(b: Best, j: Comper, p: Prog, k: u32) -> bool {
             let w = j.begins[x]
             if w != NONE { !j.within[w.to_u64()].made } else { j.nats[x].0 != NONE && i.c >= j.further(k) && known_nat(j.nat_at(k), i.c - j.further(k)) }
         }
-        .GetUp | .SetUp | .InitUp if j.ctx[x] != 0 && j.within[j.ctx[x].to_u64()].me == NONE => true
+        .GetUp | .SetUp | .InitUp if j.ctx[x] == 0 || j.within[j.ctx[x].to_u64()].me == NONE => true
         .GetUp => {
             let u = j.knows(j.start + k, i.b)
             u.v is .Obj(_) | .Num(_) || u.cell != NONE
@@ -572,6 +582,16 @@ fn Best.of_new(b: Best, j: Comper, k: u32) -> bool {
         if i.a == r && i.op is .Object | .Make | .Array { return true }
     }
     false
+}
+
+/// Where the names were listed that a loop asks for whether they are still there.
+fn Comper.keys_of(j: Comper, k: u32) -> u32 {
+    let m = k
+    while m != 0 {
+        m -= 1
+        if j.code[m.to_u64()].op is .Keys && j.code[m.to_u64()].a + 2 == j.code[k.to_u64()].b { return m }
+    }
+    NONE
 }
 
 /// The `Make` whose object an instruction gives a property it was already made for, or NONE.
@@ -900,6 +920,7 @@ fn Best.name(mut b: Best, j: Comper, p: Prog, l: Lives) {
             if m & R_B != 0 { b.reg(i.b) }
             if m & R_C != 0 { b.reg(i.c) }
             if m & (W_PAIR | R_PAIR) != 0 { b.reg(i.a + 1) }
+            if i.op is .StillIn { b.reg(i.b - 2) }
             if m & R_ITER != 0 {
                 b.reg(i.b)
                 b.reg(i.b + 1)
@@ -961,6 +982,7 @@ fn Best.name(mut b: Best, j: Comper, p: Prog, l: Lives) {
             if m & R_A != 0 { b.ua[at] = cur[b.rid[i.a.to_u64()].to_u64()] }
             if m & R_B != 0 { b.ub[at] = cur[b.rid[i.b.to_u64()].to_u64()] }
             if m & R_C != 0 { b.uc[at] = cur[b.rid[i.c.to_u64()].to_u64()] }
+            if i.op is .StillIn { b.uc[at] = cur[b.rid[(i.b - 2).to_u64()].to_u64()] }
             if m & R_CALL != 0 {
                 b.ub[at] = cur[b.rid[i.b.to_u64()].to_u64()]
                 let f = j.further(k)
@@ -1074,7 +1096,7 @@ fn Best.wants(mut b: Best, j: Comper) {
                 .Def => [(b.ua[at], W_OBJ)]
                 .Get => [(b.ub[at], if j.looks[k.to_u64()].shape == IC_STRING { W_STR } else { W_OBJ })]
                 .Set | .JNotLike | .JNotObj | .IterRes => [(b.ua[at], W_OBJ)]
-                .IterInit => [(b.ub[at], W_OBJ)]
+                .IterInit | .Keys | .StillIn => [(b.ub[at], W_OBJ)]
                 .IterNext => [(b.ub[at], W_OBJ), (b.uc[at], W_NUM | W_PLACE)]
                 .IterClose => [(b.ub[at], W_NUM | W_PLACE)]
                 .GetIdx => [(b.ub[at], if j.notes[k.to_u64()] == IC_LETTER { W_STR } else { W_OBJ }), (b.uc[at], W_NUM | W_PLACE)]
@@ -1149,7 +1171,7 @@ fn Best.made(b: Best, j: Comper, p: Prog, v: u32) -> u32 {
         .Int => if i.b < 0x8000_0000 { T_INT } else { T_DBL }
         .Num => if small(p.nums[i.b.to_u64()]) { T_INT } else { T_DBL }
         .Str => T_STR
-        .Make | .Object | .Array | .Closure | .Rest | .PushAll => T_OBJ
+        .Make | .Object | .Array | .Closure | .Rest | .PushAll | .Keys => T_OBJ
         .NewCell | .FreshCell => T_CELL
         .New => if v == b.def[at] { T_OBJ } else { T_UNDEF }
         .Inc | .Dec => if s == 0 { 0 } else if s == T_INT && !less { T_INT } else { T_DBL }

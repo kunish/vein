@@ -2297,6 +2297,12 @@ fn Vm.look_again(mut vm: Vm, key: u32, k: Cache) -> Cache {
 /// What machine code can take for granted about where an instruction finds a property, unless a comparison fails.
 fn Vm.look_at(mut vm: Vm, op: Op, k: Cache, plain: bool, ip: u32) -> Found {
     let none = Found { shape: NONE, to: NONE, slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false }
+    if op is .Keys {
+        if plain || k.shape == NONE || k.slot == NONE || k.epoch != vm.h.epoch || vm.kept_since != vm.h.epoch || vm.home != 0.0 { return none }
+        vm.h.pinned.push(k.shape)
+        vm.keep_number(k.slot)
+        return Found { shape: k.shape, to: NONE, slot: k.slot, holder: NONE, family: 0, grown: 0, sure: false, asked: false }
+    }
     if op is .Get && k.shape == IC_STRING && !plain && vm.home == 0.0 && k.epoch == vm.h.epoch && k.holder < 0x1ff_ffff { return Found { shape: k.shape, to: NONE, slot: k.slot, holder: k.holder, family: 0, grown: 0, sure: false, asked: false } }
     if op is .GetLen && !plain && k.shape != NONE && k.shape >= IC_GETTER && k.epoch == vm.h.epoch && k.holder < OF_ITS_OWN {
         // Of typed arrays, where it is a getter, while that is the one it always was.
@@ -2671,7 +2677,7 @@ fn Vm.unfold_arms(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut pla
 const THE_GLOBAL: u32 = 1
 
 /// Instruction `ip` always found a getter in what its object inherits from, or in always the same object: writes down the call of that, for objects of this layout. False
-/// if it did nothing.
+/// if it did nothing. The same for setters.
 fn Vm.unfold_getter(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut hops: Vec<(u64, u32)>) -> bool {
     let k = vm.ic[ip.to_u64() + 1]
     if k.shape < IC_GETTER || k.shape >= IC_GETTER * 2 || k.epoch != vm.h.epoch || k.holder == NONE || vm.home != 0.0 { return false }
@@ -2684,13 +2690,14 @@ fn Vm.unfold_getter(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut h
     }
     // Whoever puts another one there makes a new pair, and that is a change everybody hears of.
     let pair = vm.h.slot(k.holder.to_u64(), k.slot.to_u64())
-    let one = if pair is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Accessor && vm.h.slot(q.to_u64(), 0) is .Obj(g) && vm.plain_fun(g) { g } else { return false }
+    let sets = p.code[ip.to_u64()].op is .Set | .SetPriv
+    let one = if pair is .Obj(q) && vm.h.objs[q.to_u64()].kind is .Accessor && vm.h.slot(q.to_u64(), if sets { 1 } else { 0 }) is .Obj(g) && vm.plain_fun(g) { g } else { return false }
     // Typed arrays have a way of their own.
     if vm.h.objs[one.to_u64()].high > MARK_PART || p.funs[vm.h.objs[one.to_u64()].a.to_u64()].flags & FN_CLASS != 0 { return false }
     let (i, r) = (p.code[ip.to_u64()], p.funs[fun].regs)
     let global = i.op is .GetGlobal
     if !global { i = usual(i) }
-    let whose = if global { r + 1 } else { i.b } + off
+    let whose = if global { r + 1 } else if sets { i.a } else { i.b } + off
     let begin = u.code.len()
     if only != NONE {
         vm.keep_number(only)
@@ -2704,10 +2711,12 @@ fn Vm.unfold_getter(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32, ip: u32, mut h
     vm.keep_number(one)
     u.add(Ins { op: .Fixed, a: r + off, b: one, c: 0 }, ip, w)
     if !global { u.add(Ins { op: .Mov, a: r + off + 1, b: whose, c: 0 }, ip, w) }
-    let call = Ins { op: .Call, a: i.a, b: r, c: 0 }
+    if sets { u.add(Ins { op: .Mov, a: r + off + 2, b: i.c + off, c: 0 }, ip, w) }
+    // Nobody wants what a setter gives.
+    let call = if sets { Ins { op: .Call, a: r, b: r, c: 1 } } else { Ins { op: .Call, a: i.a, b: r, c: 0 } }
     let here = u.code.len()
     u.add(moved(call, off) ?? call, ip, w)
-    u.regs = std.num.max(u.regs, off + r + 3)
+    u.regs = std.num.max(u.regs, off + r + 4)
     vm.unfold_call(p, mut u, w, call, ip, here, one)
     let away = u.code.len()
     u.add(Ins { op: .Jmp, a: 0, b: 0, c: NONE }, ip + 1, w)
@@ -2867,6 +2876,7 @@ fn Vm.unfold(mut vm: Vm, p: Prog, mut u: Unfolded, w: u32) {
             continue
         }
         if u.inner && i.op is .GetGlobal && vm.unfold_getter(p, mut u, w, ip, mut hops) { continue }
+        if u.inner && i.op is .Set | .SetPriv && vm.unfold_getter(p, mut u, w, ip, mut hops) { continue }
         if u.inner && i.op is .Get | .GetPriv {
             if vm.unfold_getter(p, mut u, w, ip, mut hops) { continue }
             let was = place.len()

@@ -10,7 +10,7 @@ const A_CELL: u64 = 0x1_0000_0000
 
 /// Whether a step only makes a value out of others, so that it can be done earlier and once only.
 fn plain_step(op: N) -> bool {
-    op is .HalfW | .AddW | .SubW | .MulW | .AndW | .OrW | .XorW | .ShlW | .ShrW | .UshrW | .AddF | .SubF | .MulF | .DivF | .NegF | .SqrtF | .AbsF | .MinF | .MaxF | .MinW | .MaxW | .IToF | .UToF | .Box | .ObjP | .MidP | .TextP | .Test | .CharStr
+    op is .HalfW | .AddW | .SubW | .MulW | .AndW | .OrW | .XorW | .ShlW | .ShrW | .UshrW | .AddF | .SubF | .MulF | .DivF | .NegF | .SqrtF | .AbsF | .MinF | .MaxF | .MinW | .MaxW | .IToF | .UToF | .Box | .ObjP | .MidP | .TextP | .Test | .CharStr | .Me
 }
 
 /// The same, but it can find that it can not.
@@ -374,9 +374,30 @@ fn Best.step_back(mut b: Best, j: Comper, k: u32) { b.cur[b.rid[(j.code[k.to_u64
 
 /// Why it leaves for an instruction, see ODD_.
 fn Best.why_out(b: Best, j: Comper, k: u32) -> u32 {
-    if !b.within(k) { return 0 }
-    let learns = j.code[k.to_u64()].op is .Get | .Set | .Def | .GetIdx | .SetIdx | .Call | .CallArr | .CopyProps | .New | .GetGlobal | .Make | .IterInit | .IterNext
+    if !b.within(k) || !b.flat && !b.comes_back(j, k) { return 0 }
+    let learns = j.code[k.to_u64()].op is .Get | .Set | .Def | .GetIdx | .SetIdx | .Call | .CallArr | .CopyProps | .New | .GetGlobal | .Make | .IterInit | .IterNext | .Keys
     if learns && j.notes[k.to_u64()] == NONE && j.flaws[k.to_u64()] >> 7 == 0 { ODD_NEW } else if b.flat { 0 } else { ODD_GONE }
+}
+
+/// Whether the program may still go round from an instruction on, or that is already what is done last, as before a `break`.
+fn Best.comes_back(b: Best, j: Comper, k: u32) -> bool {
+    let seen: Vec<bool> = Vec.filled((b.hi - b.lo + 1).to_u64(), false)
+    let todo: Vec<u32> = [k]
+    let n = 0u64
+    while n < todo.len() {
+        let m = todo[n]
+        n += 1
+        while b.within(m) && !seen[(m - b.lo).to_u64()] {
+            if m == b.head { return true }
+            seen[(m - b.lo).to_u64()] = true
+            let i = j.code[m.to_u64()]
+            if i.op is .Ret | .RetUndef | .Throw { break }
+            if jumps(i.op) && i.c >= j.start { todo.push(i.c - j.start) }
+            if i.op is .Jmp { break }
+            m += 1
+        }
+    }
+    false
 }
 
 /// Whether an instruction belongs to the loop, and only was not taken in: whoever leaves there comes back at once.
@@ -1075,6 +1096,25 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             b.cur[b.rid[(i.a + 1).to_u64()].to_u64()] = v
             return
         }
+        .Keys => {
+            // Those of one layout have one list, for as long as nothing changes about what they inherit from.
+            let o = b.obj(ub)
+            let _ = b.like(o, j.looks[k.to_u64()])
+            if b.newly(b.val_of(ub)) == NONE { let _ = b.step(.KindIs, o, NONE, NONE, K_PLAIN.to_u64(), 0, NONE) }
+            let _ = b.step(.Same, NONE, NONE, NONE, 0, 0, NONE)
+            made = b.fixed(.KObj, j.looks[k.to_u64()].slot.to_u64(), T_OBJ)
+        }
+        .StillIn => {
+            let f = j.looks[j.keys_of(k).to_u64()]
+            let q = b.is(b.val_of(uc))
+            if !(q.op is .KObj) || q.imm != f.slot.to_u64() {
+                let _ = b.stop()
+                return
+            }
+            let _ = b.like(b.obj(ub), f)
+            b.ask_for(Quest { kind: Q_SURE, a: NONE, b: NONE, cc: CC_NE })
+            return
+        }
         .IterClose => {
             // Lists have nothing to close.
             if !(b.is(b.val_of(ub)).t is T_INT | T_DBL) { let _ = b.need(b.val_of(ub), T_DBL) }
@@ -1197,7 +1237,7 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
                     if b.is(y).t == T_ANY && b.celled(j, (ups[u] & UP_PLACE) + j.within[j.ctx[k.to_u64()].to_u64()].off) { y = b.need(y, T_CELL) }
                 } else if vals[u] != NONE { y = b.up_of(j, p, k, b.val_of(vals[u]), ups[u] & UP_PLACE) } else {
                     let r = j.knows(j.start + k, ups[u] & UP_PLACE)
-                    y = if r.cell != NONE { b.fixed(.KObj, r.cell.to_u64() | A_CELL, T_CELL) } else if r.v is .Obj(o) { b.fixed(.KObj, o.to_u64(), T_OBJ) } else if r.v is .Num(x) { if small(x) { b.k_int(x.to_i64()) } else { b.k_num(x) } } else { b.stop() }
+                    y = if !b.is_around(r) { b.up_of(j, p, k, b.step(.Me, NONE, NONE, NONE, 0, T_OBJ, NONE), ups[u] & UP_PLACE) } else if r.cell != NONE { b.fixed(.KObj, r.cell.to_u64() | A_CELL, T_CELL) } else if r.v is .Obj(o) { b.fixed(.KObj, o.to_u64(), T_OBJ) } else if r.v is .Num(x) { if small(x) { b.k_int(x.to_i64()) } else { b.k_num(x) } } else { b.stop() }
                 }
                 list.push(y)
             }
@@ -1260,8 +1300,9 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             b.finds(Key { op: .LoadSl, a: s, b: g, c: NONE, imm: d.to_u64(), t: 0, time: b.parts[part.to_u64()] }, y)
         }
         .Fixed => made = b.fixed(.KObj, i.b.to_u64(), T_OBJ)
-        .GetUp if b.by_reg(j, k) != NONE => {
-            let y = b.up_of(j, p, k, b.val_of(uc), i.b)
+        .GetUp if b.by_reg(j, k) != NONE || !b.is_around(j.knows(j.start + k, i.b)) => {
+            let q = if b.by_reg(j, k) != NONE { b.val_of(uc) } else { b.step(.Me, NONE, NONE, NONE, 0, T_OBJ, NONE) }
+            let y = b.up_of(j, p, k, q, i.b)
             made = if b.is(y).t == T_CELL { b.in_cell(b.cell_step(y), b.cell_number(y), t) } else { b.given(y, t) }
         }
         .GetUp => {
@@ -1281,8 +1322,11 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             let (c, cell) = (NONE, 0u64)
             // A variable that has got its value never loses it again.
             let sure = i.op is .InitUp | .InitCell
-            if i.op is .SetCell | .InitCell || b.by_reg(j, k) != NONE {
-                let q = if i.op is .SetCell | .InitCell { b.val_of(ua) } else { b.up_of(j, p, k, b.val_of(uc), i.a) }
+            if i.op is .SetCell | .InitCell || b.by_reg(j, k) != NONE || j.knows(j.start + k, i.a).cell == NONE {
+                let q = if i.op is .SetCell | .InitCell { b.val_of(ua) } else {
+                    let f = if b.by_reg(j, k) != NONE { b.val_of(uc) } else { b.step(.Me, NONE, NONE, NONE, 0, T_OBJ, NONE) }
+                    b.up_of(j, p, k, f, i.a)
+                }
                 q = b.need(q, T_CELL)
                 c = b.cell_step(q)
                 cell = b.cell_number(q)

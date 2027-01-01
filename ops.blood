@@ -377,6 +377,12 @@ fn Vm.set_op(mut vm: Vm, mut p: Prog, v: Value, key: u32, x: Value) -> bool need
         return false
     }
     let i = o.to_u64()
+    let k = vm.ic[vm.ip]
+    if k.shape == vm.h.objs[i].shape | IC_GETTER && k.epoch == vm.h.epoch {
+        // A setter, found here before.
+        let from = if k.holder >= OF_ITS_OWN { o } else { k.holder }
+        if vm.h.slot(from.to_u64(), k.slot.to_u64()) is .Obj(q) { return vm.enter_with(mut p, vm.h.slot(q.to_u64(), 1), v, .Some(x), 0, .Drop)? }
+    }
     if vm.poly.len() != 0 { vm.vary(vm.h.objs[i].shape) }
     if vm.cacheable(o) && vm.h.atoms.index[key.to_u64()] == NO_INDEX && key != A_LENGTH {
         if vm.h.objs[i].kind is .Func | .Native { vm.ripen(mut p, o) }
@@ -385,6 +391,7 @@ fn Vm.set_op(mut vm: Vm, mut p: Prog, v: Value, key: u32, x: Value) -> bool need
         if at != NONE {
             let flags = (at >> 24).to_u8()
             if flags & P_ACCESSOR != 0 && vm.h.slot(i, (at & 0xffffff).to_u64()) is .Obj(q) && !(vm.h.slot(q.to_u64(), 1) is .Undef) {
+                vm.learn_setter(o, o, at & 0xffffff)
                 return vm.enter_with(mut p, vm.h.slot(q.to_u64(), 1), v, .Some(x), 0, .Drop)?
             }
             if flags & P_WRITE != 0 && flags & P_ACCESSOR == 0 {
@@ -400,7 +407,7 @@ fn Vm.set_op(mut vm: Vm, mut p: Prog, v: Value, key: u32, x: Value) -> bool need
                 return false
             }
         } else if !vm.has_proxy(o) {
-            let (_, own) = vm.lookup(mut p, v, key)?
+            let (up, own) = vm.lookup(mut p, v, key)?
             // What it inherits and may write over is as good as nothing.
             let free = match own {
                 .None => true
@@ -413,11 +420,28 @@ fn Vm.set_op(mut vm: Vm, mut p: Prog, v: Value, key: u32, x: Value) -> bool need
                 if !vm.h.shapes[now.to_u64()].dict { vm.learn(key | POLY_SET, Cache { shape: was, slot: vm.h.shapes[now.to_u64()].family, holder: now, epoch: vm.h.epoch }) }
                 return false
             }
-            if own is .Pair(q, _) && !(vm.h.slot(q.to_u64(), 1) is .Undef) { return vm.enter_with(mut p, vm.h.slot(q.to_u64(), 1), v, .Some(x), 0, .Drop)? }
+            if own is .Pair(q, _) && !(vm.h.slot(q.to_u64(), 1) is .Undef) {
+                if up != NONE && vm.cacheable(up) {
+                    let slot = vm.h.find(up, key)
+                    if slot != NONE { vm.learn_setter(o, up, slot & 0xffffff) }
+                }
+                return vm.enter_with(mut p, vm.h.slot(q.to_u64(), 1), v, .Some(x), 0, .Drop)?
+            }
         }
     }
     vm.set(mut p, v, key, x)?
     false
+}
+
+/// The running instruction found a setter in `at` for an object that inherits from it, or is it: noted in the same way as a getter.
+fn Vm.learn_setter(mut vm: Vm, o: u32, at: u32, slot: u32) {
+    let s = vm.h.objs[o.to_u64()].shape
+    let dict = vm.h.shapes[s.to_u64()].dict
+    if o != at && dict { return }
+    if dict { vm.h.shapes[s.to_u64()].seen = true }
+    let was = vm.ic[vm.ip]
+    let one = if was.shape == NONE || was.shape == s | IC_GETTER && was.holder == OF_ITS_OWN | o { OF_ITS_OWN | o } else { NONE }
+    vm.ic[vm.ip] = Cache { shape: s | IC_GETTER, slot, holder: if o == at { one } else { at }, epoch: vm.h.epoch }
 }
 
 fn Vm.has_proxy(vm: Vm, o: u32) -> bool {

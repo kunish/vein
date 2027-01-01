@@ -796,6 +796,11 @@ fn Comper.put_step(mut j: Comper, b: Best, mut w: Scribe, n: u32) {
             j.s.is8(r, l.tkind, 0)
             j.quit(mut w, CC_NE, x.x)
         }
+        .Me => {
+            let to = b.goal(n, RAX)
+            j.s.load32(to, RBP, j.l.fme)
+            j.keep_from(b, n, to)
+        }
         .ObjP => {
             let r = j.whole_of(b, x.a, RAX)
             let to = b.goal(n, RAX)
