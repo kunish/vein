@@ -14,3 +14,5 @@ const sp = (s: string, l?: any) => s.split(/,\s*|(;)/, l); let m = 0; for (let i
 class R2 extends RegExp { } const r: any = new R2(','); log('a,b'.split(r)); const own: any = /,/; own.constructor = R2; log('a,b'.split(own), sp('a,b'))
 const was = Object.getOwnPropertyDescriptor(RegExp, Symbol.species)!; let asked = 0; Object.defineProperty(RegExp, Symbol.species, { get() { asked++; return RegExp }, configurable: true }); sp('a,b'); sp('a,b'); log(asked); Object.defineProperty(RegExp, Symbol.species, was); log(sp('a,b'), asked)
 RegExp.prototype.exec = function () { asked += 100; return null }; log(sp('a,b'), asked > 2)
+// The same layout with and without a gap, one right after the other.
+for (let i = 0; i < 3; i++) { const o = { a: 1, b: [{ a: 2, b: 3 }] }; log(J(o), J(o, null, 1), J(o), J(o, ['a']), J(o, null, '')) }

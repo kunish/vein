@@ -469,7 +469,9 @@ fn Vm.json_lead(mut vm: Vm, mut w: Writer, nl: str) {
 }
 
 fn n_JSON_stringify(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
-    let w = std.mem.replace(mut vm.writer, .None) ?? Writer { out: std.bytes.Bytes.with_capacity(256), gap: "", only: .None, f: .Undef, stack: [], lead: NONE, more: false, ready: (NONE, 0), plans: [], by: Vec.filled(PLANS, NONE), since: vm.h.collections }
+    // The texts in its plans are those without a gap.
+    let kept: Option<Writer> = if vm.arg(a, 1) is .Undef && vm.arg(a, 2) is .Undef { std.mem.replace(mut vm.writer, .None) } else { .None }
+    let w = move kept ?? Writer { out: std.bytes.Bytes.with_capacity(256), gap: "", only: .None, f: .Undef, stack: [], lead: NONE, more: false, ready: (NONE, 0), plans: [], by: Vec.filled(PLANS, NONE), since: vm.h.collections }
     if w.since != vm.h.collections || w.plans.len() > 200 {
         w.plans.clear()
         for k in 0..PLANS { w.by[k] = NONE }
