@@ -330,92 +330,92 @@ const cutOf = Array.prototype.slice
 
 // Timsort, step for step as V8 has it (third_party/v8/builtins/array-sort.tq): what a comparison that contradicts itself leads to, and which
 // pairs it is asked about, are the same then.
+// Where `key` belongs among `n` sorted items from `b` on, looking from `hint` outwards: before its equals, or behind them.
+function gallopLeft(f: any, a: any[], key: any, b: number, n: number, hint: number) {
+  let last = 0, at = 1
+  if (+f(a[b + hint], key) < 0) {
+    const max = n - hint; while (at < max && +f(a[b + hint + at], key) < 0) { last = at; at = at * 2 + 1 }
+    if (at > max) at = max; last += hint; at += hint
+  } else {
+    const max = hint + 1; while (at < max && !(+f(a[b + hint - at], key) < 0)) { last = at; at = at * 2 + 1 }
+    if (at > max) at = max; const t = last; last = hint - at; at = hint - t
+  }
+  last++; while (last < at) { const m = last + (at - last >> 1); if (+f(a[b + m], key) < 0) last = m + 1; else at = m }
+  return at
+}
+function gallopRight(f: any, a: any[], key: any, b: number, n: number, hint: number) {
+  let last = 0, at = 1
+  if (+f(key, a[b + hint]) < 0) {
+    const max = hint + 1; while (at < max && +f(key, a[b + hint - at]) < 0) { last = at; at = at * 2 + 1 }
+    if (at > max) at = max; const t = last; last = hint - at; at = hint - t
+  } else {
+    const max = n - hint; while (at < max && !(+f(key, a[b + hint + at]) < 0)) { last = at; at = at * 2 + 1 }
+    if (at > max) at = max; last += hint; at += hint
+  }
+  last++; while (last < at) { const m = last + (at - last >> 1); if (+f(key, a[b + m]) < 0) at = m; else last = m + 1 }
+  return at
+}
+// The rest of A; or when one item of A is left, which goes last. They give back how long a run has to be to look for its end in larger steps.
+function restLow(w: any[], t: any[], to: number, i: number, na: number, minGallop: number) { while (na-- > 0) w[to++] = t[i++]; return minGallop }
+function lastLow(w: any[], t: any[], to: number, i: number, j: number, nb: number, minGallop: number) { for (let k = 0; k < nb; k++) w[to++] = w[j++]; w[to] = t[i]; return minGallop }
+function restHigh(w: any[], t: any[], to: number, nb: number, minGallop: number) { to -= nb - 1; for (let k = 0; k < nb; k++) w[to + k] = t[k]; return minGallop }
+function lastHigh(w: any[], t: any[], to: number, i: number, j: number, na: number, minGallop: number) { for (let k = 0; k < na; k++) w[to--] = w[i--]; w[to] = t[j]; return minGallop }
+function mergeLow(f: any, w: any[], ba: number, na: number, bb: number, nb: number, minGallop: number) {
+  const t = w.slice(ba, ba + na); let to = ba, i = 0, j = bb
+  w[to++] = w[j++]; if (--nb === 0) return restLow(w, t, to, i, na, minGallop); if (na === 1) return lastLow(w, t, to, i, j, nb, minGallop)
+  for (;;) {
+    let wa = 0, wb = 0
+    for (;;) {
+      if (+f(w[j], t[i]) < 0) { w[to++] = w[j++]; wb++; nb--; wa = 0; if (nb === 0) return restLow(w, t, to, i, na, minGallop); if (wb >= minGallop) break }
+      else { w[to++] = t[i++]; wa++; na--; wb = 0; if (na === 1) return lastLow(w, t, to, i, j, nb, minGallop); if (wa >= minGallop) break }
+    }
+    minGallop++
+    for (let first = true; wa >= 7 || wb >= 7 || first; first = false) {
+      minGallop = minGallop > 2 ? minGallop - 1 : 1
+      wa = gallopRight(f, t, w[j], i, na, 0)
+      if (wa > 0) { for (let k = 0; k < wa; k++) w[to++] = t[i++]; na -= wa; if (na === 1) return lastLow(w, t, to, i, j, nb, minGallop); if (na === 0) return restLow(w, t, to, i, na, minGallop) }
+      w[to++] = w[j++]; if (--nb === 0) return restLow(w, t, to, i, na, minGallop)
+      wb = gallopLeft(f, w, t[i], j, nb, 0)
+      if (wb > 0) { for (let k = 0; k < wb; k++) w[to++] = w[j++]; nb -= wb; if (nb === 0) return restLow(w, t, to, i, na, minGallop) }
+      w[to++] = t[i++]; if (--na === 1) return lastLow(w, t, to, i, j, nb, minGallop)
+    }
+    minGallop++
+  }
+}
+function mergeHigh(f: any, w: any[], ba: number, na: number, bb: number, nb: number, minGallop: number) {
+  const t = w.slice(bb, bb + nb); let to = bb + nb - 1, i = ba + na - 1, j = nb - 1
+  w[to--] = w[i--]; if (--na === 0) return restHigh(w, t, to, nb, minGallop); if (nb === 1) return lastHigh(w, t, to, i, j, na, minGallop)
+  for (;;) {
+    let wa = 0, wb = 0
+    for (;;) {
+      if (+f(t[j], w[i]) < 0) { w[to--] = w[i--]; wa++; na--; wb = 0; if (na === 0) return restHigh(w, t, to, nb, minGallop); if (wa >= minGallop) break }
+      else { w[to--] = t[j--]; wb++; nb--; wa = 0; if (nb === 1) return lastHigh(w, t, to, i, j, na, minGallop); if (wb >= minGallop) break }
+    }
+    minGallop++
+    for (let first = true; wa >= 7 || wb >= 7 || first; first = false) {
+      minGallop = minGallop > 2 ? minGallop - 1 : 1
+      wa = na - gallopRight(f, w, t[j], ba, na, na - 1)
+      if (wa > 0) { for (let k = 0; k < wa; k++) w[to--] = w[i--]; na -= wa; if (na === 0) return restHigh(w, t, to, nb, minGallop) }
+      w[to--] = t[j--]; if (--nb === 1) return lastHigh(w, t, to, i, j, na, minGallop)
+      wb = nb - gallopLeft(f, t, w[i], 0, nb, nb - 1)
+      if (wb > 0) { for (let k = 0; k < wb; k++) w[to--] = t[j--]; nb -= wb; if (nb === 1) return lastHigh(w, t, to, i, j, na, minGallop); if (nb === 0) return restHigh(w, t, to, nb, minGallop) }
+      w[to--] = w[i--]; if (--na === 0) return restHigh(w, t, to, nb, minGallop)
+    }
+    minGallop++
+  }
+}
+function mergeAt(f: any, w: any[], base: number[], len: number[], i: number, minGallop: number) {
+  let ba = base[i], na = len[i]; const bb = base[i + 1]; let nb = len[i + 1]
+  len[i] = na + nb; base.splice(i + 1, 1); len.splice(i + 1, 1)
+  const k = gallopRight(f, w, w[bb], ba, na, 0); ba += k; na -= k; if (na === 0) return minGallop
+  nb = gallopLeft(f, w, w[ba + na - 1], bb, nb, nb - 1); if (nb === 0) return minGallop
+  return na <= nb ? mergeLow(f, w, ba, na, bb, nb, minGallop) : mergeHigh(f, w, ba, na, bb, nb, minGallop)
+}
+const runHolds = (len: number[], i: number) => i < 2 || len[i - 2] > len[i - 1] + len[i]
 function timSort(w: any[], f: any) {
   const n = w.length; if (n < 2) return
   let left = n, odd = 0, low = 0, minGallop = 7; while (left >= 64) { odd |= left & 1; left >>= 1 }
   const least = left + odd, base: number[] = [], len: number[] = []
-  // Where `key` belongs among `n` sorted items from `b` on, looking from `hint` outwards: before its equals, or behind them.
-  const gallopLeft = (a: any[], key: any, b: number, n: number, hint: number) => {
-    let last = 0, at = 1
-    if (+f(a[b + hint], key) < 0) {
-      const max = n - hint; while (at < max && +f(a[b + hint + at], key) < 0) { last = at; at = at * 2 + 1 }
-      if (at > max) at = max; last += hint; at += hint
-    } else {
-      const max = hint + 1; while (at < max && !(+f(a[b + hint - at], key) < 0)) { last = at; at = at * 2 + 1 }
-      if (at > max) at = max; const t = last; last = hint - at; at = hint - t
-    }
-    last++; while (last < at) { const m = last + (at - last >> 1); if (+f(a[b + m], key) < 0) last = m + 1; else at = m }
-    return at
-  }
-  const gallopRight = (a: any[], key: any, b: number, n: number, hint: number) => {
-    let last = 0, at = 1
-    if (+f(key, a[b + hint]) < 0) {
-      const max = hint + 1; while (at < max && +f(key, a[b + hint - at]) < 0) { last = at; at = at * 2 + 1 }
-      if (at > max) at = max; const t = last; last = hint - at; at = hint - t
-    } else {
-      const max = n - hint; while (at < max && !(+f(key, a[b + hint + at]) < 0)) { last = at; at = at * 2 + 1 }
-      if (at > max) at = max; last += hint; at += hint
-    }
-    last++; while (last < at) { const m = last + (at - last >> 1); if (+f(key, a[b + m]) < 0) at = m; else last = m + 1 }
-    return at
-  }
-  const mergeLow = (ba: number, na: number, bb: number, nb: number) => {
-    const t = w.slice(ba, ba + na); let to = ba, i = 0, j = bb
-    // One item of A is left, and it goes last.
-    const rest = () => { for (let k = 0; k < nb; k++) w[to++] = w[j++]; w[to] = t[i] }
-    const done = () => { while (na-- > 0) w[to++] = t[i++] }
-    w[to++] = w[j++]; if (--nb === 0) return done(); if (na === 1) return rest()
-    for (;;) {
-      let wa = 0, wb = 0
-      for (;;) {
-        if (+f(w[j], t[i]) < 0) { w[to++] = w[j++]; wb++; nb--; wa = 0; if (nb === 0) return done(); if (wb >= minGallop) break }
-        else { w[to++] = t[i++]; wa++; na--; wb = 0; if (na === 1) return rest(); if (wa >= minGallop) break }
-      }
-      minGallop++
-      for (let first = true; wa >= 7 || wb >= 7 || first; first = false) {
-        minGallop = minGallop > 2 ? minGallop - 1 : 1
-        wa = gallopRight(t, w[j], i, na, 0)
-        if (wa > 0) { for (let k = 0; k < wa; k++) w[to++] = t[i++]; na -= wa; if (na === 1) return rest(); if (na === 0) return done() }
-        w[to++] = w[j++]; if (--nb === 0) return done()
-        wb = gallopLeft(w, t[i], j, nb, 0)
-        if (wb > 0) { for (let k = 0; k < wb; k++) w[to++] = w[j++]; nb -= wb; if (nb === 0) return done() }
-        w[to++] = t[i++]; if (--na === 1) return rest()
-      }
-      minGallop++
-    }
-  }
-  const mergeHigh = (ba: number, na: number, bb: number, nb: number) => {
-    const t = w.slice(bb, bb + nb); let to = bb + nb - 1, i = ba + na - 1, j = nb - 1
-    const rest = () => { for (let k = 0; k < na; k++) w[to--] = w[i--]; w[to] = t[j] }
-    const done = () => { to -= nb - 1; for (let k = 0; k < nb; k++) w[to + k] = t[k] }
-    w[to--] = w[i--]; if (--na === 0) return done(); if (nb === 1) return rest()
-    for (;;) {
-      let wa = 0, wb = 0
-      for (;;) {
-        if (+f(t[j], w[i]) < 0) { w[to--] = w[i--]; wa++; na--; wb = 0; if (na === 0) return done(); if (wa >= minGallop) break }
-        else { w[to--] = t[j--]; wb++; nb--; wa = 0; if (nb === 1) return rest(); if (wb >= minGallop) break }
-      }
-      minGallop++
-      for (let first = true; wa >= 7 || wb >= 7 || first; first = false) {
-        minGallop = minGallop > 2 ? minGallop - 1 : 1
-        wa = na - gallopRight(w, t[j], ba, na, na - 1)
-        if (wa > 0) { for (let k = 0; k < wa; k++) w[to--] = w[i--]; na -= wa; if (na === 0) return done() }
-        w[to--] = t[j--]; if (--nb === 1) return rest()
-        wb = nb - gallopLeft(t, w[i], 0, nb, nb - 1)
-        if (wb > 0) { for (let k = 0; k < wb; k++) w[to--] = t[j--]; nb -= wb; if (nb === 1) return rest(); if (nb === 0) return done() }
-        w[to--] = w[i--]; if (--na === 0) return done()
-      }
-      minGallop++
-    }
-  }
-  const merge = (i: number) => {
-    let ba = base[i], na = len[i]; const bb = base[i + 1]; let nb = len[i + 1]
-    len[i] = na + nb; base.splice(i + 1, 1); len.splice(i + 1, 1)
-    const k = gallopRight(w, w[bb], ba, na, 0); ba += k; na -= k; if (na === 0) return
-    nb = gallopLeft(w, w[ba + na - 1], bb, nb, nb - 1); if (nb === 0) return
-    if (na <= nb) mergeLow(ba, na, bb, nb); else mergeHigh(ba, na, bb, nb)
-  }
-  const holds = (i: number) => i < 2 || len[i - 2] > len[i - 1] + len[i]
   for (left = n; left > 0;) {
     // A run that is there already, turned round if it goes down; a short one is filled up by insertion.
     const end = low + left; let run = 1
@@ -435,10 +435,10 @@ function timSort(w: any[], f: any) {
     base.push(low); len.push(run); low += run; left -= run
     while (len.length > 1) {
       let i = len.length - 2
-      if (!holds(i + 1) || !holds(i)) { if (len[i - 1] < len[i + 1]) i--; merge(i) } else if (len[i] <= len[i + 1]) merge(i); else break
+      if (!runHolds(len, i + 1) || !runHolds(len, i)) { if (len[i - 1] < len[i + 1]) i--; minGallop = mergeAt(f, w, base, len, i, minGallop) } else if (len[i] <= len[i + 1]) minGallop = mergeAt(f, w, base, len, i, minGallop); else break
     }
   }
-  while (len.length > 1) { let i = len.length - 2; if (i > 0 && len[i - 1] < len[i + 1]) i--; merge(i) }
+  while (len.length > 1) { let i = len.length - 2; if (i > 0 && len[i - 1] < len[i + 1]) i--; minGallop = mergeAt(f, w, base, len, i, minGallop) }
 }
 
 function sortInPlace(a: any[], f: any) {

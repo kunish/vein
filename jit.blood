@@ -1102,6 +1102,10 @@ fn Vm.settle_stub(mut vm: Vm, at: u64, end: u64, code: Vec<u8>) needs { Host } {
 const LEAVE: u64 = 192
 const MISS: u64 = 224
 const LUCK: u64 = 32
+/// How often an instruction asks until it says that it has learned something.
+const NEWS: u64 = 60
+/// How many bytes of machine code are made in the time it takes to ask the interpreter once.
+const ASKS_WORTH: u64 = 64
 const POLY: u64 = 256
 const POLL: u64 = 1728
 const TYPED_GET: u64 = 320
@@ -2271,8 +2275,15 @@ fn Vm.jit_again(mut vm: Vm, p: Prog) needs { Host } {
     let top = vm.frames.len() - 1
     // The one that has learned something may have called another since.
     if vm.jit.again != 0 && top != 0 && vm.frames[top].fun.to_u64() + 1 != vm.jit.again { top -= 1 }
+    let asks = if vm.jit.again != 0 { NEWS } else { LUCK }
     vm.jit.again = 0
     let fun = vm.frames[top].fun
+    // To compile a large function anew takes as long as asking the interpreter many times.
+    let (size, asked) = vm.costs.get(fun) ?? (0, 0)
+    if asked.to_u64() + asks < size.to_u64() / ASKS_WORTH {
+        vm.costs.insert(fun, (size, asked + asks.to_u32()))
+        return
+    }
     let (lo, hi, n) = vm.parts.get(fun) ?? (0, NONE, 0)
     if hi != NONE {
         let h = vm.heat[fun.to_u64()]
@@ -2400,6 +2411,7 @@ pub fn Vm.at_rest(mut vm: Vm) {
     vm.sites = Map.new()
     vm.redone = Map.new()
     vm.parts = Map.new()
+    vm.costs = Map.new()
     // Different in every run; `Runtime.ready` sets them.
     vm.seed = 0
     vm.start = 0
@@ -3456,6 +3468,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
         hop.aim(to, vm.jit.used.to_u32() + j.entry + behind - was)
         Host.put(vm.jit.land + was.to_u64(), hop.out)
     }
+    vm.costs.insert(fun, (size_of_it.to_u32(), 0))
     vm.jit.used = (vm.jit.used + size_of_it + 63) / 64 * 64
     if beside { return }
     if fun < 0x3_0000 {
@@ -3521,7 +3534,7 @@ fn Vm.news(mut vm: Vm, ip: u64) {
     let n = vm.ic[ip].epoch
     if n < 1000 {
         vm.ic[ip].epoch = n + 1
-        if n == 60 { vm.jit.again = vm.frames[vm.frames.len() - 1].fun.to_u64() + 1 }
+        if n.to_u64() == NEWS { vm.jit.again = vm.frames[vm.frames.len() - 1].fun.to_u64() + 1 }
     }
 }
 
