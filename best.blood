@@ -638,8 +638,8 @@ fn Best.goes_away(b: Best, j: Comper, k: u32) -> bool {
     let x = k.to_u64()
     let op = j.code[x].op
     if j.begins[x] != NONE || j.def_of(k) != NONE || k >= b.hi || x != 0 && j.reals[x - 1] == j.reals[x] || j.reals[x + 1] == j.reals[x] { return false }
-    if op is .Call | .CallArr | .New | .Get | .Set | .SetIdx | .GetIdx | .GetGlobal { return j.notes[x] != NONE }
-    op is .Push | .Array | .Object | .Closure | .ToStr | .ToKey | .In | .InstanceOf | .Eq | .Ne | .Add | .Typeof | .GetLen | .GetUp | .SetUp | .GetCell | .SetCell | .Big
+    if op is .Call | .CallArr | .New | .Get | .Set | .SetIdx | .GetIdx | .GetGlobal | .In { return j.notes[x] != NONE }
+    op is .Push | .Array | .Object | .Closure | .ToStr | .ToKey | .InstanceOf | .Eq | .Ne | .Add | .Typeof | .GetLen | .GetUp | .SetUp | .GetCell | .SetCell | .Big
 }
 
 /// Whether it is worth doing a loop here although it has such instructions: what else there is has to make up for what it costs to write
@@ -700,6 +700,17 @@ fn Best.cut(mut b: Best, j: Comper, p: Prog) -> bool {
                     if s == SURE_NO { yes = k } else if s != SURE_YES { no = k }
                 }
                 break
+            }
+        }
+        if jump == NONE && yes & OUT != 0 {
+            // It leaves the loop anyway: then as soon as there is a reason.
+            for q in from..k {
+                if !b.away[(q - b.lo).to_u64()] { continue }
+                if yes & OUT != 0 && yes != OUT | q && k > q {
+                    yes = OUT | q
+                    k = q
+                }
+                b.away[(q - b.lo).to_u64()] = false
             }
         }
         b.blks[me].to = k
@@ -1174,6 +1185,38 @@ fn Best.params(b: Best, j: Comper, k: u32) -> u32 {
 /// The first one that has to be set there.
 fn Best.given_from(b: Best, j: Comper, k: u32) -> u32 { if j.code[k.to_u64()].op is .CallArr { 0 } else { j.code[k.to_u64()].c } }
 
+/// Whether the loop is left for certain from block `x` on.
+fn Best.goes_out(b: Best, x: u32) -> bool {
+    let y = x
+    for _ in 0..4 {
+        if y & OUT != 0 { return true }
+        let e = b.blks[y.to_u64()]
+        if e.no != NONE || e.yes == NONE { return false }
+        y = e.yes
+    }
+    false
+}
+
+/// Whether block `x` is run whenever there is a value `v`, unless that is undefined or the loop is left.
+fn Best.goes_to(b: Best, j: Comper, v: u32, x: u32) -> bool {
+    let y = b.vals[v.to_u64()].blk
+    for _ in 0..8 {
+        if y == x { return true }
+        let e = b.blks[y.to_u64()]
+        let next = if e.no == NONE || b.goes_out(e.no) { e.yes } else if b.goes_out(e.yes) { e.no } else {
+            let at = (e.jump - b.lo).to_u64()
+            match j.code[e.jump.to_u64()].op {
+                .JUndef | .JNullish if b.ua[at] == v => e.no
+                .JNotUndef | .JNotNullish if b.ua[at] == v => e.yes
+                _ => NONE
+            }
+        }
+        if next == NONE || next & OUT != 0 || b.blks[next.to_u64()].order <= e.order { return false }
+        y = next
+    }
+    false
+}
+
 fn Best.ask(mut b: Best, v: u32, w: u32) { if v != NONE { b.vals[v.to_u64()].want |= w } }
 
 /// What instructions need their operands to be: noted for values that come from outside or from memory, of which nobody knows
@@ -1235,7 +1278,7 @@ fn Best.wants(mut b: Best, j: Comper) {
             for (v, w) in list {
                 if v == NONE { continue }
                 // Only what is certainly asked for: or in the block that has it.
-                if always || b.vals[v.to_u64()].blk == x && b.vals[v.to_u64()].kind is 2 | 4 { b.ask(v, w) } else { b.ask(v, w & W_PLACE) }
+                if always || b.vals[v.to_u64()].kind is 2 | 4 && b.goes_to(j, v, x) { b.ask(v, w) } else { b.ask(v, w & W_PLACE) }
             }
         }
     }

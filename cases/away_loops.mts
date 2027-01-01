@@ -24,3 +24,9 @@ for (const k in T) { let r: any; for (let i = 0; i < 12; i++) { const x = T[k]()
 // What is going on while a loop is at it: new kinds of arguments, and a function that is exchanged.
 const go = (f: any, a: any, n: number) => { let s: any = 0; for (let i = 0; i < n; i++) { const x = a[i % a.length]; s = (s + Number(f(x, i))) % 1e6 } return s }
 for (const a of [[1, 2, 3], [1.5, 2], ['1', '22'], [true, null], [1, 'x', {}], [[], [4]]]) console.log(go((x: any, i: number) => x * 1 + i, a, 5000), go((x: any) => String(x).length, a, 5000), go(Number, a, 5000), go(Math.max, a, 5000))
+// Elements that are there or not, of one kind and then of another, in loops that look whether they are.
+const over = (a: any[], f: (x: any, i: number) => any) => { const out: any[] = []; for (let r = 0; r < 300; r++) { const b = a.map(f); out.push(b.filter(x => x).length, b.reduce((p: any, c: any) => p + c, 0)); if (r < 290) out.length = 0 } return out.join().slice(0, 90) }
+const gaps: any[] = [1, , 3, undefined, 5]; gaps[9] = 2
+for (const a of [[1, 2, 3, 4, 5, 6, 7, 8, 9], gaps, [1.5, undefined, 2], ['a', 'b', undefined], [undefined, undefined], [1, 2, null, 3], [true, 1, 2], [, , 1]]) console.log(over(a, x => x * 2), over(a, x => x), over(a, (x, i) => i), over(a, x => x === undefined ? -1 : 1))
+Object.defineProperty(Array.prototype, 1, { value: 'from above', configurable: true, writable: true }); console.log(over([1, , 3], x => x), over(gaps, x => x + '')); delete (Array.prototype as any)[1]
+for (let i = 0; i < 3000; i++) { const o: any = i % 2 ? { a: 1 } : [1, 2, 3]; if (i % 2 ? 'a' in o : 2 in o) continue; console.log('lost', i) }

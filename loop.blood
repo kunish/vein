@@ -894,6 +894,7 @@ fn Vm.do_it(mut vm: Vm, mut p: Prog, i: Ins, ip: u64) -> u64 needs { Host } fail
         } else { let _ = vm.rare(mut p, i, base)? }
         .In if vm.regs[c] is .Obj(_) && vm.regs[b] is .Str(_) => {
             let (o, s): (u32, u32) = (if vm.regs[c] is .Obj(o) { o } else { 0 }, if vm.regs[b] is .Str(s) { s } else { 0 })
+            vm.was_run(ip)
             let k = vm.h.texts[s.to_u64()].atom
             let at = if k != NONE && vm.h.objs[o.to_u64()].kind is .Plain | .Func { vm.h.find(o, k) } else { NONE }
             if at != NONE {
@@ -1060,6 +1061,10 @@ fn Vm.do_it(mut vm: Vm, mut p: Prog, i: Ins, ip: u64) -> u64 needs { Host } fail
     0
 }
 
+/// An instruction that learns nothing else: that it was run at all.
+@inline
+fn Vm.was_run(mut vm: Vm, ip: u64) { if vm.ic[ip].shape == NONE { vm.ic[ip].shape = IC_LIST } }
+
 /// Notes where a function keeps its `prototype`, if nothing says that `instanceof` is to be anything special for it.
 fn Vm.note_maker_of(mut vm: Vm, f: Value) {
     let o = if f is .Obj(o) { o } else { return }
@@ -1216,6 +1221,7 @@ fn Vm.rare(mut vm: Vm, mut p: Prog, i: Ins, base: u64) -> Next needs { Host } fa
         .Eq => vm.regs[a] = .Bool(vm.loose(mut p, vm.regs[b], vm.regs[c])?)
         .Ne => vm.regs[a] = .Bool(!vm.loose(mut p, vm.regs[b], vm.regs[c])?)
         .In => {
+            vm.was_run(vm.ip)
             let o = if vm.regs[c] is .Obj(o) { o } else { let msg = "Cannot use 'in' operator to search for '${vm.to_text(mut p, vm.regs[b]) ?? "key"}' in ${vm.to_text(mut p, vm.regs[c]) ?? "value"}"; fail vm.type_error(mut p, msg) }
             if vm.regs[b] is .Num(n) && vm.has_index(o, n) is .Some(yes) {
                 vm.regs[a] = .Bool(yes)
