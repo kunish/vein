@@ -97,7 +97,11 @@ const SAME: u64 = 13440
 const MOST: u64 = 13632
 const MOST_OF: u64 = 13952
 const PICK: u64 = 14272
-const STUBS: u64 = 14592
+/// Operations with big integers of up to two words, see `big_stub`.
+const BIGS: u64 = 14592
+const BIG_CMP: u32 = 8
+const BIG_SOME: u32 = 12
+const STUBS: u64 = 16512
 /// Where a `Jit` has its views.
 const VIEWS: u32 = 64
 const FEND: u32 = 496
@@ -150,6 +154,7 @@ pub struct Lay {
     // In a frame.
     pub frame: u32, pub ffun: u32, pub fme: u32, pub fbase: u32, pub fret: u32, pub fdst: u32, pub fargs: u32, pub fkind: u32, pub fnt: u32, pub fgen: u32, pub fcode: u32, pub gen: u32, pub promise: u32
     // The layouts, and the prototype in one; the date that was taken apart last.
+    pub bigs: u32, pub free_bigs: u32, pub young_bigs: u32, pub bneg: u32, pub blow: u32, pub bmore: u32,
     pub shapes: u32, pub sproto: u32, pub day: u32, pub day_of: u32, pub day_local: u32, pub kdate: u32
     // The jobs waiting, and which is the next.
     pub jobs: u32, pub job_at: u32
@@ -161,7 +166,7 @@ pub struct Lay {
     pub cshape: u32, pub cslot: u32, pub cholder: u32, pub cepoch: u32
 }
 
-pub fn Lay.new() -> Lay { Lay { ok: false, shapes: 0, sproto: 0, day: 0, day_of: 0, day_local: 0, kdate: 0, regs: 0, frames: 0, ic: 0, jat: 0, fent: 0, objs: 0, rest: 0, mid: 0, varied: 0, cells: 0, texts: 0, free_texts: 0, young_texts: 0, int_atoms: 0, chars: 0, slots: 0, odd: 0, free_at: 0, free_end: 0, lists: 0, iters: 0, gift: 0, gift_to: 0, runs: 0, free_cells: 0, cell_marks: 0, mark: 0, ready: 0, spare: 0, grey: 0, grey_cells: 0, fent2: 0, table: 0, tkeys: 0, tvals: 0, thash: 0, tsize: 0, map: 0, set: 0, weak: 0, protos: 0, debt: 0, limit: 0, epoch: 0, traps: 0, global: 0, most: 0, home: 0, due: 0, kind: 0, flags: 0, shape: 0, near: 0, far_slots: 0, count: 0, elems: 0, oa: 0, ob: 0, num: 0, root: 0, frame: 0, ffun: 0, fme: 0, fbase: 0, fret: 0, fdst: 0, fargs: 0, fkind: 0, fnt: 0, fgen: 0, fcode: 0, gen: 0, promise: 0, jobs: 0, job_at: 0, text: 0, tlen: 0, tleft: 0, tright: 0, tkinds: 0, tatom: 0, tascii: 0, twide: 0, tkind: 0, native: 0, table_iter: 0, buffer: 0, list_iter: 0, buffers: 0, far: 0, typed: 0, view: 0, high: 0, poly: 0, cshape: 0, cslot: 0, cholder: 0, cepoch: 0 } }
+pub fn Lay.new() -> Lay { Lay { ok: false, bigs: 0, free_bigs: 0, young_bigs: 0, bneg: 0, blow: 0, bmore: 0, shapes: 0, sproto: 0, day: 0, day_of: 0, day_local: 0, kdate: 0, regs: 0, frames: 0, ic: 0, jat: 0, fent: 0, objs: 0, rest: 0, mid: 0, varied: 0, cells: 0, texts: 0, free_texts: 0, young_texts: 0, int_atoms: 0, chars: 0, slots: 0, odd: 0, free_at: 0, free_end: 0, lists: 0, iters: 0, gift: 0, gift_to: 0, runs: 0, free_cells: 0, cell_marks: 0, mark: 0, ready: 0, spare: 0, grey: 0, grey_cells: 0, fent2: 0, table: 0, tkeys: 0, tvals: 0, thash: 0, tsize: 0, map: 0, set: 0, weak: 0, protos: 0, debt: 0, limit: 0, epoch: 0, traps: 0, global: 0, most: 0, home: 0, due: 0, kind: 0, flags: 0, shape: 0, near: 0, far_slots: 0, count: 0, elems: 0, oa: 0, ob: 0, num: 0, root: 0, frame: 0, ffun: 0, fme: 0, fbase: 0, fret: 0, fdst: 0, fargs: 0, fkind: 0, fnt: 0, fgen: 0, fcode: 0, gen: 0, promise: 0, jobs: 0, job_at: 0, text: 0, tlen: 0, tleft: 0, tright: 0, tkinds: 0, tatom: 0, tascii: 0, twide: 0, tkind: 0, native: 0, table_iter: 0, buffer: 0, list_iter: 0, buffers: 0, far: 0, typed: 0, view: 0, high: 0, poly: 0, cshape: 0, cslot: 0, cholder: 0, cepoch: 0 } }
 
 const V_UNDEF: u32 = 0
 const V_NULL: u32 = 1
@@ -248,6 +253,7 @@ fn Vm.jit_start(mut vm: Vm) -> bool needs { Host } {
     let (objs, texts, cells, frames) = (vm.h.objs.len(), vm.h.texts.len(), vm.h.cells.len(), vm.frames.len())
     let (regs, ics, protos, buffers) = (vm.regs.len(), vm.ic.len(), vm.protos.len(), vm.h.buffers.len())
     let free_cells = vm.h.free_cells.len()
+    let bigs = (vm.h.bigs.len(), vm.h.free_bigs.len(), vm.h.young_bigs.len())
     let l = vm.look_around()
     vm.lay = l
     if !l.ok {
@@ -270,6 +276,9 @@ fn Vm.jit_start(mut vm: Vm) -> bool needs { Host } {
         vm.h.far.truncate(buffers)
         vm.h.odd.truncate(objs)
         vm.h.free_cells.truncate(free_cells)
+        vm.h.bigs.truncate(bigs.0)
+        vm.h.free_bigs.truncate(bigs.1)
+        vm.h.young_bigs.truncate(bigs.2)
         vm.jat = []
         vm.fent = []
         vm.fent2 = []
@@ -306,6 +315,9 @@ fn Vm.look_around(mut vm: Vm) -> Lay needs { Host } {
     vm.h.odd.reserve(2)
     vm.h.shapes.reserve(2)
     vm.h.free_cells.reserve(2)
+    vm.h.bigs.reserve(2)
+    vm.h.free_bigs.reserve(2)
+    vm.h.young_bigs.reserve(2)
     vm.h.grey_objs.reserve(2)
     vm.h.iters.reserve(2)
     vm.h.grey_cells.reserve(2)
@@ -644,6 +656,36 @@ fn Vm.look_around(mut vm: Vm) -> Lay needs { Host } {
     l.grey -= 8
     l.grey_cells -= 8
     l.fent2 -= 8
+    vm.h.free_bigs.push(1)
+    l.free_bigs = odd_one(was, vm.picture())
+    let _ = try { vm.h.free_bigs.pop()? }
+    vm.h.young_bigs.push(1)
+    l.young_bigs = odd_one(was, vm.picture())
+    let _ = try { vm.h.young_bigs.pop()? }
+    let words: Vec<u64> = [1, 2, 3]
+    words.reserve(100)
+    vm.h.bigs.push(Big.of_parts(false, 0x5a5a_1234_5a5a, move words))
+    l.bigs = odd_one(was, vm.picture())
+    if l.bigs < 8 || l.free_bigs < 8 || l.young_bigs < 8 { return l }
+    l.bigs -= 8
+    l.free_bigs -= 8
+    l.young_bigs -= 8
+    let (bsize, last) = (std.mem.size_of<Big>(), vm.h.bigs.len() - 1)
+    let big_at = vm.word(here + l.bigs.to_u64()) + last * bsize
+    l.blow = vm.seek_in(big_at, bsize, 8, 0x5a5a_1234_5a5a)
+    l.bmore = vm.seek_in(big_at, bsize, 8, 3)
+    l.bneg = NONE
+    for k in 0..bsize / 8 {
+        let w = vm.word(big_at + k * 8)
+        vm.h.bigs[last].neg = true
+        let d = vm.word(big_at + k * 8) ^ w
+        vm.h.bigs[last].neg = false
+        if d != 0 && d & d - 1 == 0 && (63 - d.leading_zeros()) % 8 == 0 { l.bneg = (k * 8 + (63 - d.leading_zeros()) / 8).to_u32() }
+    }
+    if l.blow == NONE || l.bneg == NONE || l.bmore == NONE || l.bmore < 8 || bsize % 8 != 0 { return l }
+    l.bmore -= 8
+    if vm.word(vm.word(big_at + l.bmore.to_u64()) + 16) != 3 || vm.word(big_at + l.bmore.to_u64() + 16) < 103 { return l }
+    let _ = try { vm.h.bigs.pop()? }
     vm.h.free_cells.push(1)
     l.free_cells = odd_one(was, vm.picture())
     let _ = try { vm.h.free_cells.pop()? }
@@ -968,7 +1010,8 @@ fn Vm.jit_stubs(mut vm: Vm) needs { Host } {
     vm.settle_stub(SAME, MOST, same_stub(l))
     vm.settle_stub(MOST, MOST_OF, most_stub(l, true))
     vm.settle_stub(MOST_OF, PICK, most_stub(l, false))
-    vm.settle_stub(PICK, STUBS, pick_stub())
+    vm.settle_stub(PICK, BIGS, pick_stub())
+    vm.settle_stub(BIGS, STUBS, big_stub(l))
     let t = Asm { out: [], hit: 0 }
     // How many frames there are is only kept up in rbp until now.
     s = Asm { out: [], hit: 0 }
@@ -3296,6 +3339,19 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
 /// Notes that an instruction got something else than what machine code is good at.
 @inline
 fn Vm.odd(mut vm: Vm, ip: u64) { vm.ic[ip].shape = IC_ODD }
+
+/// The same for an operation with `x` and `y`, unless both are big integers, as they always were.
+fn Vm.odd_two(mut vm: Vm, ip: u64, x: Value, y: Value) {
+    let was = vm.ic[ip].shape
+    if x is .Num(_) && y is .Num(_) {
+        // Only machine code that was told of big integers leaves these to the interpreter.
+        if was == IC_BIG { vm.ic[ip].shape = IC_MIXED }
+        if was is IC_BIG | IC_MIXED { vm.news(ip) }
+    } else if x is .Big(_) && y is .Big(_) && was is NONE | IC_BIG | IC_MIXED {
+        if was == NONE { vm.ic[ip].shape = IC_BIG }
+        if was != IC_MIXED { vm.news(ip) }
+    } else { vm.odd(ip) }
+}
 
 /// Counts how often the interpreter had to do an instruction that machine code could do had it known what is known now. After some
 /// times its function is compiled anew.

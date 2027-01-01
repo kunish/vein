@@ -8,6 +8,7 @@ pub fn Big.one() -> Big { Big { neg: false, low: 1, more: [] } }
 pub fn Big.from_u64(n: u64) -> Big { Big { neg: false, low: n, more: [] } }
 pub fn Big.from_i64(n: i64) -> Big { Big { neg: n < 0, low: if n < 0 { std.u64.wrapping_sub(0, n.cast_unsigned()) } else { n.cast_unsigned() }, more: [] } }
 pub fn Big.twin(x: Big) -> Big { if x.more.len() == 0 { Big { neg: x.neg, low: x.low, more: [] } } else { Big { neg: x.neg, low: 0, more: x.more.clone() } } }
+pub fn Big.of_parts(neg: bool, low: u64, move more: Vec<u64>) -> Big { Big { neg, low, more: move more } }
 pub fn Big.is_zero(x: Big) -> bool { x.low == 0 && x.more.len() == 0 }
 pub fn Big.is_neg(x: Big) -> bool { x.neg }
 

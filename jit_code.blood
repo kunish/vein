@@ -68,6 +68,8 @@ pub const IC_LIST: u32 = 0x3fff_ff05
 pub const IC_TABLE: u32 = 0x3fff_ff06
 pub const IC_PLACES: u32 = 0x3fff_ff07
 pub const IC_SIGNS: u32 = 0x3fff_ff08
+/// Of an operation: always with two big integers.
+pub const IC_BIG: u32 = 0x3fff_ff09
 /// With the number of one of the machine's own functions: it is called by way of `call`, bound to it, and everything stands one place on.
 pub const FURTHER: u32 = 0x8000_0000
 /// The property was one that strings have.
@@ -694,6 +696,13 @@ fn Comper.truth(mut j: Comper, r: u32) -> (Vec<u32>, Vec<u32>) {
         yes.push(j.s.jmp())
         return (yes, no)
     }
+    if t == V_BIG {
+        j.s.load32(RAX, REGS, at_val(r))
+        j.stub(BIGS + BIG_SOME.to_u64() * 16)
+        no.push(j.s.jcc(CC_E))
+        yes.push(j.s.jmp())
+        return (yes, no)
+    }
     j.tag_of(r)
     j.s.imm(false, 7, RAX, V_BOOL)
     let not_bool = j.s.jcc(CC_NE)
@@ -715,9 +724,16 @@ fn Comper.truth(mut j: Comper, r: u32) -> (Vec<u32>, Vec<u32>) {
     yes.push(j.s.jmp())
     j.s.land(not_num)
     j.s.imm(false, 7, RAX, V_STR)
-    j.out_if(CC_NE)
+    let not_text = j.s.jcc(CC_NE)
     j.text_len(r)
     j.s.imm(false, 7, RAX, 0)
+    no.push(j.s.jcc(CC_E))
+    yes.push(j.s.jmp())
+    j.s.land(not_text)
+    j.s.imm(false, 7, RAX, V_BIG)
+    j.out_if(CC_NE)
+    j.s.load32(RAX, REGS, at_val(r))
+    j.stub(BIGS + BIG_SOME.to_u64() * 16)
     no.push(j.s.jcc(CC_E))
     yes.push(j.s.jmp())
     (yes, no)
@@ -816,6 +832,17 @@ fn Comper.same(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, loose: bool) -> 
             j.is_tag(o, t)
             no.push(j.s.jcc(CC_NE))
         }
+        yes.push(j.s.jmp())
+        return (yes, no)
+    }
+    if !loose && t == V_BIG {
+        if ta != tb {
+            j.is_tag(o, t)
+            no.push(j.s.jcc(CC_NE))
+        }
+        j.with_big(BIG_CMP, a, b)
+        j.s.imm(false, 7, RAX, 1)
+        no.push(j.s.jcc(CC_NE))
         yes.push(j.s.jmp())
         return (yes, no)
     }
@@ -1120,6 +1147,21 @@ fn Comper.alone(mut j: Comper) {
     j.count_in = NONE
 }
 
+/// Operation `what` of `big_stub` with one or two big integers, unless one is a larger one: gives it in rax. A comparison gives 0, 1 or 2
+/// for less, the same and more.
+fn Comper.with_big(mut j: Comper, what: u32, a: u32, b: u32) {
+    for r in [a, b] {
+        if r == NONE || j.tag(r) == V_BIG { continue }
+        j.is_tag(r, V_BIG)
+        j.out_if(CC_NE)
+    }
+    j.alone()
+    j.s.load32(RAX, REGS, at_val(a))
+    if b != NONE { j.s.load32(RDX, REGS, at_val(b)) }
+    j.stub(BIGS + what.to_u64() * 16)
+    j.out_if(CC_B)
+}
+
 /// Compiles until what loops are taken to begin with is true for every time round.
 fn Comper.compile(mut j: Comper, p: Prog, fun: u32) -> u32 {
     let f = fun.to_u64()
@@ -1228,7 +1270,7 @@ fn Comper.arrive(j: Comper, p: Prog, k: u64) -> Vec<Known> {
         if c > j.start && c - j.start <= s.last && j.places[(c - j.start).to_u64()].met {
             let guess = j.places[(c - j.start).to_u64()].into.clone()
             let i = j.code[s.last.to_u64()]
-            if i.op is .JLt | .JNLt | .JLe | .JNLe && j.notes[s.last.to_u64()] != IC_ODD {
+            if i.op is .JLt | .JNLt | .JLe | .JNLe && !(j.notes[s.last.to_u64()] is IC_ODD | IC_BIG) {
                 for r in [i.a, i.b] {
                     let known = false
                     for g in guess { if g.reg == r { known = true; break } }
@@ -2054,8 +2096,8 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.s.is8(REGS, at_reg(a), V_NULL)
             j.go_if(if i.op is .JNullish { CC_BE } else { CC_A }, ip, c)
         }
-        .JLt | .JNLt | .JLe | .JNLe if j.notes[(ip - j.start).to_u64()] == IC_ODD && j.tag(a) != V_NUM && j.tag(b) != V_NUM => {
-            j.order(a, b)
+        .JLt | .JNLt | .JLe | .JNLe if j.notes[(ip - j.start).to_u64()] is IC_ODD | IC_BIG && j.tag(a) != V_NUM && j.tag(b) != V_NUM => {
+            if j.notes[(ip - j.start).to_u64()] == IC_BIG { j.with_big(BIG_CMP, a, b) } else { j.order(a, b) }
             j.s.imm(false, 7, RAX, 1)
             j.go_if(match i.op {
                 .JLt => CC_B
@@ -2086,8 +2128,8 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             let (yes, no) = j.truth(b)
             j.decide(a, yes, no, true)
         }
-        .Lt | .Gt | .Le | .Ge if j.notes[(ip - j.start).to_u64()] == IC_ODD && j.tag(b) != V_NUM && j.tag(c) != V_NUM => {
-            j.order(b, c)
+        .Lt | .Gt | .Le | .Ge if j.notes[(ip - j.start).to_u64()] is IC_ODD | IC_BIG && j.tag(b) != V_NUM && j.tag(c) != V_NUM => {
+            if j.notes[(ip - j.start).to_u64()] == IC_BIG { j.with_big(BIG_CMP, b, c) } else { j.order(b, c) }
             j.s.rr(0, false, 0x33, RCX, RCX)
             if i.op is .Ge { j.s.imm(false, 5, RAX, 1) }
             j.s.imm(false, 7, RAX, if i.op is .Gt { 2 } else { 1 })
@@ -2105,6 +2147,29 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.s.rr(0x66, false, UCOMISD, p, q)
             j.s.rr(0, false, if i.op is .Lt | .Gt { 0x0f97 } else { 0x0f93 }, 0, RCX)
             j.set_as(a, V_BOOL, RCX)
+        }
+        .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Inc | .Dec | .Neg if j.notes[(ip - j.start).to_u64()] == IC_BIG => {
+            let (what, two): (u32, bool) = match i.op {
+                .Add => (0, true)
+                .Sub => (1, true)
+                .Mul => (2, true)
+                .BitAnd => (3, true)
+                .BitOr => (4, true)
+                .BitXor => (5, true)
+                .Shl => (6, true)
+                .Shr => (7, true)
+                .Div => (13, true)
+                .Mod => (14, true)
+                .Inc => (9, false)
+                .Dec => (10, false)
+                _ => (11, false)
+            }
+            j.with_big(what, b, if two { c } else { NONE })
+            j.set_as(a, V_BIG, RAX)
+        }
+        .ToNumeric if j.tag(b) == V_BIG => if a != b {
+            j.take(a, REGS, at_reg(b))
+            j.learn(a, V_BIG, NONE)
         }
         .Add if j.notes[(ip - j.start).to_u64()] == IC_ODD => {
             j.glue(b, c)
@@ -5426,6 +5491,32 @@ fn Comper.call_native(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
         }
         j.s.load32(RAX, REGS, at_val(b + 1))
         return j.set_as(a, V_OBJ, RAX)
+    }
+    if c >= 2 && what is .BigInt_asUintN | .BigInt_asIntN || c >= 1 && what is .BigInt || c >= 1 && what is .Number && j.tag(b + 2) == V_BIG {
+        if what is .Number {
+            j.with_big(18, b + 2, NONE)
+            let y = j.fresh()
+            j.s.rr(0, false, XORPS, y, y)
+            j.s.rr(0xf2, true, 0x0f2a, y, RAX)
+            return j.set_num(a, y)
+        }
+        if !(what is .BigInt) && j.tag(b + 3) != V_BIG {
+            j.s.is8(REGS, at_reg(b + 3), V_BIG)
+            j.out_if(CC_NE)
+        }
+        // How many bits, or what the number is, if that is a whole one.
+        let x = j.num(b + 2)
+        j.s.rr(0xf2, true, 0x0f2c, RDX, x)
+        j.s.rr(0, false, XORPS, 0, 0)
+        j.s.rr(0xf2, true, 0x0f2a, 0, RDX)
+        j.s.rr(0x66, false, UCOMISD, 0, x)
+        j.out_if(CC_P)
+        j.out_if(CC_NE)
+        j.alone()
+        if !(what is .BigInt) { j.s.load32(RAX, REGS, at_val(b + 3)) }
+        j.stub(BIGS + (if what is .BigInt { 15u64 } else if what is .BigInt_asUintN { 16 } else { 17 }) * 16)
+        j.out_if(CC_B)
+        return j.set_as(a, V_BIG, RAX)
     }
     if c >= 1 && what is .Number_isInteger { return j.is_int(a, b + 2, false) }
     if c >= 1 && what is .Number_isSafeInteger { return j.is_int(a, b + 2, true) }

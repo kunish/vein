@@ -1231,6 +1231,14 @@ pub fn Heap.atom_big(mut h: Heap, atom: u32) -> u32 {
 
 pub fn Heap.big(mut h: Heap, move n: Big) -> Value {
     h.debt += 64 + n.more.len() * 8
+    if h.free_bigs.len() == 0 {
+        // Several at once: machine code takes them from there.
+        for _ in 0..128 {
+            h.free_bigs.push(h.bigs.len().to_u32())
+            h.bigs.push(Big.zero())
+            h.big_marks.push(false)
+        }
+    }
     if h.free_bigs.len() != 0 {
         let id = h.free_bigs.pop() ?? 0
         h.young_bigs.push(id)
