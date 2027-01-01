@@ -421,6 +421,9 @@ fn parts_of(op: Op) -> u32 {
 }
 
 /// Which registers somebody may still read, by instruction: a set of bits before each.
+/// The same for one instruction: behind what an array has already goes all of another.
+fn parts_in(i: Ins) -> u32 { if i.op is .PushAll && i.c != 3 { R_A | R_B } else { parts_of(i.op) } }
+
 struct Lives { words: u64, bits: Vec<u64> }
 
 fn Lives.has(l: Lives, k: u32, r: u32) -> bool { l.bits[k.to_u64() * l.words + r.to_u64() / 64] >> (r & 63) & 1 != 0 }
@@ -462,7 +465,7 @@ fn Comper.lives(j: Comper, p: Prog, fun: u32) -> Lives {
         while k != 0 {
             k -= 1
             let i = j.code[k]
-            let m = parts_of(i.op)
+            let m = parts_in(i)
             if i.op is .Jmp | .Ret | .RetUndef | .Throw { for w in 0..words { now[w] = 0 } }
             if jumps(i.op) && i.c >= j.start && i.c - j.start < n.to_u32() {
                 let t = (i.c - j.start).to_u64()
@@ -489,7 +492,7 @@ fn Comper.lives(j: Comper, p: Prog, fun: u32) -> Lives {
             if i.op is .Closure || i.op is .Rest && j.ctx[k] != 0 {
                 now[i.a.to_u64() / 64] &= ~(1u64 << (i.a & 63))
                 for r in j.taken_by(p, k.to_u32()) { put_bit(mut now, r) }
-            } else if m & R_ALL != 0 || i.op is .PushAll && i.c != 3 || i.op is .Rest { for w in 0..words { now[w] = 0xffff_ffff_ffff_ffff } }
+            } else if m & R_ALL != 0 || i.op is .Rest { for w in 0..words { now[w] = 0xffff_ffff_ffff_ffff } }
             for r in extra[j.ctx[k].to_u64()] { put_bit(mut now, r) }
             // Nothing else ever stands where `this` came; a trace of the stack looks at it, and `new` gives it back.
             put_bit(mut now, 0)
@@ -569,7 +572,7 @@ fn Best.able(b: Best, j: Comper, p: Prog, k: u32) -> bool {
         }
         .Rest => j.ctx[x] != 0 && j.looks[x].shape != NONE
         .InstanceOf => j.looks[x].shape != NONE
-        .PushAll => i.c == 3 && j.looks[x].shape != NONE
+        .PushAll => j.looks[x].shape != NONE && (i.c == 3 || (i.c == 0 || i.c == 2) && b.of_new(j, k))
         // Whoever is not in a loop does that.
         .Drop | .Gift | .Ask | .Take | .Leave => true
         .CallArr => j.begins[x] != NONE
@@ -995,7 +998,7 @@ fn Best.name(mut b: Best, j: Comper, p: Prog, l: Lives) {
         if b.blks[x].order == NONE { continue }
         for k in b.blks[x].from..b.blks[x].to {
             let i = j.code[k.to_u64()]
-            let m = parts_of(i.op)
+            let m = parts_in(i)
             if m & (R_A | W_A) != 0 || i.op is .Closure { b.reg(i.a) }
             if m & R_B != 0 { b.reg(i.b) }
             if m & R_C != 0 { b.reg(i.c) }
@@ -1017,7 +1020,7 @@ fn Best.name(mut b: Best, j: Comper, p: Prog, l: Lives) {
         for k in b.blks[x].from..b.blks[x].to {
             let i = j.code[k.to_u64()]
             let list: Vec<u32> = []
-            if (parts_of(i.op) & W_A != 0 || i.op is .Closure) && !(i.op is .New) { list.push(i.a) }
+            if (parts_in(i) & W_A != 0 || i.op is .Closure) && !(i.op is .New) { list.push(i.a) }
             if i.op is .IterInit { list.push(i.a + 1) }
             if i.op is .IterNext { list.push(i.b + 1) }
             // Arguments that a function put in was not given.
@@ -1066,7 +1069,7 @@ fn Best.name(mut b: Best, j: Comper, p: Prog, l: Lives) {
         b.blks[x.to_u64()].ins = ins
         for k in from..b.blks[x.to_u64()].to {
             let i = j.code[k.to_u64()]
-            let m = parts_of(i.op)
+            let m = parts_in(i)
             let at = (k - b.lo).to_u64()
             if b.away[at] {
                 // What it reads it finds in memory.
@@ -1417,7 +1420,7 @@ fn Best.hoped(b: Best, j: Comper, r: u32, want: u32) -> u32 {
     while k != 0 {
         k -= 1
         let i = j.code[k.to_u64()]
-        if parts_of(i.op) & W_A == 0 || i.a != reg { continue }
+        if parts_in(i) & W_A == 0 || i.a != reg { continue }
         if i.op is .Mov {
             reg = i.b
             continue

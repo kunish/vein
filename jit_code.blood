@@ -1429,7 +1429,7 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
         j.held = (NONE, NONE)
         j.one(p, ip, i)
         // What the interpreter puts there instead is no different.
-        let m = parts_of(i.op)
+        let m = parts_in(i)
         if !mild(i.op) || m & (R_ALL | W_PAIR) != 0 { j.atoms.clear() } else if m & W_A != 0 {
             let left: Vec<u32> = []
             for r in j.atoms { if r != i.a { left.push(r) } }

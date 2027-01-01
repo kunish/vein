@@ -2458,6 +2458,13 @@ fn Vm.look_at(mut vm: Vm, op: Op, k: Cache, plain: bool, ip: u32) -> Found {
         vm.h.pinned.push(root)
         return Found { shape: root, to: root, slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false }
     }
+    if op is .PushAll && k.shape == NONE && !plain && vm.iter_epoch == vm.h.epoch {
+        // Machine code knew what to do from elsewhere: most likely it is an array like any other.
+        let root = vm.h.roots[vm.protos[P_ARRAY].to_u64()]
+        if vm.home != 0.0 || root == NONE || vm.h.shapes[root.to_u64()].dict { return none }
+        vm.h.pinned.push(root)
+        return Found { shape: root, to: NONE, slot: 0, holder: NONE, family: 0, grown: 0, sure: false, asked: false }
+    }
     if plain || k.shape >= IC_CALL { return none }
     let s = k.shape.to_u64()
     if op is .Regex {
@@ -2652,7 +2659,7 @@ fn moved(i: Ins, by: u32) -> Option<Ins> {
         .Jmp | .Nop | .Ask => {}
         .IterClose => a += by
         .IterRes | .JTrue | .JFalse | .JNullish | .JNotNullish | .JNotUndef | .JUndef | .JNull | .JNotNull | .Undef | .Null | .True | .False | .Hole | .Num | .Int | .Str | .Big | .NewCell | .FreshCell | .GetUp | .CheckHole | .Closure | .Rest | .Keep | .Drop | .Gift | .GetGlobal | .Object | .Array | .Make | .Regex | .Throw | .NoParts | .SelfThis => a += by
-        .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .Mov | .GetCell | .SetCell | .InitCell | .Lend | .Take | .Leave | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .Plus | .BitNot | .IterInit | .IterNext | .PairNext | .Typeof | .ToStr | .ToNumeric | .Inc | .Dec | .Get | .GetSuper | .GetLen | .Push | .Call | .CallArr | .New => {
+        .JLt | .JNLt | .JLe | .JNLe | .JSEq | .JSNe | .Mov | .GetCell | .SetCell | .InitCell | .Lend | .Take | .Leave | .AddN | .SubN | .BitAndN | .ShrN | .Not | .Neg | .Plus | .BitNot | .IterInit | .IterNext | .PairNext | .Typeof | .ToStr | .ToNumeric | .Inc | .Dec | .Get | .GetSuper | .GetLen | .Push | .PushAll | .Call | .CallArr | .New => {
             a += by
             b += by
         }
@@ -2800,7 +2807,7 @@ fn Vm.giver_of(vm: Vm, p: Prog, u: Unfolded, here: u64, r: u32) -> (u32, u32) {
         k -= 1
         let x = u.code[k]
         if x.op is .Closure && x.a == r { return (x.b, NONE) }
-        let m = parts_of(x.op)
+        let m = parts_in(x)
         if m & (W_A | W_PAIR) == 0 || x.a != r && (m & W_PAIR == 0 || x.a + 1 != r) { continue }
         if x.op is .Mov {
             r = x.b

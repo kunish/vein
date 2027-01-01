@@ -1515,6 +1515,32 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             made = b.need(b.val_of(ub), T_OBJ)
             if b.newly(made) == NONE { let _ = b.step(.KindIs, o, NONE, NONE, K_ARRAY.to_u64(), 0, NONE) }
         }
+        .PushAll => {
+            // Only what was made in here as well: then it is known how many there are.
+            let (n, from) = (b.val_of(ua), b.need(b.val_of(ub), T_OBJ))
+            let (x, y) = (b.own(n, K_ARRAY), b.own(from, K_ARRAY))
+            if x == NONE || y == NONE || b.fresh[x.to_u64()].head.count + b.fresh[y.to_u64()].head.count >= 100 {
+                let _ = b.stop()
+                return
+            }
+            let _ = b.step(.Same, NONE, NONE, NONE, 0, 0, NONE)
+            let list: Vec<u32> = []
+            for s in 0..b.fresh[y.to_u64()].head.count { list.push(b.content(from, s)) }
+            for v in list {
+                if v == NONE || b.is(v).t == T_REST {
+                    let _ = b.stop()
+                    return
+                }
+            }
+            let h = b.fresh[x.to_u64()].head
+            let at = h.count
+            h.count += list.len().to_u32()
+            b.becomes(x, h)
+            for v in list {
+                b.fill_item(n, at, v)
+                at += 1
+            }
+        }
         .Call | .CallArr if j.begins[k.to_u64()] != NONE => {
             let w = j.begins[k.to_u64()].to_u64()
             let o = b.need(b.val_of(ub), T_OBJ)
