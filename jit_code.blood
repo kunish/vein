@@ -187,6 +187,10 @@ struct Comper {
     polls: Vec<(u32, u32, u32)>
     /// The same for loops that went round often in code that was not made as well as it may be: the jump, the instruction.
     rounds: Vec<(u32, u32)>
+    /// The calls so far that had never been done when this was compiled.
+    blanks: Vec<u32>
+    /// Where the countdowns of this function are, or 0.
+    counter: u32
     /// Entries that have to check first what the code there takes for granted.
     backs: Vec<(u32, u32)>
     state: Vec<Known>
@@ -601,14 +605,17 @@ fn Comper.go(mut j: Comper, ip: u32, to: u32) {
         j.s.rm(0, true, 0x3b, RAX, RBX, j.l.limit)
         let p = j.s.jcc(CC_A)
         j.polls.push((p, ip, j.s.at()))
-        if j.count != 0 && !j.best {
+        // The best code is as good as it gets, unless it was made before something in this loop was ever called.
+        let blind = false
+        if j.best { for k in j.blanks { if k >= to { blind = true } } }
+        if j.counter != 0 && (!j.best || blind) {
             // sub dword [rip + counter], 1
             j.s.b(0x83)
             j.s.b(0x2d)
             let at = j.s.at()
             j.s.d(0)
             j.s.b(1)
-            j.s.aim(at, j.count + ROUNDS.to_u32() - j.org - 1)
+            j.s.aim(at, j.counter + ROUNDS.to_u32() - j.org - 1)
             j.rounds.push((j.s.jcc(CC_E), ip))
         }
     }
@@ -1401,6 +1408,7 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
     j.jumps = []
     j.polls = []
     j.rounds = []
+    j.blanks = []
     j.outs = []
     j.backs = []
     j.doors = []
@@ -1529,7 +1537,7 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
     for (from, ip) in std.mem.take(mut j.rounds) {
         // It may be compiled better.
         j.s.land(from)
-        j.s.put(RBX, MORE, fun + 1)
+        j.s.put(RBX, if j.best { AGAIN } else { MORE }, fun + 1)
         j.leave(ip)
     }
     j.look_up_views()
@@ -4624,6 +4632,7 @@ fn Comper.call(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
         // Never run before. The interpreter does it the first time and writes down what was called: else nobody would ever know.
         j.s.is32(ICS, (j.real(ip) + 1) * 16 + l.cshape, NONE)
         j.out_if(CC_E)
+        j.blanks.push(ip)
     }
     j.call_of(p, ip, a, b, c, fun, if j.plain { NONE } else { j.callees[k] }, j.direct[k])
 }

@@ -46,7 +46,7 @@ began = int(time.time()); one = make(); two = make()
 while two[0] >> 32 == one[0] >> 32: two = make()
 keys = (keys[0], keys[-1]); hidden = lambda p, q: None not in keys and all(1 << 32 < plain(v) ^ k < 1 << 47 for v, k in zip((p, q), keys))
 assert one[1] == two[1] and [(k, len(v)) for k, v in one[2].items()] == [(k, len(v)) for k, v in two[2].items()], "two runs were not alike"
-places, body, left, lows, shift, guards, halves, askew, thirds = [], [], [], [], two[0] - one[0], 0, 0, set(), set()
+places, body, left, lows, shift, guards, halves, askew, thirds, pairs = [], [], [], [], two[0] - one[0], 0, 0, set(), set(), set()
 for off, x in one[2].items():
     y = two[2][off]; x = bytearray(x)
     if x != y:
@@ -91,6 +91,8 @@ for off, x in one[2].items():
             if q - p != shift and p >> 40 & 0xffff == q >> 40 & 0xffff == 0 and (q & (1 << 40) - 1) - (p & (1 << 40) - 1) == shift >> 8 and 0 <= (p & (1 << 40) - 1) - (one[0] >> 8) < len(b) >> 7 and len(askew | {p & (1 << 40) - 1}) < 4: askew.add(p & (1 << 40) - 1); struct.pack_into("<Q", x, 8 * i, p >> 56 << 56 if p >> 56 == q >> 56 else 0); continue
             # Or the lower half of an address in a library, before a small field that is the same: libraries lie elsewhere every time, but by whole pages. More than a few would be something real.
             if q - p != shift and p >> 32 == q >> 32 < 1 << 16 and (p ^ q) & 0xfff == 0 and p & 0xfff and len(lows) < 4: lows.append(off + 8 * i); struct.pack_into("<Q", x, 8 * i, p >> 32 << 32); continue
+            # The same where the small field is two bytes long and the rest is from another such address, which began one byte earlier: its page is another, and its place in there the same. More than a few different ones would be something real.
+            if q - p != shift and p >> 32 & 0xfffff == q >> 32 & 0xfffff and p >> 52 != q >> 52 and (p ^ q) & 0xfff == 0 and p & 0xfff and len(pairs | {p & 0xfff}) < 3: pairs.add(p & 0xfff); struct.pack_into("<Q", x, 8 * i, (p >> 32 & 0xffff) << 32); continue
             # Or its lower three bytes, where a field that is the same was put over the fourth: as far from where the stack begins in both runs.
             if q - p != shift and p >> 24 == q >> 24 < 1 << 40 and abs(((p - one[4]) - (q - two[4]) + (1 << 23) & 0xffffff) - (1 << 23)) < 1 << 12: struct.pack_into("<Q", x, 8 * i, p >> 24 << 24); continue
             # The same of one in the program or a library, which lie elsewhere every time, but by whole pages. More than a few different ones would be something real.
