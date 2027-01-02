@@ -20,6 +20,10 @@ let seen = ''; for (let r = 0; r < 60; r++) { const list = makers.map((m, k) => 
 const box = vm.createContext({ out: [] }), make = vm.runInContext('(x) => [x]', box), run = vm.runInContext('(f, n) => { let k = 0; for (let i = 0; i < n; i++) if (f(i) instanceof Array) k++; return k }', box), here = (x: number) => [x]
 const mine = (f: any, n: number) => { let k = 0; for (let i = 0; i < n; i++) if (f(i) instanceof Array) k++; return k }
 const counts = [0, 0, 0, 0]; for (let r = 0; r < 200; r++) { counts[0] += mine(here, 30); counts[1] += mine(make, 30); counts[2] += run(here, 30); counts[3] += run(make, 30) } say(counts)
+// The same text in both realms, which calls the same function from either.
+const text = new vm.Script('(f, n) => { let r; for (let i = 0; i < n; i++) r = f(i); return r }'), ways = [text.runInThisContext(), text.runInContext(box)], from = [0, 0]
+for (let r = 0; r < 2000; r++) for (const k of [0, 1]) if (ways[k](here, 20) instanceof Array) from[k]++; say(from)
+
 // The library's own functions are there once for each realm, from the same text.
 const maps = [[1, 2, 3], vm.runInContext('[1, 2, 3]', box)], kinds = [0, 0, 0]
 for (let r = 0; r < 3000; r++) for (const list of maps) for (const f of [here, make]) { const got = list.map(f); if (got instanceof Array) kinds[0]++; if (got[0] instanceof Array) kinds[1]++; if (got[2][0] === 3) kinds[2]++ } say(kinds)
@@ -30,7 +34,7 @@ for (let r = 0; r < 500; r++) for (const f of [gen, later, (a: number) => [a]] a
 const fails = (a: number) => { if (a % 7 === 3) throw new Error('no ' + a); return a }; let caught = 0, fine = 0
 for (let r = 0; r < 3000; r++) try { fine += call(r % 2 ? fails : all[0], r) } catch (e: any) { if (e.message === 'no ' + r) caught++ } say(caught, fine)
 const down = (f: any, n: number): number => n === 0 ? 0 : 1 + f(f, n - 1); say(call(down, down, 3000)); let deep = 0; const on = (f: any): any => { deep++; return f(f) + 1 }; try { call(on, on) } catch (e: any) { say(e.constructor.name, deep > 1000) }
-for (const bad of [undefined, null, 3, 'x', {}, class A {}] as any[]) for (let r = 0; r < 60; r++) try { call(bad) } catch (e: any) { if (r === 59) say(e.constructor.name) }
+for (const no of [undefined, null, 3, 'x', {}, class A {}] as any[]) for (let r = 0; r < 60; r++) try { call(no) } catch (e: any) { if (r === 59) say(e.constructor.name) }
 
 // Whole numbers that a loop keeps while others are called, on the way to what does not fit any more, and minus zero.
 const keep = (f: any, from: number, by: number, n: number) => { let a = from, b = -from, c = 0, d = 1; for (let i = 0; i < n; i++) { f(i); a += by; b -= by; c ^= i; d = d * 3 & 0xffff; if (i % 50 === 49) f(c) } return [a, b, c, d, Object.is(b, -0)].join() }
