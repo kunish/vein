@@ -101,6 +101,13 @@ for off, x in one[2].items():
             if q - p != shift and p >> 24 == q >> 24 < 1 << 40 and (p ^ q) & 0xfff == 0 and p & 0xfff and len(thirds | {p & 0xffffff}) < 5: thirds.add(p & 0xffffff); struct.pack_into("<Q", x, 8 * i, p >> 24 << 24); continue
             # Or its upper four, where such a field was put over the first of them.
             if q - p != shift and p >> 32 == q >> 32 and p & 255 == q & 255 and all(abs((v >> 8 & 0xffffff) - (at >> 24 & 0xffffff)) < 2 for v, at in ((p, one[4]), (q, two[4]))): struct.pack_into("<Q", x, 8 * i, p & ~0xffffff00); continue
+            # Or the second to fourth byte of one in the program with a small field behind them that is the same, and as the last byte the first of an address on the stack:
+            # the three are as far apart as the program lies in the two runs, and the last one is as far apart as the stack.
+            low = (p >> 56) - (q >> 56) & 255 in (0, one[4] - two[4] & 255)
+            if q - p != shift and low and p >> 24 & 0xffffffff == q >> 24 & 0xffffffff < 256 and (q - p - (shift >> 8)) & 0xffffff == 0 and (p - (one[0] >> 8)) & 0xffffff < len(b) >> 7:
+                struct.pack_into("<Q", x, 8 * i, (p & 0xff000000) | (p >> 56 << 56 if p >> 56 == q >> 56 else 0)); continue
+            # Or the upper bytes of an address on the stack, and as the last byte the first of another.
+            if q - p != shift and low and all(abs(((v & (1 << 56) - 1) << 8) - at) < 1 << 20 for v, at in ((p, one[4]), (q, two[4]))): struct.pack_into("<Q", x, 8 * i, 0); continue
             assert q - p == shift, f"not alike at {off + 8 * i:#x}: {p:#x} {q:#x}"
             places.append(off // 8 + i); struct.pack_into("<Q", x, 8 * i, p - one[0])
     body.append((off, x))
