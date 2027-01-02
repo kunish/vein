@@ -2815,6 +2815,16 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             }
             if a != b { j.take(a, REGS, at_reg(b)) }
         }
+        .HasPriv if j.notes[(ip - j.start).to_u64()] != NONE && !j.plain => {
+            j.need(c, V_OBJ)
+            j.object(RSI, c)
+            j.s.is32(RSI, l.shape, j.notes[(ip - j.start).to_u64()])
+            j.out_if(CC_NE)
+            j.forget(a)
+            j.set_tag(a, V_BOOL)
+            j.s.put(REGS, at_val(a), j.steps[(ip - j.start).to_u64()].1)
+            j.learn(a, V_BOOL, NONE)
+        }
         .In => {
             j.need(c, V_OBJ)
             j.need(b, V_STR)

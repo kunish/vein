@@ -312,7 +312,8 @@ fn Vm.get_op(mut vm: Vm, mut p: Prog, a: u64, v: Value, key: u32) -> bool needs 
                     return false
                 }
             } else if k.epoch == vm.h.epoch {
-                if vm.ic[vm.ip].shape == NONE { vm.ic[vm.ip] = k }
+                // A note from before something changed would be in the way for ever: machine code looks there first.
+                if vm.ic[vm.ip].shape == NONE || vm.ic[vm.ip].shape == s && vm.ic[vm.ip].holder != NONE { vm.ic[vm.ip] = k }
                 vm.regs[a] = vm.h.slot(k.holder.to_u64(), k.slot.to_u64())
                 return false
             }
@@ -567,8 +568,9 @@ fn Vm.set_idx(mut vm: Vm, mut p: Prog, v: Value, k: Value, x: Value) needs { Hos
             vm.learn_for_all(name | POLY_SET, Cache { shape: s, slot: at & 0xffffff, holder: NONE, epoch: 0 })
             return
         }
-        if at == NONE && vm.h.atoms.kinds[name.to_u64()] is .Text | .Symbol {
-            let up = vm.h.proto(o)
+        if at == NONE && vm.h.atoms.kinds[name.to_u64()] is .Text | .Symbol | .Own {
+            // A hidden name is never looked for in what it inherits from.
+            let up = if vm.h.atoms.kinds[name.to_u64()] is .Own { NONE } else { vm.h.proto(o) }
             while up != NONE && vm.h.objs[up.to_u64()].kind is .Plain {
                 let held = vm.h.find(up, name)
                 if held != NONE {

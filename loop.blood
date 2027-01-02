@@ -1394,7 +1394,14 @@ fn Vm.rare(mut vm: Vm, mut p: Prog, i: Ins, base: u64) -> Next needs { Host } fa
         }
         .HasPriv => {
             let o = if vm.regs[c] is .Obj(o) { o } else { let msg = "Cannot use 'in' operator to search for '${vm.name_of(i.b)}' in ${vm.to_text(mut p, vm.regs[c]) ?? "value"}"; fail vm.type_error(mut p, msg) }
-            vm.regs[a] = .Bool(vm.private_on(p, o, i.b) != NONE)
+            let has = vm.private_on(p, o, i.b) != NONE
+            vm.regs[a] = .Bool(has)
+            // All that look like this one have it, or none.
+            let s = vm.h.objs[o.to_u64()].shape
+            if vm.ic[vm.ip].shape != s && !vm.h.shapes[s.to_u64()].dict && vm.cacheable(o) {
+                if vm.ic[vm.ip].shape != NONE { vm.news(vm.ip) }
+                vm.ic[vm.ip] = Cache { shape: s, slot: if has { 1 } else { 0 }, holder: NONE, epoch: vm.ic[vm.ip].epoch }
+            }
         }
         .PushHole => if vm.regs[a] is .Obj(o) { vm.h.rest[o.to_u64()].elems.push(.Hole) }
         .PushAll if i.c == 3 => {

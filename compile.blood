@@ -911,7 +911,8 @@ fn Comp.finish(mut c: Comp, fun: u32) -> u32 fails { SyntaxFault } {
     let withs = c.withs
     let extra = fun != 0 && flags & FN_SLOPPY != 0 && c.t.has_eval(fun)
     // Things only a rest parameter or `arguments` can see must be fetched before locals overwrite them.
-    let args = flags & FN_ARROW == 0 && fun != 0 && c.t.mentioned(A_ARGUMENTS, start, end)
+    // The function that sets the fields of a class spans all of it, and may not use them itself.
+    let args = flags & FN_ARROW == 0 && fun != 0 && !(c.t.funs[f].kind is .FieldInit) && c.t.mentioned(A_ARGUMENTS, start, end)
     if args {
         let shared = c.boxed(A_ARGUMENTS, fun, 0, true, start, end)
         let r = c.declare(A_ARGUMENTS, if shared { .Cell } else { .Reg }, 0, 0)

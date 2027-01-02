@@ -3409,7 +3409,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
             vm.keep_number(k2.slot)
             known = k2.slot
             steps.push((vm.viewer.shape, vm.viewer.what))
-        } else if i.op is .IterInit && i.c == 0 && note == IC_TABLE { steps.push((NONE, k2.slot)) } else { steps.push((NONE, 0)) }
+        } else if i.op is .IterInit && i.c == 0 && note == IC_TABLE || i.op is .HasPriv { steps.push((NONE, k2.slot)) } else { steps.push((NONE, 0)) }
         nats.push(if nat != NONE { (nat, k2.slot) } else { (NONE, NONE) })
         supers.push(up)
         notes.push(note)
