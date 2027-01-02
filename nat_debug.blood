@@ -139,7 +139,7 @@ fn Vm.will_catch(mut vm: Vm, p: Prog) -> bool {
         }
         if f.gen != NONE && vm.not_waited(f.gen) { return vm.waiter(f.gen) != NONE }
         if f.gen != NONE && vm.h.objs[f.gen.to_u64()].flags & (F_CTOR | F_DERIVED) != 0 { return vm.owes(f.gen) is .Obj(q) && vm.waiter(q) != NONE }
-        ip = vm.real(f.ret)
+        ip = vm.real(f.ret())
     }
     false
 }
@@ -317,7 +317,7 @@ fn n_X_debugErrors(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fai
 /// The instruction frame `i` of the stopped program is at.
 fn Vm.stopped_at(vm: Vm, i: u64) -> u64 {
     if i + 1 >= vm.dbg.top { vm.dbg.at } else {
-        let r = vm.real(vm.frames[i + 1].ret)
+        let r = vm.real(vm.frames[i + 1].ret())
         if r == 0 { 0 } else { r - 1 }
     }
 }

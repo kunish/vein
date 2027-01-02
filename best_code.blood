@@ -319,6 +319,17 @@ fn Comper.no_minus(mut j: Comper, mut w: Scribe, x: u32, snap: u32) {
     j.s.land(fine)
 }
 
+/// Writes all values of a list to the registers they belong to.
+fn Comper.store_all(mut j: Comper, b: Best, list: Vec<(u32, u32)>) {
+    j.writing = true
+    j.same = NONE
+    for (r, m) in list {
+        if held(b.is(m).t) != H_INT && !const_step(b.is(m).op) { j.same = NONE }
+        j.store(b, m, REGS, NONE, at_reg(r))
+    }
+    j.writing = false
+}
+
 /// Writes a step's value to memory, with its kind. Uses rdx, xmm0 and xmm1.
 fn Comper.store(mut j: Comper, b: Best, n: u32, base: u32, index: u32, disp: u32) {
     let x = b.is(n)
@@ -349,8 +360,11 @@ fn Comper.store(mut j: Comper, b: Best, n: u32, base: u32, index: u32, disp: u32
     match h {
         H_DBL => j.mem(0xf2, false, MOVSD_SAVE, r, base, index, disp + 8)
         H_INT => {
-            j.s.rr(0, false, XORPS, 0, 0)
-            j.s.rr(0xf2, false, 0x0f2a, 0, r)
+            if !j.writing || j.same != n {
+                j.s.rr(0, false, XORPS, 0, 0)
+                j.s.rr(0xf2, false, 0x0f2a, 0, r)
+            }
+            j.same = n
             j.mem(0xf2, false, MOVSD_SAVE, 0, base, index, disp + 8)
         }
         _ => j.mem(0, true, 0x89, r, base, index, disp + 8)
@@ -427,17 +441,25 @@ fn Comper.put_step(mut j: Comper, b: Best, mut w: Scribe, n: u32) {
         .Home => j.fetch(b, mut w, n, REGS, NONE, at_reg(x.imm.to_u32()), false)
         .Back if x.x != NONE => j.fetch(b, mut w, n, REGS, NONE, at_reg(x.imm.to_u32()), false)
         .Back => {
-            let at = at_reg(x.imm.to_u32())
+            let r = x.imm.to_u32()
+            let at = at_reg(r)
+            let k = NONE
+            if b.still.contains(n) { for q in 0..j.own.len() { if j.own[q] == r { k = q.to_u32() } } }
             match held(x.t) {
                 H_DBL => {
                     let to = b.goal(n, 0)
                     j.s.rm(0xf2, false, MOVSD_LOAD, to, REGS, at + 8)
                     j.keep_from(b, n, to)
                 }
+                H_INT if k != NONE => {
+                    let to = b.goal(n, RAX)
+                    j.s.load32(to, RBP, l.fown + k * 4)
+                    j.keep_from(b, n, to)
+                }
                 H_INT => {
-                    j.s.rm(0xf2, false, MOVSD_LOAD, 1, REGS, at + 8)
-                    j.s.rr(0xf2, false, 0x0f2c, RAX, 1)
-                    j.keep_from(b, n, RAX)
+                    let to = b.goal(n, RAX)
+                    j.s.rm(0xf2, false, 0x0f2c, to, REGS, at + 8)
+                    j.keep_from(b, n, to)
                 }
                 H_ANY => {
                     let to = b.goal(n, 0)
@@ -1747,31 +1769,43 @@ fn Comper.apart(mut j: Comper, p: Prog, k: u32) {
     j.one(p, ip, j.code[k.to_u64()])
     j.odd = false
     let slow = std.mem.take(mut j.slow)
+    if j.later.len() == 0 && j.views.len() == 0 && j.asides.len() == 0 {
+        if slow.len() != 0 { j.aside.push((slow, k, j.s.at())) }
+        j.state = []
+        return
+    }
     let ends: Vec<u32> = [j.s.jmp()]
     for x in std.mem.take(mut j.later) {
         j.long_way(x)
         slow.append_move(move std.mem.take(mut j.slow))
     }
-    if slow.len() != 0 {
-        for at in slow { j.s.land(at) }
-        if does(j.code[k.to_u64()].op) {
-            let w = j.ctx[k.to_u64()]
-            if w != 0 {
-                j.mat(w)
-                j.s.lea(REGS, REGS, at_reg(j.within[w.to_u64()].off))
-            }
-            j.s.set(RAX, j.real(ip))
-            j.stub(SLOW)
-            if w != 0 {
-                j.s.lea(REGS, REGS, 0 - at_reg(j.within[w.to_u64()].off))
-                j.unmat(ip)
-            }
-            ends.push(j.s.jmp())
-        } else { j.leave(ip) }
-    }
+    if slow.len() != 0 && j.by_hand(slow, k) { ends.push(j.s.jmp()) }
     j.look_up_views()
     j.land_all(ends)
     j.state = []
+}
+
+/// Lets the interpreter do instruction `k`; whether it goes on behind that afterwards.
+@overflow(wrap)
+fn Comper.by_hand(mut j: Comper, slow: Vec<u32>, k: u32) -> bool {
+    let ip = j.start + k
+    for at in slow { j.s.land(at) }
+    if !does(j.code[k.to_u64()].op) {
+        j.leave(ip)
+        return false
+    }
+    let w = j.ctx[k.to_u64()]
+    if w != 0 {
+        j.mat(w)
+        j.s.lea(REGS, REGS, at_reg(j.within[w.to_u64()].off))
+    }
+    j.s.set(RAX, j.real(ip))
+    j.stub(SLOW)
+    if w != 0 {
+        j.s.lea(REGS, REGS, 0 - at_reg(j.within[w.to_u64()].off))
+        j.unmat(ip)
+    }
+    true
 }
 
 fn Comper.put_loop(mut j: Comper, p: Prog, b: Best, mut w: Scribe) {
@@ -1783,7 +1817,16 @@ fn Comper.put_loop(mut j: Comper, p: Prog, b: Best, mut w: Scribe) {
         if b.texts[x.to_u64()] { q.kind = Q_TEXT }
         for m in b.blks[x.to_u64()].nodes { if b.needed[m.to_u64()] && !(q.kind == Q_TEXT && m == q.a) {
             if b.is(m).op is .Away {
-                for (r, y) in b.snaps[b.is(m).x.to_u64()].list { j.store(b, y, REGS, NONE, at_reg(r)) }
+                j.own = []
+                j.store_all(b, b.snaps[b.is(m).x.to_u64()].list)
+                for (r, y) in b.snaps[b.is(m).x.to_u64()].list {
+                    // A loop that counts would wait for the way to a double and back in each round.
+                    if j.own.len() < 4 && held(b.is(y).t) == H_INT && !const_step(b.is(y).op) && b.needed[y.to_u64()] && b.asked_back(x, m, r) {
+                        let from = j.whole_of(b, y, RDX)
+                        j.s.save32(RBP, j.l.fown + j.own.len().to_u32() * 4, from)
+                        j.own.push(r)
+                    }
+                }
                 j.apart(p, b.is(m).imm.to_u32())
             } else { j.put_step(b, mut w, m) }
         } }
@@ -1819,16 +1862,34 @@ fn Comper.put_loop(mut j: Comper, p: Prog, b: Best, mut w: Scribe) {
             for at in list { if to & OUT != 0 { w.outs[out.to_u64()].push(at) } else { w.ways.push((at, b.through(to))) } }
         }
     }
+    for (slow, k, on) in std.mem.take(mut j.aside) {
+        if j.by_hand(slow, k) {
+            let back = j.s.jmp()
+            j.s.aim(back, on)
+        }
+    }
     for (at, x) in w.ways { j.s.aim(at, w.at[x.to_u64()]) }
     for n in 0..b.snaps.len() {
         if w.outs[n].len() == 0 { continue }
         for at in w.outs[n] { j.s.land(at) }
-        for (r, m) in b.snaps[n].list { j.store(b, m, REGS, NONE, at_reg(r)) }
+        j.store_all(b, b.snaps[n].list)
         if b.snaps[n].odd != 0 { j.miscounted(b, n) }
         j.s.load(ICS, RBX, j.l.ic)
         let on = j.s.jmp()
         j.leaves.push((on, b.snaps[n].k))
     }
+}
+
+/// Whether register `r` is taken back, as a whole number it still is, behind the instruction that step `m` of block `x` leaves to the ordinary code.
+fn Best.asked_back(b: Best, x: u32, m: u32, r: u32) -> bool {
+    let behind = false
+    for n in b.blks[x.to_u64()].nodes {
+        if n == m { behind = true } else if behind {
+            if b.is(n).op is .Away { return false }
+            if b.is(n).op is .Back && b.is(n).imm == r.to_u64() { return b.needed[n.to_u64()] && b.still.contains(n) && held(b.is(n).t) == H_INT }
+        }
+    }
+    false
 }
 
 /// Counts a way out that should not have been taken, for the loop only if it was not long in there since the last one: then it costs

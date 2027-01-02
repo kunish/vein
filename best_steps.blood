@@ -348,6 +348,7 @@ fn Best.go_away(mut b: Best, j: Comper, k: u32) {
         b.nods.push(Nod { op: .Back, a: NONE, b: NONE, c: NONE, imm: b.regs[r].to_u64(), t, blk: b.blk, x: NONE, part: NONE })
         b.blks[b.blk.to_u64()].nodes.push(b.nods.len().to_u32() - 1)
         b.low[v] = b.nods.len().to_u32() - 1
+        if b.vals[v].kind == 3 { b.still.insert(b.low[v]) }
     }
     b.cur = next
     if out != NONE {
@@ -2207,7 +2208,7 @@ fn Comper.better_loop(j: Comper, p: Prog, l: Lives, lo: u32, hi: u32, head: u32,
             folds = false
             sure = Vec.filled(bad.len(), 0u8)
         }
-        let b = Best { flat, lo, hi, head, bad: bad.clone(), mixed: false, failed: false, regs: [], rid: [], blks: [], order: [], turns: [], vals: [], ua: [], ub: [], uc: [], ud: [], def: [], low: [], nods: [], quests: [], snaps: [], seen: Map.new(), blk: 0, k: 0, cur: [], snap: NONE, parts: [], count: 0, views: [], texts: [], far, away: Vec.filled(bad.len(), false), kept: [], needed: [], lazy: [], loc: [], line: [], at: [], slots: 0, alive: [], wide: 0, touched: [], fixes: [], into: [], careful, heed: heed.clone(), tally: 0, heads: [], fresh: [], news: [], has: [], held: [], inits: Map.new(), into_new: [], sure: sure.clone(), folds, folded: false, takes: Map.new() }
+        let b = Best { still: Set.new(), flat, lo, hi, head, bad: bad.clone(), mixed: false, failed: false, regs: [], rid: [], blks: [], order: [], turns: [], vals: [], ua: [], ub: [], uc: [], ud: [], def: [], low: [], nods: [], quests: [], snaps: [], seen: Map.new(), blk: 0, k: 0, cur: [], snap: NONE, parts: [], count: 0, views: [], texts: [], far, away: Vec.filled(bad.len(), false), kept: [], needed: [], lazy: [], loc: [], line: [], at: [], slots: 0, alive: [], wide: 0, touched: [], fixes: [], into: [], careful, heed: heed.clone(), tally: 0, heads: [], fresh: [], news: [], has: [], held: [], inits: Map.new(), into_new: [], sure: sure.clone(), folds, folded: false, takes: Map.new() }
         if !b.cut(j, p) || !b.find_turns() {
             if !folds || !(sure.contains(SURE_YES) || sure.contains(SURE_NO)) { return .None }
             // Without looking at which ways are never taken it may be a loop.

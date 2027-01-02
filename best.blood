@@ -292,6 +292,8 @@ struct Has { n: u32, slot: u32, y: u32 }
 
 /// One loop on its way to machine code.
 struct Best {
+    /// Steps that take back what an instruction of the ordinary code has left as it was.
+    still: Set<u32>
     /// Truth values and the like may come where a whole number is made of something.
     mixed: bool
     /// No loop, but what runs once from here on: up to the first instruction it can not do, or a loop.

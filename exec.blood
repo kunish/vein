@@ -6,7 +6,7 @@ pub fn Vm.run(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } 
     if vm.depth >= MAX_DEPTH {
         while vm.frames.len() != 0 {
             let f = vm.frames.pop() ?? NO_FRAME
-            vm.ip = f.ret
+            vm.ip = f.ret()
             if f.kind is .Nested { break }
         }
         fail vm.range_error(mut p, "Maximum call stack size exceeded")
@@ -28,7 +28,7 @@ pub fn Vm.run(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } 
     }
 }
 
-const NO_FRAME: Frame = Frame { fun: 0, me: NONE, base: 0, ret: 0, dst: 0, args: 0, kind: .Drop, nt: .Undef, gen: NONE, code: 0 }
+const NO_FRAME: Frame = Frame { fun: 0, me: NONE, base: 0, code: 0, back: 0, to: 0, args: 0, kind: .Drop, gen: NONE, target: NONE, own: [0; 4] }
 
 @derive(Copy)
 enum Unwound { Go, Out, Done(Value) }
@@ -44,7 +44,7 @@ fn Vm.note_throw(mut vm: Vm, p: Prog) {
             vm.threw = (p.funs[f.fun.to_u64()].file, p.pos[ip - 1])
             return
         }
-        ip = f.ret
+        ip = f.ret()
     }
 }
 
@@ -91,7 +91,7 @@ fn Vm.unwind(mut vm: Vm, mut p: Prog) -> Unwound needs { Host } {
                 let q: Value = if only { .Obj(f.gen) } else { vm.h.slot(g, 0) }
                 let e = vm.exc
                 if q is .Obj(o) { vm.reject(mut p, o, e) }
-                vm.ip = f.ret
+                vm.ip = f.ret()
                 vm.exc = .Undef
                 let v: Value = if first { q } else { .Undef }
                 if f.kind is .Nested { return .Done(v) }
@@ -104,22 +104,22 @@ fn Vm.unwind(mut vm: Vm, mut p: Prog) -> Unwound needs { Host } {
                 vm.h.rest[g].elems = []
                 vm.answer(mut p, f.gen, false, e, true)
                 vm.answer_rest(mut p, f.gen)
-                vm.ip = f.ret
+                vm.ip = f.ret()
                 return .Done(.Undef)
             }
         }
         if f.kind is .Nested {
-            vm.ip = f.ret
+            vm.ip = f.ret()
             vm.flying = true
             vm.flown = vm.exc
             return .Out
         }
-        ip = vm.real(f.ret)
+        ip = vm.real(f.ret())
     }
     .Out
 }
 
-fn Vm.deliver_plain(mut vm: Vm, f: Frame, v: Value) { if !(f.kind is .Drop) { vm.regs[f.dst] = v } }
+fn Vm.deliver_plain(mut vm: Vm, f: Frame, v: Value) { if !(f.kind is .Drop) { vm.regs[f.dst()] = v } }
 
 @inline(never)
 pub fn Vm.grow(mut vm: Vm, mut p: Prog, want: u64) needs { Host } fails { Thrown } {
@@ -256,7 +256,7 @@ pub fn Vm.enter(mut vm: Vm, mut p: Prog, at: u64, n: u32, dst: u64, kind: Fk, nt
                 }
             }
             if vm.clean { for k in base + 1 + std.num.max(n, params).to_u64()..base + regs + 1 { vm.regs[k] = .Undef } }
-            vm.frames.push(Frame { fun, me: o, base, ret: vm.ip, dst, args: n, kind, nt, gen: NONE, code: vm.jit.outer })
+            vm.frames.push(Frame.new(fun, o, base, vm.ip, dst, n, kind, nt, NONE, vm.jit.outer))
             vm.ip = p.funs[fun.to_u64()].start.to_u64()
             vm.jit_call(mut p, fun)
             true
@@ -581,11 +581,11 @@ fn Vm.leave(mut vm: Vm, mut p: Prog, v: Value) -> bool needs { Host } fails { Th
         } else {
             vm.h.rest[g].elems.clear()
             if f.kind is .Next {
-                vm.exhaust(mut p, f.ret)
+                vm.exhaust(mut p, f.ret())
                 let i = p.code[vm.ip]
                 if i.op is .Undef && i.b == 1 {
                     // For `yield*`, which has a use for what is returned.
-                    vm.regs[f.dst] = v
+                    vm.regs[f.dst()] = v
                     vm.ip = p.code[vm.ip + 1].c.to_u64()
                 }
                 return false
@@ -594,8 +594,8 @@ fn Vm.leave(mut vm: Vm, mut p: Prog, v: Value) -> bool needs { Host } fails { Th
         }
     } else if f.kind is .New && !(v is .Obj(_)) {
         r = vm.regs[f.base]
-    } else if f.kind is .Nested && vm.going == vm.frames.len() { return vm.reacted(mut p, v, f.ret) }
-    vm.deliver(mut p, f.kind, f.dst, r, f.ret)?
+    } else if f.kind is .Nested && vm.going == vm.frames.len() { return vm.reacted(mut p, v, f.ret()) }
+    vm.deliver(mut p, f.kind, f.dst(), r, f.ret())?
     f.kind is .Nested
 }
 
@@ -730,7 +730,7 @@ fn Vm.resume(mut vm: Vm, mut p: Prog, g: u32, mode: u32, v: Value, dst: u64, kin
     if vm.clean { for k in n..regs { vm.regs[base + k] = .Undef } }
     let fresh = vm.h.rest[i].num == 1.0
     vm.h.rest[i].num = 2.0
-    vm.frames.push(Frame { fun, me, base, ret: vm.ip, dst, args: 0, kind, nt: .Undef, gen: g, code: vm.jit.outer })
+    vm.frames.push(Frame.new(fun, me, base, vm.ip, dst, 0, kind, .Undef, g, vm.jit.outer))
     vm.ip = vm.h.objs[i].a.to_u64()
     if fresh { return }
     let at = p.code[vm.ip - 1]
@@ -759,7 +759,7 @@ fn Vm.gen_start(mut vm: Vm, mut p: Prog, live: u32) -> bool needs { Host } fails
     if wait { vm.h.objs[g.to_u64()].flags = F_DERIVED | vm.h.objs[g.to_u64()].flags & F_MORE } else if vm.h.objs[proto.to_u64()].high == HELPER && vm.h.objs[proto.to_u64()].kind is .Plain { vm.h.objs[g.to_u64()].high = HELPER }
     vm.frames[n].gen = g
     let f = vm.suspend(live)
-    vm.deliver(mut p, f.kind, f.dst, .Obj(g), f.ret)?
+    vm.deliver(mut p, f.kind, f.dst(), .Obj(g), f.ret())?
     f.kind is .Nested
 }
 
@@ -773,7 +773,7 @@ fn Vm.async_start(mut vm: Vm, mut p: Prog) needs { Host } {
 /// The function in `f`, that a job woke, waits again or has come to its end. True when that ends this run; false when the next job was to wake
 /// another one and that is running now: all the way out and in again would only cost time.
 fn Vm.over(mut vm: Vm, mut p: Prog, f: Frame) -> bool needs { Host } fails { Thrown } {
-    vm.ip = f.ret
+    vm.ip = f.ret()
     vm.res = .Undef
     let k = vm.job_at
     if vm.jit.pump != f.gen.to_u64() || k >= vm.jobs.len() || vm.jobs[k].what != JOB_RESUME || vm.jit.quiet == 0 || k >= 4096 { return true }
@@ -851,11 +851,11 @@ fn Vm.yield_(mut vm: Vm, mut p: Prog, v: Value, live: u32) -> bool needs { Host 
     let g = f.gen.to_u64()
     vm.h.rest[g].num = 1.5
     if f.kind is .Next {
-        vm.ip = f.ret
-        vm.regs[f.dst] = v
+        vm.ip = f.ret()
+        vm.regs[f.dst()] = v
     } else {
         let r = vm.iter_result(v, false)
-        vm.deliver(mut p, f.kind, f.dst, r, f.ret)?
+        vm.deliver(mut p, f.kind, f.dst(), r, f.ret())?
     }
     f.kind is .Nested
 }
@@ -999,7 +999,7 @@ fn Vm.await(mut vm: Vm, mut p: Prog, v: Value, live: u32) -> bool needs { Host }
         vm.carry(vm.frame, .Obj(g))
         vm.enqueue_wake(g, 0, v, .Hole)
         if f.kind is .Nested && !first { return vm.over(mut p, f)? }
-        vm.deliver(mut p, f.kind, f.dst, if first { vm.h.slot(g.to_u64(), 0) } else { .Undef }, f.ret)?
+        vm.deliver(mut p, f.kind, f.dst(), if first { vm.h.slot(g.to_u64(), 0) } else { .Undef }, f.ret())?
         return f.kind is .Nested
     }
     let outer = vm.owes(g)
@@ -1011,7 +1011,7 @@ fn Vm.await(mut vm: Vm, mut p: Prog, v: Value, live: u32) -> bool needs { Host }
     vm.wait_for(q, g, known)
     if f.kind is .Nested && !first { return vm.over(mut p, f)? }
     let r = if first { vm.h.slot(g.to_u64(), 0) } else { Value.Undef }
-    vm.deliver(mut p, f.kind, f.dst, r, f.ret)?
+    vm.deliver(mut p, f.kind, f.dst(), r, f.ret())?
     f.kind is .Nested
 }
 
@@ -1024,7 +1024,7 @@ fn Vm.park(mut vm: Vm, mut p: Prog) -> bool needs { Host } fails { Thrown } {
     } else { let _ = vm.activation() }
     let f = vm.suspend(vm.whole(p))
     vm.h.rest[f.gen.to_u64()].num = 1.0
-    vm.deliver(mut p, f.kind, f.dst, .Obj(f.gen), f.ret)?
+    vm.deliver(mut p, f.kind, f.dst(), .Obj(f.gen), f.ret())?
     f.kind is .Nested
 }
 

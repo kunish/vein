@@ -477,7 +477,7 @@ fn exec(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } {
                         let params = p.funs[f].params
                         if ic < params { for k in ic..params { vm.regs[b + 2 + k.to_u64()] = .Undef } }
                         base = b + 1
-                        vm.frames.push(Frame { fun, me: o, base, ret: ip, dst: a, args: ic, kind: .Normal, nt: .Undef, gen: NONE, code: vm.jit.outer })
+                        vm.frames.push(Frame.new(fun, o, base, ip, a, ic, .Normal, .Undef, NONE, vm.jit.outer))
                         ip = p.funs[f].start.to_u64()
                         vm.jit_call(mut p, fun)
                         warm = vm.jit.used != 0
@@ -514,8 +514,8 @@ fn exec(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } {
             .Ret => {
                 let n = vm.frames.len() - 1
                 if vm.frames[n].kind is .Normal && vm.frames[n].gen == NONE {
-                    vm.regs[vm.frames[n].dst] = vm.regs[a]
-                    ip = vm.frames[n].ret
+                    vm.regs[vm.frames[n].dst()] = vm.regs[a]
+                    ip = vm.frames[n].ret()
                     let _ = vm.frames.pop() ?? NO_FRAME
                     base = vm.base()
                     continue
@@ -528,8 +528,8 @@ fn exec(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } {
             .RetUndef => {
                 let n = vm.frames.len() - 1
                 if vm.frames[n].kind is .Normal && vm.frames[n].gen == NONE {
-                    vm.regs[vm.frames[n].dst] = .Undef
-                    ip = vm.frames[n].ret
+                    vm.regs[vm.frames[n].dst()] = .Undef
+                    ip = vm.frames[n].ret()
                     let _ = vm.frames.pop() ?? NO_FRAME
                     base = vm.base()
                     continue
@@ -763,7 +763,7 @@ fn Vm.hop_as(mut vm: Vm, mut p: Prog, o: u32, at: u64, n: u32, dst: u64, own: bo
     let f = fun.to_u64()
     if p.funs[f].flags & FN_CLASS != 0 || at + p.funs[f].regs.to_u64() + n.to_u64() + 10 >= vm.regs.len() { return false }
     for k in n..std.num.max(n, p.funs[f].params) { vm.regs[at + 2 + k.to_u64()] = .Undef }
-    vm.frames.push(Frame { fun, me: o, base: at + 1, ret: vm.ip, dst, args: n, kind, nt: .Undef, gen: NONE, code: vm.jit.outer })
+    vm.frames.push(Frame.new(fun, o, at + 1, vm.ip, dst, n, kind, .Undef, NONE, vm.jit.outer))
     vm.ip = p.funs[f].start.to_u64()
     vm.jit_call(mut p, fun)
     true
@@ -1527,7 +1527,7 @@ fn Vm.rare(mut vm: Vm, mut p: Prog, i: Ins, base: u64) -> Next needs { Host } fa
                 vm.regs[base + 3 + k] = vm.regs[base + 1 + k]
             }
             vm.regs[a] = .Obj(vm.frames[n].me)
-            vm.regs[a + 1] = vm.frames[n].nt
+            vm.regs[a + 1] = vm.frames[n].nt()
         }
         .SuperCall | .SuperAll | .SuperArr => {
             let nt = vm.regs[b + 1]
@@ -1565,7 +1565,7 @@ fn Vm.rare(mut vm: Vm, mut p: Prog, i: Ins, base: u64) -> Next needs { Host } fa
             let h = vm.h.objs[vm.frames[n].me.to_u64()].b
             vm.regs[a] = if h == NONE { .Undef } else { .Obj(h) }
         }
-        .NewTarget => vm.regs[a] = vm.frames[n].nt
+        .NewTarget => vm.regs[a] = vm.frames[n].nt()
         .Args => {
             let o = vm.args_object(vm.frames[n].me, i.c & 2 != 0)
             let count = vm.frames[n].args

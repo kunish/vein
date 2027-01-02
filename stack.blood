@@ -38,9 +38,9 @@ pub fn Vm.set_stack(mut vm: Vm, mut p: Prog, e: u32, skip: u64) {
     while i != 0 && shown < limit {
         i -= 1
         let f = vm.frames[i]
-        if f.fun.to_u64() < p.funs.len() && passes_on(p, f.fun) && !(f.nt is .Obj(x) && x == f.me) {
+        if f.fun.to_u64() < p.funs.len() && passes_on(p, f.fun) && !(f.nt() is .Obj(x) && x == f.me) {
             // Between a class and what it extends there may be some that only pass it on: V8 does not even call them.
-            ip = f.ret
+            ip = f.ret()
             continue
         }
         if left != 0 { left -= 1 } else if f.fun.to_u64() < p.funs.len() && ip != 0 {
@@ -61,7 +61,7 @@ pub fn Vm.set_stack(mut vm: Vm, mut p: Prog, e: u32, skip: u64) {
         }
         // What pumps the queue of jobs may be below the function it woke.
         if f.gen != NONE { from = f.gen }
-        ip = f.ret
+        ip = f.ret()
     }
     // Below the bottom call may be async functions waiting for it.
     let hops = 0u32
@@ -410,7 +410,7 @@ fn Vm.eval_place(mut vm: Vm, mut p: Prog) -> str {
             let (line, col) = vm.spot(mut p, file.to_u64(), p.pos[ip - 1])
             return "eval at ${if name == "" { "<anonymous>" } else { name }} (${p.files[file.to_u64()].shown}:$line:$col), <anonymous>"
         }
-        ip = vm.frames[i].ret
+        ip = vm.frames[i].ret()
     }
     "<anonymous>"
 }

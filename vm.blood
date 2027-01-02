@@ -24,21 +24,46 @@ pub enum Fk {
     Step
 }
 
+/// One line of the processor's cache. Machine code writes what belongs together with one instruction: `back` and `to`, `args` and `kind`,
+/// `gen` and `target`.
 @derive(Copy)
+@repr(C)
+@align(64)
 pub struct Frame {
     pub fun: u32
     pub me: u32
     pub base: u64
-    /// Where the caller continues, and the register its result goes to.
-    pub ret: u64
-    pub dst: u64
-    pub args: u32
-    pub kind: Fk
-    pub nt: Value
-    /// The generator or async activation this frame belongs to, or NONE.
-    pub gen: u32
     /// Where the caller goes on in machine code, if it is that and has been since; what it expects of its own registers is still true then.
     pub code: u64
+    /// Where the caller continues, and the register its result goes to, counted from `base`; a caller knows that before it runs.
+    pub back: u32
+    pub to: u32
+    pub args: u32
+    pub kind: Fk
+    /// The generator or async activation this frame belongs to, or NONE.
+    pub gen: u32
+    /// The object `new.target` is, or NONE.
+    pub target: u32
+    /// For machine code: whole numbers of its own that it wants back as they are after a call. Registers have them as doubles, and there and
+    /// back again takes longer than all the rest of a call.
+    pub own: [u32; 4]
+}
+
+@inline
+pub fn Frame.ret(f: Frame) -> u64 { f.back.to_u64() }
+
+@inline
+@overflow(wrap)
+pub fn Frame.dst(f: Frame) -> u64 { f.base + f.to.to_u64() & 0xffff_ffff }
+
+@inline
+pub fn Frame.nt(f: Frame) -> Value { if f.target == NONE { .Undef } else { .Obj(f.target) } }
+
+/// A frame whose caller is the interpreter.
+@inline
+@overflow(wrap)
+pub fn Frame.new(fun: u32, me: u32, base: u64, ret: u64, dst: u64, args: u32, kind: Fk, nt: Value, gen: u32, code: u64) -> Frame {
+    Frame { fun, me, base, code, back: ret.to_u32(), to: (dst - base & 0xffff_ffff).to_u32(), args, kind, gen, target: if nt is .Obj(o) { o } else { NONE }, own: [0; 4] }
 }
 
 /// Marks what was learned about a getter: `slot` holds the accessor pair.
@@ -144,7 +169,7 @@ pub struct Vm {
     pub jit: Jit
     pub lay: Lay
     pub jat: Vec<u32>
-    pub fent: Vec<u32>
+    pub fent: Vec<u64>
     /// The same for calls that bring all arguments.
     pub fent2: Vec<u32>
     /// What the second compiler has learned: by instruction, how often it guessed wrong there; by function, where its code counts that
@@ -1935,7 +1960,7 @@ pub fn Vm.collect(mut vm: Vm, mut p: Prog, full: bool) {
     for v in vm.kept { vm.h.mark(mut m, v) }
     for (_, id) in vm.h.big_names.entries() { vm.h.big_marks[id.to_u64()] = true }
     for f in vm.frames {
-        vm.h.mark(mut m, f.nt)
+        vm.h.mark(mut m, f.nt())
         if f.me != NONE { vm.h.mark(mut m, .Obj(f.me)) }
         if f.gen != NONE { vm.h.mark(mut m, .Obj(f.gen)) }
     }

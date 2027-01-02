@@ -120,6 +120,13 @@ struct Within {
 }
 
 struct Comper {
+    /// Registers whose whole numbers stand in `Frame.own` while the ordinary code does one instruction of a loop.
+    own: Vec<u32>
+    /// While several values are written: the step whose whole number is a double in xmm0 already.
+    same: u32
+    writing: bool
+    /// What is seldom done in a loop, to be written behind it: jumps there, the instruction, and where it goes on.
+    aside: Vec<(Vec<u32>, u32, u32)>
     /// What is compiled: the instructions of the function, and of those that were put in; which instruction of the program each stands
     /// for, and what it belongs to. Places are counted in these: only `real` tells the program's.
     code: Vec<Ins>
@@ -1706,9 +1713,8 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
                 j.s.is8(RBP, j.l.frame + j.l.fkind, 1)
                 let plain = j.s.jcc(CC_NE)
                 // `super` finds there for whom the object is, and that is where the object goes.
-                j.s.load(RAX, RBP, j.l.frame + j.l.fnt)
-                j.s.load(RDX, RBP, j.l.frame + j.l.fnt + 8)
-                j.s.save(R11, 0, RAX)
+                j.s.load32(RDX, RBP, j.l.frame + j.l.fnt)
+                j.s.put(R11, 0, V_OBJ)
                 j.s.save(R11, 8, RDX)
                 j.s.land(plain)
                 j.s.load32(RAX, RBP, j.l.frame + j.l.fret)
@@ -1851,14 +1857,13 @@ fn Comper.frames(mut j: Comper) -> Vec<(u32, u32)> {
             }
             j.s.lea(RDI, R8, j.within[v].off)
             j.s.save(RBP, at + l.fbase, RDI)
-            j.s.put(RBP, at + l.fret, j.reals[j.within[v].call.to_u64()] + 1)
-            j.s.lea(RDI, R8, j.within[v].dst)
-            j.s.save(RBP, at + l.fdst, RDI)
-            j.s.put32(RBP, at + l.fargs, j.within[v].args)
-            j.s.put8(RBP, at + l.fkind, if j.within[v].made { 1 } else { 0 })
-            j.s.put(RBP, at + l.fnt, if j.within[v].made { V_OBJ } else { V_UNDEF })
-            if j.within[v].made { j.s.put(RBP, at + l.fnt + 8, j.within[v].me) }
-            j.s.put32(RBP, at + l.fgen, NONE)
+            j.goes_back(at, j.reals[j.within[v].call.to_u64()] + 1, j.within[v].dst - j.within[v].off)
+            j.s.put(RBP, at + l.fargs, j.within[v].args)
+            called(mut j.s, RBP, at, l)
+            if j.within[v].made {
+                j.s.put8(RBP, at + l.fkind, 1)
+                j.s.put32(RBP, at + l.fnt, j.within[v].me)
+            }
             // lea rax, [rip + its end]
             for b in [0x48u32, 0x8d, 0x05] { j.s.b(b) }
             codes.push((j.s.at(), v))
@@ -1953,6 +1958,17 @@ fn Comper.make_in(mut j: Comper, ip: u32, w: u64, b: u32, fixed: bool) {
     j.fresh = (b + 1, look.grown, w.to_u32())
 }
 
+/// What `new.target` is, to rax and rdx.
+fn Comper.new_target(mut j: Comper) {
+    j.s.load32(RDX, RBP, j.l.fnt)
+    j.s.set(RAX, V_OBJ)
+    j.s.imm(false, 7, RDX, NONE)
+    let some = j.s.jcc(CC_NE)
+    j.s.set(RAX, V_UNDEF)
+    j.s.set(RDX, 0)
+    j.s.land(some)
+}
+
 /// Hands over to the interpreter at an instruction.
 @overflow(wrap)
 fn Comper.leave(mut j: Comper, ip: u32) {
@@ -1983,7 +1999,7 @@ fn Comper.prologue(mut j: Comper, p: Prog, fun: u32) -> u32 {
         few = j.s.jcc(CC_B)
     }
     j.entry = j.s.at()
-    called(mut j.s, l)
+    called(mut j.s, RBP, l.frame, l)
     if j.best {
         // Everyone else goes on at the same place of the code that is for all.
         if j.within[0].me == NONE {
@@ -2043,16 +2059,19 @@ fn Comper.others(mut j: Comper, cc: u32) {
     let no = j.s.jcc(cc)
     if j.old == 0 { j.bads.push((no, NONE)) } else {
         let ordinary = Asm { out: [], hit: 0 }
-        called(mut ordinary, j.l)
+        called(mut ordinary, RBP, j.l.frame, j.l)
         j.far(no, j.old + ordinary.at())
     }
 }
 
-/// Writes into a frame about to begin that it is an ordinary call. That is so many bytes always, and `new` jumps behind them.
-fn called(mut s: Asm, l: Lay) {
-    s.put8(RBP, l.frame + l.fkind, 0)
-    s.put(RBP, l.frame + l.fnt, V_UNDEF)
-    s.put32(RBP, l.frame + l.fgen, NONE)
+/// Writes into a frame, or one about to begin, that it is no activation and that nobody said `new`. That is so many bytes always, and `new`
+/// jumps behind them.
+fn called(mut s: Asm, base: u32, at: u32, l: Lay) { s.put(base, at + l.fgen, NONE) }
+
+/// Where the caller of the frame at rbp + `at` goes on, and the register for the result, counted from the first of that frame. Uses rdi.
+fn Comper.goes_back(mut j: Comper, at: u32, ret: u32, to: u32) {
+    j.s.set64(RDI, ret.to_u64() | to.to_u64() << 32)
+    j.s.save(RBP, at + j.l.fret, RDI)
 }
 
 /// The rest of it, behind everything else.
@@ -3439,8 +3458,7 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
                 j.s.save(REGS, at_val(3 + k), RDX)
             }
             j.state = []
-            j.s.load(RAX, RBP, l.fnt)
-            j.s.load(RDX, RBP, l.fnt + 8)
+            j.new_target()
             j.give(a + 1)
             j.s.load32(RAX, RBP, l.fme)
             j.set_as(a, V_OBJ, RAX)
@@ -3466,8 +3484,7 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.set_as(a, V_OBJ, RAX)
         }
         .NewTarget if j.ctx[(ip - j.start).to_u64()] == 0 => {
-            j.s.load(RAX, RBP, l.fnt)
-            j.s.load(RDX, RBP, l.fnt + 8)
+            j.new_target()
             j.give(a)
         }
         .BindThis if c == 0 => {
@@ -4784,14 +4801,6 @@ fn Comper.call_of(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, fun: 
         j.s.rm(0, true, 0x83, 7, RBX, l.home)
         j.s.b(0)
         j.out_if(CC_NE)
-    } else {
-        j.s.load32(RSI, REGS, at_val(b))
-        j.object_of(RSI, RSI)
-        j.s.is8(RSI, l.kind, K_FUNC)
-        native = j.s.jcc(CC_NE)
-        j.s.rx(0, true, 0x8b, RDX, RSI, R15, 0, l.num)
-        j.s.rm(0, true, 0x3b, RDX, RBX, l.home)
-        j.out_if(CC_NE)
     }
     // A loop asks each time round.
     if !j.round[(ip - j.start).to_u64()] {
@@ -4802,26 +4811,34 @@ fn Comper.call_of(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, fun: 
         j.out_if(CC_B)
         j.s.land(fine)
     }
+    if one == NONE {
+        j.s.load32(RAX, REGS, at_val(b))
+        j.object_of(RSI, RAX)
+        j.s.is8(RSI, l.kind, K_FUNC)
+        native = j.s.jcc(CC_NE)
+        j.s.rx(0, true, 0x8b, RDX, RSI, R15, 0, l.num)
+        j.s.rm(0, true, 0x3b, RDX, RBX, l.home)
+        j.out_if(CC_NE)
+    }
     let known = one != NONE && direct != 0
     if !known {
         if one != NONE { j.s.set(RDX, fun) } else { j.s.load32(RDX, RSI, l.oa) }
         j.s.load(RCX, RBX, l.fent)
-        j.s.rx(0, false, 0x8b, RCX, RCX, RDX, 2, 0)
-        j.s.rr(0, false, 0x85, RCX, RCX)
+        j.s.rx(0, true, 0x8b, RCX, RCX, RDX, 3, 0)
+        j.s.rr(0, true, 0x85, RCX, RCX)
         j.out_if(CC_E)
     }
     j.room(ip)
     if one != NONE { j.s.put32(RBP, next + l.fme, one) } else {
-        j.s.load32(RAX, REGS, at_val(b))
+        if j.deep(ip) != 0 { j.s.load32(RAX, REGS, at_val(b)) }
         j.s.save32(RBP, next + l.fme, RAX)
     }
     j.s.lea(R11, REGS, at_reg(b + 1))
     j.s.load(R8, RBP, l.fbase - j.deep(ip) * l.frame)
-    j.s.lea(RDI, R8, a)
-    j.s.save(RBP, next + l.fdst, RDI)
     j.s.imm(true, 0, R8, b + 1)
-    if c == NONE { j.s.save32(RBP, next + l.fargs, R9) } else { j.s.put32(RBP, next + l.fargs, c) }
-    j.s.put(RBP, next + l.fret, j.real(ip) + 1)
+    // With that it is an ordinary one.
+    if c == NONE { j.s.save(RBP, next + l.fargs, R9) } else { j.s.put(RBP, next + l.fargs, c) }
+    j.goes_back(next, j.real(ip) + 1, a - (b + 1))
     // lea r10, [rip + back]
     for x in [0x4cu32, 0x8d, 0x15] { j.s.b(x) }
     let back = j.s.at()
@@ -4834,12 +4851,12 @@ fn Comper.call_of(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, fun: 
             j.s.put(R11, at_val(1 + n), 0)
         }
         let same = direct == 1 && j.best && one == j.within[0].me
-        if same { called(mut j.s, l) }
+        if same { called(mut j.s, RBP, l.frame, l) }
         let to = j.s.jmp()
         if same { j.s.aim(to, j.inner) } else if direct == 1 { j.s.aim(to, j.entry) } else { j.far(to, direct) }
     } else {
         if c != NONE { j.s.set(R9, c) }
-        j.jump_to(RCX)
+        j.s.rr(0, false, 0xff, 4, RCX)
     }
     let over = NONE
     if native != NONE {
@@ -4882,10 +4899,8 @@ fn Comper.wake(mut j: Comper, ip: u32, a: u32, it: u32, kind: u32, end: u32) -> 
     j.s.mov(R8, R11)
     j.s.rm(0, true, 0x2b, R8, RBX, l.regs)
     j.s.shift(true, 5, R8, 4)
-    j.s.lea(RDI, R8, a - far)
-    j.s.save(RBP, next + l.fdst, RDI)
-    j.s.put32(RBP, next + l.fargs, 0)
-    j.s.put(RBP, next + l.fret, j.real(ip) + 1)
+    j.s.put(RBP, next + l.fargs, 0)
+    j.goes_back(next, j.real(ip) + 1, a - far)
     // lea r10, [rip + back]
     for x in [0x4cu32, 0x8d, 0x15] { j.s.b(x) }
     let back = j.s.at()
@@ -6183,17 +6198,14 @@ fn Comper.construct(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, u: 
     }
     if deep != 0 { j.mat(j.ctx[k]) }
     j.s.put32(RBP, next + l.fme, one)
-    j.s.put8(RBP, next + l.fkind, 1)
-    j.s.put(RBP, next + l.fnt, V_OBJ)
-    j.s.put(RBP, next + l.fnt + 8, u.nt)
+    j.s.put32(RBP, next + l.fnt, u.nt)
     j.s.put32(RBP, next + l.fgen, NONE)
     j.s.lea(R11, REGS, at_reg(b + 1))
     j.s.load(R8, RBP, l.fbase - j.deep(ip) * l.frame)
-    j.s.lea(RDI, R8, a)
-    j.s.save(RBP, next + l.fdst, RDI)
     j.s.imm(true, 0, R8, b + 1)
     j.s.put32(RBP, next + l.fargs, c)
-    j.s.put(RBP, next + l.fret, j.real(ip) + 1)
+    j.s.put32(RBP, next + l.fkind, 1)
+    j.goes_back(next, j.real(ip) + 1, a - (b + 1))
     // lea r10, [rip + back]
     for x in [0x4cu32, 0x8d, 0x15] { j.s.b(x) }
     let back = j.s.at()
@@ -6204,7 +6216,7 @@ fn Comper.construct(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, u: 
         j.s.put(R11, at_val(1 + n), 0)
     }
     let ordinary = Asm { out: [], hit: 0 }
-    called(mut ordinary, l)
+    called(mut ordinary, RBP, l.frame, l)
     j.s.lea(RCX, R9, ordinary.at())
     j.jump_to(RCX)
     // Back from there: the object, unless the function gave another.

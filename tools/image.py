@@ -71,6 +71,8 @@ for off, x in one[2].items():
             if q - p != shift and p & 255 == q & 255 and p & 255 in (0, 1, 9) and p >> 40 == q >> 40 and abs((p >> 8 & 0xffffffff) - (one[4] >> 16)) < 64 and abs((q >> 8 & 0xffffffff) - (two[4] >> 16)) < 64: struct.pack_into("<Q", x, 8 * i, p & ~0xffffffff00); continue
             # Or all six bytes of an address on the stack, before one or two that are the same.
             if q - p != shift and p >> 48 == q >> 48 != 0 and all(abs((v & (1 << 48) - 1) - at) < 1 << 20 for v, at in ((p, one[4]), (q, two[4]))): struct.pack_into("<Q", x, 8 * i, p >> 48 << 48); continue
+            # Or the lower half of such an address, two bytes that are the same and two of something else that differ: a whole address has nothing there.
+            if q - p != shift and p >> 48 != q >> 48 and p >> 32 & 0xffff == q >> 32 & 0xffff and all(abs((v & 0xffffffff) - (at & 0xffffffff)) < 1 << 20 for v, at in ((p, one[4]), (q, two[4]))): struct.pack_into("<Q", x, 8 * i, p & 0xffff << 32); continue
             # What a field without a value has in it may be left from the stack, or point into a library. Nothing refers to those of a run that is over.
             if p >> 40 in (0x7e, 0x7f) and q >> 40 in (0x7e, 0x7f) and q - p != shift: struct.pack_into("<Q", x, 8 * i, 0); continue
             # Or be one of two addresses next to each other as `setjmp` keeps them: turned by 17 bits, after a number that is another in every run was put over both.
