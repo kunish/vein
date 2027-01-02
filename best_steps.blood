@@ -1594,8 +1594,9 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             } else if what is .String_fromCharCode {
                 let x = b.place(uc)
                 let most = b.k_int(128)
-                let _ = b.step(.Bound, x, most, NONE, 0, 0, NONE)
-                made = b.step(.CharStr, x, NONE, NONE, 0, T_STR, NONE)
+                let g = b.step(.Bound, x, most, NONE, 0, 0, NONE)
+                // It says what it waits for: in a loop it may be done ahead of it, and there is no letter before the first or behind the last.
+                made = b.step(.CharStr, x, NONE, g, 0, T_STR, NONE)
             } else if what is .Math_clz32 {
                 let c = b.word(j, p, uc)
                 made = b.step(.ClzW, c, NONE, NONE, 0, T_INT, NONE)
