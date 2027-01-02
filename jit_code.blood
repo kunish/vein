@@ -5945,7 +5945,11 @@ fn Comper.call_native(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
     if what is .Object_hasOwn && c >= 2 || what is .Object_prototype_hasOwnProperty && c >= 1 {
         let (o, k) = if what is .Object_hasOwn { (b + 2, b + 3) } else { (b + 1, b + 2) }
         j.need(o, V_OBJ)
-        j.need(k, V_STR)
+        // A text or a symbol; of numbers a layout does not tell everything.
+        if j.tag(k) == V_NUM { j.need(k, V_STR) } else {
+            j.s.is8(REGS, at_reg(k), V_NUM)
+            j.out_if(CC_E)
+        }
         j.name_of(k)
         j.object(RSI, o)
         j.s.load32(RCX, RSI, l.shape)

@@ -83,15 +83,23 @@ These programs are short, and about 20 ms of each difference is start-up. The bu
 
 | | first run | best of six |
 | --- | --- | --- |
-| times as long as Node, in the middle | 1.25 | 1.09 |
-| programs faster than Node | 16 of 46 | 17 of 46 |
+| times as long as Node, in the middle | 1.35 | 1.14 |
+| programs faster than Node | 15 of 46 | 17 of 46 |
 
-The ones far ahead are copying with `...`, closures, going through the characters of a string, exceptions, small buffers, async functions, writing JSON, operations on maps and sets, sorting numbers, generators, `for…in`, methods of classes and counting words in a map; `split` with `join` and joining strings are ahead by a tenth or so. The first two take next to no time because their objects are never needed, so none are made; a program that keeps what it makes gains much less. The furthest behind are promises (2.7 times), hashing (2.5), timers and paths (2.4), events (2.3), templates (1.8), linked lists (1.75) and words in objects (1.7). The version before took 1.33 times as long as Node in its first run and 1.15 at its best, measured in turns with this one, five times each. From one series to the next these numbers change by some hundredths. Sorting numbers went from 1.15 to 0.68 times Node's time. These programs spend their time in the library, in many small calls and short loops, where the second compiler has little to say.
+The ones far ahead are copying with `...`, closures, going through the characters of a string, exceptions, small buffers, async functions, writing JSON, operations on maps and sets, sorting numbers, generators, `for…in`, methods of classes and counting words in a map; `split` with `join` and joining strings are ahead by a tenth or so. The first two take next to no time because their objects are never needed, so none are made; a program that keeps what it makes gains much less. The furthest behind are promises (2.4 times), hashing and events (2.4), paths (2.3), tests of regular expressions and templates (2.0), timers (1.9) and words in objects (1.8). The version before took 1.33 times as long as Node in its first run and 1.22 at its best, measured in turns with this one, five times each: the best runs got faster, the first ones did not. From one series to the next these numbers change by some hundredths; the version before once had 1.25 and 1.09. Sorting numbers went from 1.15 to 0.68 times Node's time. These programs spend their time in the library, in many small calls and short loops, where the second compiler has little to say.
 
-`bench/small.sh` measures 249 single operations of the language and of Node's library. In the middle they take 1.80 times as long as in Node, the version before 1.86 times, measured in turns, the least of three runs; 37 are not slower than Node, 34 were. Few changed: 12 got faster by more than a tenth and 7 slower, and of those looked at by themselves only `set` of a new `WeakMap` is really slower (50 to 59 ns). The worst are `queueMicrotask` (8.3 times), `URLSearchParams` (8.2), `new Map` of a list (6.5), `new URL` and `util.isDeepStrictEqual` (6.1) and `apply` (5.4). An empty call takes 5 to 9 ns here among others, and 3 in Node. In nanoseconds, first what this version changed, then what the one before did:
+`bench/small.sh` measures 249 single operations of the language and of Node's library. In the middle they take 1.84 times as long as in Node, the version before 1.87 times, measured in turns, the least of three runs; 39 are not slower than Node, 34 were. The worst are `new Map` of a list (8.3 times), reading through a `Proxy` (6.5), `apply` (6.3), `util.isDeepStrictEqual` (6.1), `queueMicrotask` (5.6), `compare` of buffers (5.5) and `URLSearchParams` (5.3). An empty call takes 5 to 9 ns here among others, and 3 in Node. In nanoseconds, first what this version changed, then what the one before did:
 
 | | before | now | Node |
 | --- | --- | --- | --- |
+| `Object.hasOwn` | 29 | 7.8 | 8.8 |
+| `Object.keys` | 56 | 25 | 16 |
+| `Object.getOwnPropertyNames` | 112 | 40 | 17 |
+| `reverse` of a list | 104 | 47 | 44 |
+| `setMonth` of a date | 285 | 122 | 68 |
+| `new URL` | 817 | 365 | 140 |
+| `URLSearchParams` | 594 | 377 | 71 |
+| `querystring.stringify` | 360 | 235 | 89 |
 | `toLocaleString` of a number | 1935 | 66 | 218 |
 | `toPrecision` | 328 | 153 | 66 |
 | `BigInt` to text | 174 | 123 | 38 |
