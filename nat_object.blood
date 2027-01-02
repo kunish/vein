@@ -785,7 +785,15 @@ fn n_X_delete(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { 
 fn n_Array(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
     let proto = vm.proto_from(mut p, a.nt, P_ARRAY)?
     let o = vm.h.obj(.Array, proto)
-    if a.n == 1 && vm.arg(a, 0) is .Num(_) {
+    if a.n == 1 && vm.arg(a, 0) is .Num(x) && x >= 0.0 && x <= 256.0 && x == x.trunc() {
+        // So few get their place at once.
+        let (i, n) = (o.to_u64(), x.to_u64())
+        vm.h.debt += n * 16
+        vm.h.touch(i)
+        if vm.h.rest[i].elems.cap() < n { vm.h.take_list(i, vm.h.room(n)) }
+        vm.h.rest[i].elems.truncate(0)
+        for _ in 0..n { vm.h.rest[i].elems.push(.Hole) }
+    } else if a.n == 1 && vm.arg(a, 0) is .Num(_) {
         let _ = vm.set_length(mut p, o, vm.arg(a, 0))?
     } else {
         for i in 0..a.n { vm.h.touch(o.to_u64()); vm.h.rest[o.to_u64()].elems.push(vm.arg(a, i)) }

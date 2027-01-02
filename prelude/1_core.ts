@@ -481,11 +481,12 @@ const makeArray = (C: any, n?: number) => { if (typeof C !== "function" || C ===
       return out
     }
     const a = Object(src), n = %%long(a), out = makeArray(this, n)
+    if (this === Array) { for (let i = 0; i < n; i++) { const v = a[i]; out.push(f === undefined ? v : t === undefined ? f(v, i) : f.call(t, v, i)) } return out }
     for (let i = 0; i < n; i++) put(out, i, f === U ? a[i] : f.call(t, a[i], i))
     out.length = n
     return out
   },
-  of(...items) { const out = makeArray(this, items.length); for (let i = 0; i < items.length; i++) put(out, i, items[i]); out.length = items.length; return out },
+  of(...items) { if (this === Array) return items; const out = makeArray(this, items.length); for (let i = 0; i < items.length; i++) put(out, i, items[i]); out.length = items.length; return out },
   async fromAsync(src, f = U, t = U) {
     const out = makeArray(this); let i = 0
     if (src[Symbol.asyncIterator] != null || src[Symbol.iterator] != null) { for await (const v of src) { put(out, i, f === U ? v : await f.call(t, v, i)); i++ } }

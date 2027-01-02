@@ -485,11 +485,12 @@ const makeArray = (C: any, n?: number) => { if (typeof C !== "function" || C ===
       return out
     }
     const a = Object(src), n = %%long(a), out = makeArray(this, n)
+    if (this === Array) { for (let i = 0; i < n; i++) { const v = a[i]; out.push(f === undefined ? v : t === undefined ? f(v, i) : f.call(t, v, i)) } return out }
     for (let i = 0; i < n; i++) put(out, i, f === undefined ? a[i] : f.call(t, a[i], i))
     out.length = n
     return out
   },
-  of(...items) { const out = makeArray(this, items.length); for (let i = 0; i < items.length; i++) put(out, i, items[i]); out.length = items.length; return out },
+  of(...items) { if (this === Array) return items; const out = makeArray(this, items.length); for (let i = 0; i < items.length; i++) put(out, i, items[i]); out.length = items.length; return out },
   async fromAsync(src, f = undefined, t = undefined) {
     const out = makeArray(this); let i = 0
     if (src[Symbol.asyncIterator] != null || src[Symbol.iterator] != null) { for await (const v of src) { put(out, i, f === undefined ? v : await f.call(t, v, i)); i++ } }
@@ -2316,7 +2317,7 @@ $Object.defineProperty(global, "crypto", { value: { randomUUID() { const b = ran
 "###
 
 /// Where the part that Node's own library replaces begins.
-const CORE_LEN: u64 = 157973
+const CORE_LEN: u64 = 158170
 
 /// The source of a `node:` module.
 pub fn node_module(path: str) -> Option<str> {
