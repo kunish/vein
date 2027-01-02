@@ -473,7 +473,8 @@ fn n_X_pure(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { T
         vm.h.free_end = 0
         vm.h.lists = NONE
         vm.h.free_cells = []
-        vm.pure_at = (vm.h.obj_at, vm.h.cell_at)
+        vm.pure_at = (vm.h.obj_at, vm.h.cell_at, vm.h.gaps_end)
+        vm.h.gaps_end = 0
         vm.h.obj_at = vm.h.objs.len()
         vm.h.cell_at = vm.h.cells.len()
         return .Undef
@@ -489,6 +490,7 @@ fn n_X_pure(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { T
             vm.h.grey_cells.push(i.to_u32())
         }
         vm.h.obj_at = vm.pure_at.0
+        vm.h.gaps_end = vm.pure_at.2
         vm.h.cell_at = vm.pure_at.1
         vm.h.obj_low = std.num.min(vm.h.obj_low, vm.h.obj_at)
         vm.h.cell_low = std.num.min(vm.h.cell_low, vm.h.cell_at)

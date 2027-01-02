@@ -212,6 +212,8 @@ struct Comper {
     fresh: (u32, u32, u32)
     /// An array just made that is being filled: its register, how many items it has, and how many it has room for.
     filling: (u32, u32, u32)
+    /// The register with the array whose items begin where rdi says, until that is written.
+    items_by: u32
     /// Registers with a string that is the one of its name: others among these are the same only if they are the very same.
     atoms: Vec<u32>
     /// By label.
@@ -300,6 +302,7 @@ fn Comper.tag(j: Comper, r: u32) -> u32 {
 fn Comper.forget(mut j: Comper, r: u32) {
     if j.near_by == r { j.near_by = NONE }
     if j.beyond == r { j.beyond = NONE }
+    if j.items_by == r { j.items_by = NONE }
     if j.got == r { j.got = NONE }
     if j.count_in == r { j.count_in = NONE }
     let (n, size) = (0u64, j.state.len())
@@ -441,6 +444,17 @@ fn Comper.inherits(mut j: Comper, r: u32, want: u32) -> (u32, u32) {
     // A proxy looks like something without a prototype.
     j.s.is8(r, j.l.kind, K_PROXY)
     (yes, j.s.jcc(CC_E))
+}
+
+/// Whether after instruction `k` only constants come before one more goes to the array in register `a`, and nobody can come or go there.
+fn Comper.more_to_fill(j: Comper, k: u64, a: u32) -> bool {
+    for n in k + 1..std.num.min(k + 4, j.code.len()) {
+        let i = j.code[n]
+        if j.label[n] || j.want[n] || j.ctx[n] != j.ctx[k] || j.begins[n] != NONE { return false }
+        if i.op is .Push { return i.a == a && i.b != a }
+        if !(i.op is .Undef | .Null | .True | .False | .Num | .Int | .Str) || i.a == a { return false }
+    }
+    false
 }
 
 /// Rsi has the address of the object in register `r` now.
@@ -1224,6 +1238,7 @@ fn Comper.push(mut j: Comper, list: u32, from: u32) {
 fn Comper.alone(mut j: Comper) {
     j.near_by = NONE
     j.beyond = NONE
+    j.items_by = NONE
     j.got = NONE
     j.count_in = NONE
 }
@@ -1475,10 +1490,16 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
         j.at[k] = here
         // Whoever comes from elsewhere finds these empty.
         if j.s.hit & 0x40 != 0 { j.near_by = NONE }
-        if j.s.hit & 0x80 != 0 { j.beyond = NONE }
+        if j.s.hit & 0x80 != 0 {
+            j.beyond = NONE
+            j.items_by = NONE
+        }
         if j.s.hit & 5 != 0 { j.got = NONE }
         if j.s.hit & 1 != 0 || j.got != NONE { j.count_in = NONE }
-        if j.want[k] { j.beyond = NONE }
+        if j.want[k] {
+            j.beyond = NONE
+            j.items_by = NONE
+        }
         // Whoever comes back from the interpreter may bring something else than a whole number, and only what is known is asked about.
         if j.want[k] && j.count_in != NONE && !(j.tag(j.count_in) == V_NUM && j.is_whole(j.count_in)) { j.count_in = NONE }
         if j.want[k] && (j.fresh.0 != NONE || j.filling.0 != NONE || j.state.len() != 0 || j.near_by != NONE || j.got != NONE || j.count_in != NONE) {
@@ -2579,6 +2600,7 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.s.d(0)
             j.set_as(a, V_OBJ, RAX)
             if b != 0 && b <= 32 { j.filling = (a, 0, b) }
+            j.is_near(a)
         }
         .Closure => j.closure(p, ip, a, b)
         .Late => {
@@ -3221,12 +3243,20 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.s.land(done)
         }
         .Push if j.filling.0 == a && j.filling.1 < j.filling.2 => {
-            j.object(RSI, a)
-            j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+            if j.items_by != a || j.s.hit & 0x80 != 0 {
+                j.address(a)
+                j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
+                j.items_by = a
+                j.s.hit &= 0xffff_ff7f
+            }
             j.put_value(RDI, j.filling.1 * 16, b)
             j.filling.1 += 1
-            j.s.rx(0, true, 0xc7, 0, RSI, R15, 0, l.elems + 8)
-            j.s.d(j.filling.1)
+            // Once for several, if nobody can look in between.
+            if j.filling.1 == j.filling.2 || !j.more_to_fill((ip - j.start).to_u64(), a) {
+                j.address(a)
+                j.s.rx(0, true, 0xc7, 0, RSI, R15, 0, l.elems + 8)
+                j.s.d(j.filling.1)
+            }
         }
         .Push => {
             j.need(a, V_OBJ)

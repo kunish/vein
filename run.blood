@@ -194,12 +194,16 @@ fn Runtime.start(mut r: Runtime, file: u32) -> bool needs { Host } {
     let v = try { r.vm.run_module(mut r.p, file)? } catch {
         Thrown { .. } => {
             r.vm.modules[f].state = 4
+            r.vm.stir(f)
             r.vm.modules[f].error = r.vm.exc
             return false
         }
     }
     r.vm.modules[f].state = 3
-    if r.p.files[f].has_await && v is .Obj(q) { r.vm.modules[f].promise = q }
+    if r.p.files[f].has_await && v is .Obj(q) {
+        r.vm.stir(f)
+        r.vm.modules[f].promise = q
+    }
     true
 }
 
@@ -216,6 +220,7 @@ fn Runtime.evaluate(mut r: Runtime, file: u32) -> bool needs { Host } fails { Br
         let t = r.vm.request(file, s)
         if t != NONE && !r.evaluate(t)? {
             r.vm.modules[f].state = 4
+            r.vm.stir(f)
             r.vm.modules[f].error = r.vm.exc
             return false
         }
@@ -230,6 +235,7 @@ fn Runtime.evaluate(mut r: Runtime, file: u32) -> bool needs { Host } fails { Br
     if r.vm.h.objs[q.to_u64()].a == 2 {
         r.vm.exc = r.vm.outcome(q)
         r.vm.modules[f].state = 4
+        r.vm.stir(f)
         r.vm.modules[f].error = r.vm.exc
         return false
     }

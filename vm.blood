@@ -304,6 +304,8 @@ pub struct Vm {
     pub joining: Vec<u32>
     pub tpls: Vec<Value>
     pub metas: Vec<Value>
+    /// Modules that only refer to what is old, which a small collection need not look at, see `stir`. Forgotten by every full one.
+    pub still: Vec<bool>
     pub modules: Vec<Module>
     /// Pending `import()`: file asking, specifier, promise.
     pub wanted: Vec<(u32, u32, u32)>
@@ -441,7 +443,7 @@ pub struct Vm {
     pub pure_depth: u64
     /// Free places from before, so that all that is made in the meantime has a higher number.
     pub pure_free: (Vec<u64>, Vec<u32>)
-    pub pure_at: (u64, u64)
+    pub pure_at: (u64, u64, u64)
     pub dbg: Dbg
     pub wasm: WStore
 }
@@ -518,8 +520,8 @@ pub fn Vm.new(move atoms: Atoms) -> Vm {
         jit: Jit.new(), lay: Lay.new(), stale: false, sites_used: 0, jat: [], fent: [], fent2: [], flaws: Map.new(), sites: Map.new(), redone: Map.new(), parts: Map.new(), costs: Map.new(), heat: [], posing: false, only: [], kept: [], kept_since: 0, eager: Set.new(), poly: [], walks: [], lists: [], made_by: [(NONE, NONE); 8], bound_name: (NONE, NONE), bound_from: (NONE, 0, 0), bound_as: (NONE, NONE), viewer: Viewer { of: NONE, epoch: 0, what: 0, shape: 0 }
         h: Heap.new(move atoms), regs: Vec.filled<Value>(8192, .Undef), frames: [], ip: 0, exc: .Undef, depth: 0, ic: [], varied: [], paper: [], protos: Vec.filled(PROTOS, NONE)
         global: 0, hidden: 0, lex: 0, realm: 0, worker: 0, hub: 0, held: false, len_fun: NONE, resolver_funs: [NONE; 3], promise_funs: [NONE; 3], promise_at: [NONE; 3], promise_seen: (NONE, NONE), one_of: NONE, args_like: [(0, NONE, .Undef, .Undef); 2], strict: false, last_gc: (0, 0), asked: 0, trace_gc: 0, cap: 0, most: MAX_FRAMES, home: 0.0, trap: .Undef, safe: 0, queues: [], spare: [], iter_shape: (NONE, NONE), found_shape: (NONE, NONE), thenless: (NONE, NONE), queue: 0, tidy: false, clean: false, bell: 0, redefines: false, realms: [], symbols: Map.new(), int_atoms: Vec.filled(1024, NONE), jobs: [], job_at: 0, out: [], err: [], exit: .None, seed: 0x9e3779b97f4a7c15
-        start: 0, pins: [], joining: [], tpls: [], metas: [], modules: [], wanted: [], timers: [], timer_ids: 0, doing: NONE, going: NOT_GOING, going_pin: 0, orphans: [], twins: Map.new(), twinned: 0, regexes: [], regex_index: Map.new(), args: [], res: .Undef, floor: 0, joins: [], slides: 0, iter_epoch: 0, make_epoch: 0, join_epoch: 0, steps_epoch: [0; 2], likes_epoch: [0; 2], iters_plain: [(NONE, 0); 4], regex_like: [(NONE, NONE); 2], trapless: [(NONE, NONE, 0); 4], vague: (NONE, 0), gens_plain: [(NONE, 0); 4], regex_easy: (NONE, 0), regex_direct: (NONE, 0), regex_parts: (NONE, 0), writer: .None, paste: std.bytes.Bytes.new(), zones: [], day: [0; 8], day_of: std.f64.NAN, day_local: false, day_seen: std.f64.NAN, weights: [], tags: [], kin: NONE, kin_of: NONE, kin_type: 0, kin_epoch: 0
-        uni: Unicode.new(), syms: [], saving: "", becoming: "", part: (0, 0), append: false, about: "", source: false, slots: [], cuts: [], units: [], units_of: NONE, matched: .Undef, own_regex: NONE, regex_sure: (NONE, 0), regex_exec: (0, 0, 0), regex_last: 0, trail: [], regex_hot: [], regex_area: 0, spans: [], lines: [], timer_seq: 0, main: 0, turned: false, ticks: [], errno: 0, fault: "", swept: 0, hooks: Hooks { import: .Undef, meta: .Undef, stack: .Undef, promise: .Undef }, events: [], flying: false, flown: .Undef, threw: (NONE, 0), trace_promises: [.Undef, .Undef, .Undef, .Undef], tracing: false, frame: .Undef, plain: false, natives: false, due: Due { on: false, at: 0, signal: false, depth: 0, hit: 0, limit: 0, spins: 0 }, paged: 0, pure: 0, pure_cells: 0, pure_depth: 0, pure_free: ([], []), pure_at: (0, 0), dbg: Dbg.new(), wasm: WStore.new()
+        start: 0, pins: [], joining: [], tpls: [], metas: [], still: [], modules: [], wanted: [], timers: [], timer_ids: 0, doing: NONE, going: NOT_GOING, going_pin: 0, orphans: [], twins: Map.new(), twinned: 0, regexes: [], regex_index: Map.new(), args: [], res: .Undef, floor: 0, joins: [], slides: 0, iter_epoch: 0, make_epoch: 0, join_epoch: 0, steps_epoch: [0; 2], likes_epoch: [0; 2], iters_plain: [(NONE, 0); 4], regex_like: [(NONE, NONE); 2], trapless: [(NONE, NONE, 0); 4], vague: (NONE, 0), gens_plain: [(NONE, 0); 4], regex_easy: (NONE, 0), regex_direct: (NONE, 0), regex_parts: (NONE, 0), writer: .None, paste: std.bytes.Bytes.new(), zones: [], day: [0; 8], day_of: std.f64.NAN, day_local: false, day_seen: std.f64.NAN, weights: [], tags: [], kin: NONE, kin_of: NONE, kin_type: 0, kin_epoch: 0
+        uni: Unicode.new(), syms: [], saving: "", becoming: "", part: (0, 0), append: false, about: "", source: false, slots: [], cuts: [], units: [], units_of: NONE, matched: .Undef, own_regex: NONE, regex_sure: (NONE, 0), regex_exec: (0, 0, 0), regex_last: 0, trail: [], regex_hot: [], regex_area: 0, spans: [], lines: [], timer_seq: 0, main: 0, turned: false, ticks: [], errno: 0, fault: "", swept: 0, hooks: Hooks { import: .Undef, meta: .Undef, stack: .Undef, promise: .Undef }, events: [], flying: false, flown: .Undef, threw: (NONE, 0), trace_promises: [.Undef, .Undef, .Undef, .Undef], tracing: false, frame: .Undef, plain: false, natives: false, due: Due { on: false, at: 0, signal: false, depth: 0, hit: 0, limit: 0, spins: 0 }, paged: 0, pure: 0, pure_cells: 0, pure_depth: 0, pure_free: ([], []), pure_at: (0, 0, 0), dbg: Dbg.new(), wasm: WStore.new()
     }
     vm.realms.push(Realm { protos: [], global: 0, hidden: 0, lex: 0, matched: .Undef, spans: [] })
     vm.make_protos()
@@ -1893,7 +1895,15 @@ priv fn Vm.mark_module(mut vm: Vm, mut m: Marker, f: u64) {
     vm.h.mark(mut m, vm.modules[f].error)
     vm.h.mark(mut m, vm.modules[f].host)
     if f < vm.metas.len() { vm.h.mark(mut m, vm.metas[f]) }
+    if f >= vm.still.len() { return }
+    for o in [vm.modules[f].ns, vm.modules[f].promise, vm.modules[f].parked] { if o != NONE && !vm.h.is_old(.Obj(o)) { return } }
+    for v in [vm.modules[f].error, vm.modules[f].host, if f < vm.metas.len() { vm.metas[f] } else { .Undef }] { if !vm.h.is_old(v) { return } }
+    vm.still[f] = true
 }
+
+/// Something else is about to be written into module `f`. Whoever changes one has to say so.
+@inline
+pub fn Vm.stir(mut vm: Vm, f: u64) { if f < vm.still.len() { vm.still[f] = false } }
 
 /// The realm whose queue a job for `f` belongs to, if that has a queue of its own.
 fn Vm.queue_of(vm: Vm, f: Value) -> u32 {
@@ -1983,7 +1993,10 @@ pub fn Vm.collect(mut vm: Vm, mut p: Prog, full: bool) {
     vm.h.mark_realm(mut m, 0)
     vm.h.mark_realm(mut m, vm.realm)
     for f in vm.frames { vm.h.mark_file(mut m, p.funs[f.fun.to_u64()].file) }
-    for f in 0..vm.modules.len() { if !vm.tidy || vm.modules[f].fresh || !all { vm.h.mark_file(mut m, f.to_u32()) } }
+    if full { vm.still.clear() } else { while vm.still.len() < vm.modules.len() { vm.still.push(false) } }
+    for f in 0..vm.modules.len() {
+        if !full && vm.still[f] { vm.h.live_units[f] = true } else if !vm.tidy || vm.modules[f].fresh || !all { vm.h.mark_file(mut m, f.to_u32()) }
+    }
     if !all { for r in 0..vm.realms.len() { if vm.realms[r].protos.len() != 0 { vm.h.mark_realm(mut m, r.to_u32()) } else { vm.h.live_realms[r] = true } } }
     vm.h.mark(mut m, vm.exc)
     vm.h.mark(mut m, vm.res)
@@ -2037,6 +2050,7 @@ pub fn Vm.collect(mut vm: Vm, mut p: Prog, full: bool) {
     vm.h.drop_weak(m)
     for f in 0..vm.modules.len() {
         if vm.h.live_units[f] || vm.modules[f].gone { continue }
+        vm.stir(f)
         vm.modules[f] = Module.new()
         vm.modules[f].held = true
         vm.modules[f].gone = true

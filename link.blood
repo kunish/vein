@@ -76,6 +76,7 @@ fn Vm.namespace_of(mut vm: Vm, mut p: Prog, file: u32) -> u32 {
     let f = file.to_u64()
     if vm.modules[f].ns != NONE { return vm.modules[f].ns }
     let o = vm.h.obj(.Module, NONE)
+    vm.stir(f)
     vm.modules[f].ns = o
     let names: Vec<u32> = []
     let seen: Vec<u32> = []
@@ -105,6 +106,7 @@ pub fn Vm.join_modules(mut vm: Vm, mut p: Prog) fails { Broken } {
         if vm.modules[f].state != 0 || vm.modules[f].held { continue }
         fresh.push(f)
         vm.modules[f].state = 1
+        vm.stir(f)
         for _ in 0..p.files[f].links.len() { vm.modules[f].cells.push(vm.h.cell(.Hole)) }
     }
     for f in fresh {
@@ -131,7 +133,10 @@ pub fn Vm.join_modules(mut vm: Vm, mut p: Prog) fails { Broken } {
             }
             let trail: Vec<(u32, u32)> = []
             match vm.resolve_export(mut p, t, m.name, mut trail) {
-                .Cell(c) => vm.modules[f].cells[k] = c
+                .Cell(c) => {
+                    vm.stir(f)
+                    vm.modules[f].cells[k] = c
+                }
                 .Space(q) => {
                     let o = vm.namespace_of(mut p, q)
                     vm.h.set_cell(vm.modules[f].cells[k], .Obj(o))

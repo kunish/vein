@@ -51,6 +51,7 @@ fn Vm.eval_here(mut vm: Vm, mut p: Prog, site: u64, src: Value, base: u64) -> Va
     let (host, caller) = vm.eval_host(p)
     vm.tell_source(mut p, text)?
     let f = vm.add_source(mut p, text, path, how, 0, 0)?
+    vm.stir(f.to_u64())
     vm.modules[f.to_u64()].host = host
     p.files[f.to_u64()].caller = caller
     vm.debug_new(mut p, f)?
@@ -74,6 +75,7 @@ fn n_X_compile(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails {
     let (host, caller) = if vm.arg(a, 1) is .Undef { vm.eval_host(p) } else { (Value.Undef, "") }
     if vm.arg(a, 1) is .Undef { vm.tell_source(mut p, src)? }
     let f = vm.add_source(mut p, src, path, how, line.to_u32(), col.to_u32())?
+    vm.stir(f.to_u64())
     vm.modules[f.to_u64()].host = host
     p.files[f.to_u64()].caller = caller
     vm.debug_new(mut p, f)?
@@ -159,6 +161,7 @@ fn n_X_moduleReady(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fai
         for f in list {
             vm.modules[f].held = true
             vm.modules[f].state = 0
+            vm.stir(f)
             vm.modules[f].cells = []
             vm.modules[f].ns = NONE
         }
@@ -213,7 +216,10 @@ fn n_X_hostOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { 
         .Obj(o) => if vm.h.objs[o.to_u64()].kind is .Func { p.funs[vm.h.objs[o.to_u64()].a.to_u64()].file.to_u64() } else { return .Undef }
         v => vm.to_num(mut p, v)?.to_u64()
     }
-    if a.n > 1 { vm.modules[f].host = vm.arg(a, 1) }
+    if a.n > 1 {
+        vm.stir(f)
+        vm.modules[f].host = vm.arg(a, 1)
+    }
     vm.modules[f].host
 }
 

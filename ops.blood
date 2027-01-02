@@ -1292,6 +1292,7 @@ fn Vm.meta(mut vm: Vm, mut p: Prog, file: u32) -> Value needs { Host } fails { T
     while vm.metas.len() <= f { vm.metas.push(.Undef) }
     if vm.metas[f] is .Undef && vm.hooks.meta is .Obj(_) {
         let o = vm.h.obj(.Plain, NONE)
+        vm.stir(f)
         vm.metas[f] = .Obj(o)
         let args = [vm.modules[f].host, Value.Obj(o)]
         let hook = vm.hooks.meta
@@ -1307,6 +1308,7 @@ fn Vm.meta(mut vm: Vm, mut p: Prog, file: u32) -> Value needs { Host } fails { T
             vm.h.put(o, key, x, P_ALL)
         }
         vm.h.put(o, A_MAIN, .Bool(f == vm.main), P_ALL)
+        vm.stir(f)
         vm.metas[f] = .Obj(o)
     }
     vm.metas[f]

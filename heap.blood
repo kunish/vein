@@ -335,6 +335,8 @@ pub struct Heap {
     pub text_kinds: Vec<u8>
     /// How much was found so far.
     pub tally: u64
+    /// What that was before a small collection began to follow anything.
+    pub before: u64
     /// Whether something of a place's object is outside of `objs`: in `rest`, or in the lists beside. When it is gone that is to be cleared
     /// away before the next can have the place. Most objects are plain and small, and nothing of them is looked at again. `LISTED`: it is
     /// an array, a function or the like with nothing there but `elems` and `num`. A function that captured nothing needs no mark.
@@ -457,12 +459,20 @@ pub struct Heap {
     /// How much the others take, and how much has been allocated since.
     pub base_live: u64
     pub passed: u64
+    /// How many free places are looked for the next time. Few at first: there may not be many more made until the next collection.
+    pub look: u64
+    /// Where the first long stretch of free places began, or none. The next round begins right there: before it there are mostly gaps of a
+    /// few places between old objects, which take longer to find than to fill. Those, from here to there, are looked at when nothing else
+    /// is left, before there are more places.
+    pub long_at: u64
+    pub gaps_at: u64
+    pub gaps_end: u64
 }
 
 pub fn Heap.new(move atoms: Atoms) -> Heap {
     let h = Heap {
-        texts: [], free_texts: [], objs: [], rest: [], mid: [], roots: [], dicts: [], obj_marks: [], text_marks: [], text_kinds: [], tally: 0, odd: [], free_at: 0, free_end: 0, lists: NONE, gift: NONE, gift_to: 0, runs: [], obj_at: 0, families: (0, 0), heavy: [], heavier: [], heavy_old: [], obj_low: ALL, cell_low: ALL, named: [], grey_objs: [], aged: [], aged_size: 0, up: OLD, saw: false, spare: [], ready: [], loose: [], cells: [], cell_marks: [], free_cells: [], cell_at: 0, grey_cells: [], young_texts: [], young_bigs: [], bigs: [], big_marks: [], free_bigs: []
-        spare_tables: [], shapes: [], free_shapes: [], big_names: Map.new(), ways: Map.new(), kept_shapes: 12000, pinned: [], buffers: [], far: [], lost: [], watched: [], ended: [], atoms, atom_text: [], chars: [], debt: 0, limit: 24000000, epoch: 1, traps: 0, collections: 0, iters: [], free_buffers: [], live: 0, old_live: 0, settled: 0, churn: 0, wary: 0, burnt: 0, pace: 0, crowded: 0, unit_of: [], live_units: [], live_realms: [], sym_marks: [], base: 0, base_cells: 0, base_texts: 0, base_bigs: 0, known: [], known_cells: [], base_live: 0, passed: 0
+        texts: [], free_texts: [], objs: [], rest: [], mid: [], roots: [], dicts: [], obj_marks: [], text_marks: [], text_kinds: [], tally: 0, before: 0, odd: [], free_at: 0, free_end: 0, lists: NONE, gift: NONE, gift_to: 0, runs: [], obj_at: 0, families: (0, 0), heavy: [], heavier: [], heavy_old: [], obj_low: ALL, cell_low: ALL, named: [], grey_objs: [], aged: [], aged_size: 0, up: OLD, saw: false, spare: [], ready: [], loose: [], cells: [], cell_marks: [], free_cells: [], cell_at: 0, grey_cells: [], young_texts: [], young_bigs: [], bigs: [], big_marks: [], free_bigs: []
+        spare_tables: [], look: FIRST_LOOK, long_at: ALL, gaps_at: 0, gaps_end: 0, shapes: [], free_shapes: [], big_names: Map.new(), ways: Map.new(), kept_shapes: 12000, pinned: [], buffers: [], far: [], lost: [], watched: [], ended: [], atoms, atom_text: [], chars: [], debt: 0, limit: 24000000, epoch: 1, traps: 0, collections: 0, iters: [], free_buffers: [], live: 0, old_live: 0, settled: 0, churn: 0, wary: 0, burnt: 0, pace: 0, crowded: 0, unit_of: [], live_units: [], live_realms: [], sym_marks: [], base: 0, base_cells: 0, base_texts: 0, base_bigs: 0, known: [], known_cells: [], base_live: 0, passed: 0
     }
     for i in 0..128 {
         let s = ""
@@ -1060,9 +1070,12 @@ pub fn Heap.add_place(mut h: Heap) {
     h.dicts.push(.None)
 }
 
-/// How many places are looked for at once, how many of them that have to be cleared, and how many are made when there are none.
+/// How many places are looked for at once at first and at most, how many of them that have to be cleared, and how many are made when there are none.
+pub const FIRST_LOOK: u64 = 2048
 const READY: u64 = 65536
 const DIRTY: u64 = 1024
+/// What counts as a long stretch.
+const LONG_RUN: u64 = 256
 const MORE_PLACES: u64 = 256
 
 pub const ALL: u64 = 0xffff_ffff_ffff_ffff
@@ -1094,14 +1107,18 @@ priv fn after_marked(marks: Vec<u8>, from: u64) -> u64 {
 
 @inline(never)
 priv fn Heap.find_runs(mut h: Heap) {
-    let (i, n, found, dirty) = (h.obj_at, h.objs.len(), 0u64, 0u64)
-    while i < n && found < READY && dirty < DIRTY {
+    let gaps = h.obj_at >= h.objs.len() && h.gaps_at < h.gaps_end
+    let (i, n) = if gaps { (h.gaps_at, h.gaps_end) } else { (h.obj_at, h.objs.len()) }
+    let (found, dirty) = (0u64, 0u64)
+    let want = h.look
+    h.look = std.num.min(want * 2, READY)
+    while i < n && found < want && dirty < DIRTY {
         if h.obj_marks[i] != 0 {
             // Most of what is old lies together: eight at once.
             i = after_marked(h.obj_marks, i)
             continue
         }
-        let (from, end) = (i, std.num.min(n, i + READY - found))
+        let (from, end) = (i, std.num.min(n, i + want - found))
         while i < end {
             // Mostly there is nothing to do for eight at once.
             if i + 8 <= end && std.bytes.load_u64_le(h.obj_marks, i) | std.bytes.load_u64_le(h.odd, i) == 0 {
@@ -1121,15 +1138,21 @@ priv fn Heap.find_runs(mut h: Heap) {
             i += 1
         }
         found += i - from
+        if h.long_at == ALL && i - from >= LONG_RUN { h.long_at = from }
         h.runs.push(from | i << 32)
     }
+    if gaps { h.gaps_at = i } else { h.obj_at = i }
     if found == 0 {
-        let more = std.num.min(4096, std.num.max(MORE_PLACES, n / 16))
+        // Nothing before the end, or none left of the gaps.
+        if !gaps && h.gaps_at < h.gaps_end { return h.find_runs() }
+        h.gaps_at = 0
+        h.gaps_end = 0
+        i = h.objs.len()
+        let more = std.num.min(4096, std.num.max(MORE_PLACES, i / 16))
         for _ in 0..more { h.add_place() }
         h.runs.push(i | i + more << 32)
-        i += more
+        h.obj_at = i + more
     }
-    h.obj_at = i
     if h.obj_low == ALL { h.obj_low = h.runs[0] & 0xffff_ffff }
     let (a, b) = (0u64, h.runs.len())
     while a + 1 < b {
@@ -1187,6 +1210,7 @@ pub fn Heap.tidy(mut h: Heap) {
     for i in h.free_at..h.free_end { h.clear(i) }
     for r in h.runs.clone() { for i in (r & 0xffff_ffff)..r >> 32 { h.clear(i) } }
     for i in h.obj_at..h.objs.len() { if h.obj_marks[i] == 0 { h.clear(i) } }
+    for i in h.gaps_at..h.gaps_end { if h.obj_marks[i] == 0 { h.clear(i) } }
     for i in h.cell_at..h.cells.len() { if h.cell_marks[i] == 0 { h.cells[i] = .Undef } }
 }
 

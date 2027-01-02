@@ -34,6 +34,15 @@ pub fn Heap.mark(mut h: Heap, mut m: Marker, v: Value) {
     }
 }
 
+/// Whether a value is none that a small collection could free, now or later.
+pub fn Heap.is_old(h: Heap, v: Value) -> bool {
+    match v {
+        .Obj(o) => h.obj_marks[o.to_u64()] is OLD | TOUCHED
+        .Cell(_) | .Later(_) => false
+        _ => true
+    }
+}
+
 priv fn Heap.mark_text(mut h: Heap, mut m: Marker, s: u32) {
     // A register that was not cleared can still name a string that is gone. A mark on its place would be there already when machine code
     // makes the next string in it, and a small collection would not look at what that one is made of.
@@ -332,6 +341,9 @@ pub fn Heap.settle_base(mut h: Heap) {
     h.free_texts = []
     h.free_bigs = []
     h.obj_at = h.base
+    h.long_at = ALL
+    h.gaps_at = 0
+    h.gaps_end = 0
     h.cell_at = h.base_cells
     h.passed = 0
 }
@@ -430,6 +442,7 @@ pub fn Heap.mark_grey(mut h: Heap, mut m: Marker) {
         h.tally -= std.num.min(h.tally, 24)
         h.mark(mut m, .Cell(c))
     }
+    h.before = h.tally
 }
 
 /// Whether an object has more than the lists that `trace_obj` looks at.
@@ -517,17 +530,26 @@ pub fn Heap.sweep(mut h: Heap, mut m: Marker, full: bool) {
     h.gift = NONE
     h.gift_to = 0
     h.runs.clear()
+    h.look = FIRST_LOOK
     h.free_cells.clear()
+    h.gaps_at = 0
+    h.gaps_end = 0
     if full {
         h.obj_at = h.base
         h.cell_at = h.base_cells
     } else {
         h.obj_at = std.num.min(h.obj_at, low)
+        if h.long_at != ALL && h.long_at > h.obj_at {
+            h.gaps_at = h.obj_at
+            h.gaps_end = h.long_at
+            h.obj_at = h.long_at
+        }
         h.cell_at = std.num.min(h.cell_at, h.cell_low)
     }
     texts.truncate(0)
     h.young_texts = move texts
-    h.obj_low = ALL
+    h.obj_low = if h.gaps_at < h.gaps_end { h.gaps_at } else { ALL }
+    h.long_at = ALL
     h.cell_low = ALL
     for o in h.known { h.obj_marks[o.to_u64()] = TOUCHED }
     for c in h.known_cells { h.cell_marks[c.to_u64()] = TOUCHED }
@@ -552,10 +574,14 @@ pub fn Heap.sweep(mut h: Heap, mut m: Marker, full: bool) {
             h.pace = std.num.max(h.pace / 2, LEAST)
         }
     }
+    let born = h.debt
     h.debt = 0
     h.live = live
     if full { h.settled = live }
-    h.limit = if live < SMALL { std.num.max(h.pace, std.num.min(std.num.min(live, h.settled), h.pace * 3)) } else { std.num.max(NURSERY, std.num.min(live / 2, NURSERY * 8)) }
+    h.limit = if !full && h.aged_size < born / 64 && live < SMALL {
+        // All that is new dies. The next time may come as soon as its look at the rest costs little beside making that much.
+        std.num.max(LITTLE, std.num.min((live - std.num.min(live, h.before)) * 64, h.pace))
+    } else if live < SMALL { std.num.max(h.pace, std.num.min(std.num.min(live, h.settled), h.pace * 3)) } else { std.num.max(NURSERY, std.num.min(live / 2, NURSERY * 8)) }
 }
 
 /// After how many collections like that there is more time between them.
@@ -566,6 +592,9 @@ const YOUNG: u64 = 8000000
 
 /// The same while next to nothing of it lives on: then all of it has room in the processor's second cache.
 const LEAST: u64 = 2000000
+
+/// The least that is ever allocated between two collections: together with all that belongs to it, it has room in the second cache.
+const LITTLE: u64 = 500000
 
 /// The same in a large heap, where only what is new is looked at.
 const NURSERY: u64 = 4000000

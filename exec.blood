@@ -1036,7 +1036,10 @@ pub fn Vm.prepare_module(mut vm: Vm, mut p: Prog, file: u32) needs { Host } fail
     let cells: Vec<Value> = []
     for c in vm.modules[f].cells { cells.push(.Cell(c)) }
     if me is .Obj(o) { vm.h.touch(o.to_u64()); vm.h.rest[o.to_u64()].elems = cells }
-    if vm.call(mut p, me, .Undef, [])? is .Obj(g) { vm.modules[f].parked = g }
+    if vm.call(mut p, me, .Undef, [])? is .Obj(g) {
+        vm.stir(f)
+        vm.modules[f].parked = g
+    }
 }
 
 /// Runs a module's own code; gives a promise when it awaits at its top.
@@ -1044,6 +1047,7 @@ pub fn Vm.run_module(mut vm: Vm, mut p: Prog, file: u32) -> Value needs { Host }
     let f = file.to_u64()
     vm.prepare_module(mut p, file)?
     let g = vm.modules[f].parked
+    vm.stir(f)
     vm.modules[f].parked = NONE
     if g == NONE { .Undef } else { vm.unpark(mut p, g)? }
 }
