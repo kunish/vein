@@ -1160,6 +1160,112 @@ fn Comper.put_step(mut j: Comper, b: Best, mut w: Scribe, n: u32) {
             j.land_all(done)
             j.keep_from(b, n, r)
         }
+        .ClzW => {
+            // The highest bit of twice as much and one, which is never nothing.
+            j.copy_of(b, x.a, RAX)
+            j.s.rr(0, false, 0x8b, RAX, RAX)
+            j.s.rx(0, true, 0x8d, RAX, RAX, RAX, 0, 1)
+            j.s.rr(0, true, 0x0fbd, RAX, RAX)
+            // As the highest is at most the 32nd: 32 less that many.
+            j.s.rr(0, false, 0xf7, 3, RAX)
+            j.s.imm(false, 0, RAX, 32)
+            j.keep_from(b, n, RAX)
+        }
+        .NumIs => {
+            let r = j.float_of(b, x.a, 1)
+            let other = NONE
+            if held(b.is(x.a).t) == H_ANY {
+                // What is no number is none of these.
+                j.s.rr(0x66, false, 0x0f7e, r, RDX)
+                j.s.rr(0, false, 0x0fb6, RDX, RDX)
+                j.s.rr(0, false, 0x33, RAX, RAX)
+                j.s.imm(false, 7, RDX, V_NUM)
+                other = j.s.jcc(CC_NE)
+                j.s.rr(0, false, 0x0f12, 1, r)
+                r = 1
+            }
+            if x.imm == 3 {
+                j.s.rr(0, false, 0x33, RAX, RAX)
+                j.s.rr(0x66, false, UCOMISD, r, r)
+                // setp al
+                j.s.rr(0, false, 0x0f9a, 0, RAX)
+            } else if x.imm == 2 {
+                // Only of a finite one the difference from itself is a number.
+                j.s.rr(0, false, MOVAPS, 0, r)
+                j.s.rr(0xf2, false, 0x0f5c, 0, r)
+                j.s.rr(0, false, 0x33, RAX, RAX)
+                j.s.rr(0x66, false, UCOMISD, 0, 0)
+                // setnp al
+                j.s.rr(0, false, 0x0f9b, 0, RAX)
+            } else {
+                // As a whole number of 64 bits and back again; from 2^63 on all are whole, but then that does not fit.
+                j.s.rr(0xf2, true, 0x0f2c, RDX, r)
+                j.s.rr(0, false, 0x33, RAX, RAX)
+                j.s.imm(true, 7, RDX, 1)
+                let large = j.s.jcc(0)
+                j.s.rr(0, false, XORPS, 0, 0)
+                j.s.rr(0xf2, true, 0x0f2a, 0, RDX)
+                j.s.rr(0x66, false, UCOMISD, 0, r)
+                let no = j.s.jcc(CC_NE)
+                let odd = j.s.jcc(CC_P)
+                let far = NONE
+                if x.imm == 1 {
+                    // From one end to the other in one comparison.
+                    j.s.set64(RAX, 0x1f_ffff_ffff_ffff)
+                    j.s.rr(0, true, 0x03, RDX, RAX)
+                    j.s.rr(0, true, 0x03, RAX, RAX)
+                    j.s.rr(0, true, 0x3b, RDX, RAX)
+                    j.s.set(RAX, 0)
+                    far = j.s.jcc(CC_A)
+                }
+                j.s.set(RAX, 1)
+                let over = j.s.jmp()
+                j.s.land(large)
+                if x.imm == 0 {
+                    // Unless it is no number or has no end, see above.
+                    j.s.rr(0, false, MOVAPS, 0, r)
+                    j.s.rr(0xf2, false, 0x0f5c, 0, r)
+                    j.s.rr(0x66, false, UCOMISD, 0, 0)
+                    j.s.rr(0, false, 0x0f9b, 0, RAX)
+                }
+                j.s.land(over)
+                j.s.land(no)
+                j.s.land(odd)
+                if far != NONE { j.s.land(far) }
+            }
+            if other != NONE { j.s.land(other) }
+            j.keep_from(b, n, RAX)
+        }
+        .IsList => {
+            let other = NONE
+            if held(b.is(x.a).t) == H_ANY {
+                let v = j.float_of(b, x.a, 1)
+                j.s.rr(0x66, false, 0x0f7e, v, RDX)
+                j.s.rr(0, false, 0x0fb6, RDX, RDX)
+                j.s.set(RAX, 0)
+                j.s.imm(false, 7, RDX, V_OBJ)
+                other = j.s.jcc(CC_NE)
+                j.s.rr(0, false, 0x0f12, 0, v)
+                j.s.rr(0x66, false, 0x0f7e, 0, RDX)
+                j.s.object_of(RDX, RDX)
+                j.s.rm(0, false, 0x0fb6, RDX, RDX, l.kind)
+            } else {
+                let r = j.whole_of(b, x.a, RAX)
+                j.s.rm(0, false, 0x0fb6, RDX, r, l.kind)
+            }
+            j.s.imm(false, 7, RDX, K_PROXY)
+            j.quit(mut w, CC_E, x.x)
+            j.s.set(RAX, 1)
+            j.s.imm(false, 7, RDX, K_ARRAY)
+            let yes = j.s.jcc(CC_E)
+            j.s.imm(false, 7, RDX, K_SLOW)
+            let too = j.s.jcc(CC_E)
+            j.s.set(RAX, 0)
+            j.s.land(yes)
+            j.s.land(too)
+            if other != NONE { j.s.land(other) }
+            j.keep_from(b, n, RAX)
+        }
         .Inherits => {
             let r = j.whole_of(b, x.a, RAX)
             if r != RAX { j.s.rr(0, true, 0x8b, RAX, r) }

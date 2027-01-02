@@ -274,6 +274,26 @@ fn Vm.always_absent(vm: Vm, o: u32, key: u32) -> bool {
     true
 }
 
+/// Writes down for everybody where `o[key]` is, or that it is nowhere, if that can be told from how `o` looks.
+@inline(never)
+fn Vm.note_key(mut vm: Vm, mut p: Prog, o: u32, key: u32) needs { Host } fails { Thrown } {
+    if vm.by_number(o, key) || !(vm.h.atoms.kinds[key.to_u64()] is .Text | .Symbol) { return }
+    let at = o
+    while at != NONE {
+        if !vm.cacheable(at) { return }
+        match vm.own(mut p, at, key)? {
+            .None => {}
+            .Data(_, _) => {
+                if vm.found_at(o, key, at) is .Some(k) { vm.learn_for_all(key, k) }
+                return
+            }
+            .Pair(_, _) => return
+        }
+        at = vm.h.proto(at)
+    }
+    if vm.always_absent(o, key) { vm.learn_for_all(key, Cache { shape: vm.h.objs[o.to_u64()].shape, slot: 0, holder: vm.protos[P_NOTHING], epoch: vm.h.epoch }) }
+}
+
 /// What to remember of `o[key]`, a value that was found at `at`; nothing where it may be elsewhere for others that look the same.
 fn Vm.found_at(mut vm: Vm, o: u32, key: u32, at: u32) -> Option<Cache> {
     if key == A_STACK || !vm.cacheable(at) || !vm.cacheable(o) { return .None }

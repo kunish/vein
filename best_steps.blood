@@ -10,11 +10,11 @@ const A_CELL: u64 = 0x1_0000_0000
 
 /// Whether a step only makes a value out of others, so that it can be done earlier and once only.
 fn plain_step(op: N) -> bool {
-    op is .HalfW | .AddW | .SubW | .MulW | .AndW | .OrW | .XorW | .ShlW | .ShrW | .UshrW | .AddF | .SubF | .MulF | .DivF | .NegF | .SqrtF | .AbsF | .MinF | .MaxF | .MinW | .MaxW | .IToF | .UToF | .Box | .ObjP | .MidP | .TextP | .Test | .CharStr | .Me
+    op is .HalfW | .AddW | .SubW | .MulW | .AndW | .OrW | .XorW | .ShlW | .ShrW | .UshrW | .AddF | .SubF | .MulF | .DivF | .NegF | .SqrtF | .AbsF | .MinF | .MaxF | .MinW | .MaxW | .IToF | .UToF | .Box | .ObjP | .MidP | .TextP | .Test | .CharStr | .ClzW | .NumIs | .Me
 }
 
 /// The same, but it can find that it can not.
-fn wary_step(op: N) -> bool { op is .AddI | .SubI | .MulI | .ModI | .HalfI | .ModF | .FToI | .FToX | .Trunc | .Round | .Unbox | .TypeOf | .SameText | .Inherits }
+fn wary_step(op: N) -> bool { op is .AddI | .SubI | .MulI | .ModI | .HalfI | .ModF | .FToI | .FToX | .Trunc | .Round | .Unbox | .TypeOf | .SameText | .Inherits | .IsList }
 
 /// Only makes sure of something.
 fn guard_step(op: N) -> bool { op is .KindIs | .ShapeIs | .FamilyIs | .Loose | .Word | .Same | .Bound | .Young | .Flat | .Narrow | .FunIs }
@@ -1585,11 +1585,36 @@ fn Best.one(mut b: Best, j: Comper, p: Prog, k: u32) {
             let o = b.need(b.val_of(ub), T_OBJ)
             if !(b.is(o).op is .KObj && b.is(o).imm == one.to_u64()) { let _ = b.step(.Same, o, NONE, NONE, one.to_u64(), 0, NONE) }
             let what = nat_of(id & ~FURTHER)
-            if what is .String_prototype_charCodeAt {
+            if what is .String_prototype_charCodeAt | .String_prototype_codePointAt | .String_prototype_charAt {
                 let (s, n) = b.letters(ua)
                 let x = b.place(uc)
                 let g = b.step(.Bound, x, n, NONE, 0, 0, NONE)
                 made = b.step(.CharAt, s, x, g, 0, T_INT, NONE)
+                if what is .String_prototype_charAt { made = b.step(.CharStr, made, NONE, NONE, 0, T_STR, NONE) }
+            } else if what is .String_fromCharCode {
+                let x = b.place(uc)
+                let most = b.k_int(128)
+                let _ = b.step(.Bound, x, most, NONE, 0, 0, NONE)
+                made = b.step(.CharStr, x, NONE, NONE, 0, T_STR, NONE)
+            } else if what is .Math_clz32 {
+                let c = b.word(j, p, uc)
+                made = b.step(.ClzW, c, NONE, NONE, 0, T_INT, NONE)
+            } else if what is .Array_isArray {
+                let c = b.val_of(uc)
+                let t = b.is(c).t
+                if t == T_OBJ { c = b.step(.ObjP, c, NONE, NONE, 0, T_PTR, NONE) }
+                made = if t == T_OBJ || t == T_ANY { b.step(.IsList, c, NONE, NONE, 0, T_BOOL, NONE) } else { b.fixed(.KBool, 0, T_BOOL) }
+            } else if what is .Number_isInteger | .Number_isSafeInteger | .Number_isFinite | .Number_isNaN {
+                let c = b.val_of(uc)
+                let t = b.is(c).t
+                made = if t == T_DBL || t == T_ANY {
+                    b.step(.NumIs, c, NONE, NONE, match what {
+                        .Number_isInteger => 0u64
+                        .Number_isSafeInteger => 1
+                        .Number_isFinite => 2
+                        _ => 3
+                    }, T_BOOL, NONE)
+                } else { b.fixed(.KBool, if t == T_INT && !(what is .Number_isNaN) { 1 } else { 0 }, T_BOOL) }
             } else if what is .X_obj {
                 // An object is one already.
                 made = b.need(b.val_of(uc), T_OBJ)

@@ -146,6 +146,12 @@ enum N {
     Letters
     CharAt
     CharStr
+    /// How many zeros a whole number of 32 bits begins with.
+    ClzW
+    /// Whether a double is whole (0), whole and exact (1), finite (2), or no number (3).
+    NumIs
+    /// Whether an object is an array.
+    IsList
     /// What `typeof` says of something, and whether two texts have the same letters.
     TypeOf
     SameText
@@ -531,7 +537,9 @@ fn Comper.further(j: Comper, k: u32) -> u32 { if j.code[k.to_u64()].op is .Call 
 /// Which of the machine's own functions are done right here.
 fn known_nat(id: Nat, c: u32) -> bool {
     match id {
-        .Math_sqrt | .Math_abs | .Math_floor | .Math_ceil | .Math_trunc | .String_prototype_charCodeAt => c >= 1
+        .Math_sqrt | .Math_abs | .Math_floor | .Math_ceil | .Math_trunc | .Math_clz32 | .String_prototype_charCodeAt | .String_prototype_codePointAt | .String_prototype_charAt => c >= 1
+        .Number_isInteger | .Number_isSafeInteger | .Number_isFinite | .Number_isNaN | .Array_isArray => c >= 1
+        .String_fromCharCode => c == 1
         .Math_imul | .Math_max | .Math_min => c == 2
         .Array_prototype_push => c == 1
         .Array_prototype_pop => c == 0
@@ -1281,7 +1289,7 @@ fn Best.wants(mut b: Best, j: Comper) {
                 .SEq | .SNe => [(b.ub[at], several(many, b.ub[at])), (b.uc[at], several(many, b.uc[at]))]
                 .SetCell | .InitCell => [(b.ua[at], W_CELL)]
                 .CallArr => [(b.ub[at], W_OBJ)]
-                .Call => if j.begins[k.to_u64()] != NONE { [(b.ub[at], W_OBJ)] } else if j.nat_at(k) is .Array_prototype_push | .Array_prototype_pop { [(b.ub[at], W_OBJ), (b.ua[at], W_OBJ)] } else if j.nat_at(k) is .X_obj { [(b.ub[at], W_OBJ), (b.uc[at], W_OBJ)] } else if j.nat_at(k) is .String_prototype_charCodeAt { [(b.ub[at], W_OBJ), (b.ua[at], W_STR), (b.uc[at], W_NUM | W_PLACE)] } else { [(b.ub[at], W_OBJ), (b.uc[at], W_NUM), (b.ud[at], W_NUM)] }
+                .Call => if j.begins[k.to_u64()] != NONE { [(b.ub[at], W_OBJ)] } else if j.nat_at(k) is .Array_prototype_push | .Array_prototype_pop { [(b.ub[at], W_OBJ), (b.ua[at], W_OBJ)] } else if j.nat_at(k) is .X_obj { [(b.ub[at], W_OBJ), (b.uc[at], W_OBJ)] } else if j.nat_at(k) is .String_prototype_charCodeAt | .String_prototype_codePointAt | .String_prototype_charAt { [(b.ub[at], W_OBJ), (b.ua[at], W_STR), (b.uc[at], W_NUM | W_PLACE)] } else if j.nat_at(k) is .String_fromCharCode { [(b.ub[at], W_OBJ), (b.uc[at], W_NUM | W_PLACE)] } else if tells(j.nat_at(k)) { [(b.ub[at], W_OBJ)] } else { [(b.ub[at], W_OBJ), (b.uc[at], W_NUM), (b.ud[at], W_NUM)] }
                 _ => []
             }
             for (v, w) in list {
@@ -1393,7 +1401,9 @@ fn Best.made(b: Best, j: Comper, p: Prog, v: u32) -> u32 {
             if j.begins[k.to_u64()] != NONE { return T_UNDEF }
             match j.nat_at(k) {
                 .Math_floor | .Math_ceil | .Math_trunc => if place && !less { T_INT } else { T_DBL }
-                .Math_imul | .String_prototype_charCodeAt | .Array_prototype_push | .X_long => T_INT
+                .Math_imul | .Math_clz32 | .String_prototype_charCodeAt | .String_prototype_codePointAt | .Array_prototype_push | .X_long => T_INT
+                .String_prototype_charAt | .String_fromCharCode => T_STR
+                .Number_isInteger | .Number_isSafeInteger | .Number_isFinite | .Number_isNaN | .Array_isArray => T_BOOL
                 .X_obj => T_OBJ
                 .Math_max | .Math_min => {
                     let (s, t) = (b.ty(b.uc[at]), b.ty(b.ud[at]))
@@ -1407,8 +1417,11 @@ fn Best.made(b: Best, j: Comper, p: Prog, v: u32) -> u32 {
     }
 }
 
+/// Whether this built-in function says something about whatever it is given.
+fn tells(n: Nat) -> bool { n is .Number_isInteger | .Number_isSafeInteger | .Number_isFinite | .Number_isNaN | .Array_isArray }
+
 /// Whether what this built-in function makes is a whole number nearly always.
-fn whole_nat(n: Nat) -> bool { n is .Math_imul | .Math_floor | .Math_ceil | .Math_trunc | .String_prototype_charCodeAt | .Array_prototype_push | .X_long }
+fn whole_nat(n: Nat) -> bool { n is .Math_imul | .Math_clz32 | .Math_floor | .Math_ceil | .Math_trunc | .String_prototype_charCodeAt | .String_prototype_codePointAt | .Array_prototype_push | .X_long }
 
 /// What a register is taken to have at the beginning: a whole number, if it has one now, or got one just before the loop.
 fn Best.hoped(b: Best, j: Comper, r: u32, want: u32) -> u32 {
@@ -1425,7 +1438,7 @@ fn Best.hoped(b: Best, j: Comper, r: u32, want: u32) -> u32 {
             reg = i.b
             continue
         }
-        return if i.op is .Call { if j.nats[k.to_u64()].0 != NONE && whole_nat(j.nat_at(k)) { T_INT } else { T_DBL } } else if i.op is .GetLen | .Inc | .Dec | .BitAnd | .BitOr | .BitXor | .BitAndN | .BitNot | .Shl | .Shr | .ShrN || i.op is .Int && i.b < 0x8000_0000 { T_INT } else { T_DBL }
+        return if i.op is .Call { if j.nats[k.to_u64()].0 == NONE { T_DBL } else if tells(j.nat_at(k)) { T_BOOL } else if j.nat_at(k) is .String_prototype_charAt | .String_fromCharCode { T_STR } else if whole_nat(j.nat_at(k)) { T_INT } else { T_DBL } } else if i.op is .GetLen | .Inc | .Dec | .BitAnd | .BitOr | .BitXor | .BitAndN | .BitNot | .Shl | .Shr | .ShrN || i.op is .Int && i.b < 0x8000_0000 { T_INT } else { T_DBL }
     }
     T_DBL
 }

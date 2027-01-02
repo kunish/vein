@@ -1537,7 +1537,8 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
     for (from, ip) in std.mem.take(mut j.rounds) {
         // It may be compiled better.
         j.s.land(from)
-        j.s.put(RBX, if j.best { AGAIN } else { MORE }, fun + 1)
+        j.s.put(RBX, MORE, fun + 1)
+        if j.best { j.s.put32(RBX, MORE + 4, 1) }
         j.leave(ip)
     }
     j.look_up_views()
@@ -4631,8 +4632,20 @@ fn Comper.call(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
     if j.notes[k] == NONE && !j.plain {
         // Never run before. The interpreter does it the first time and writes down what was called: else nobody would ever know.
         j.s.is32(ICS, (j.real(ip) + 1) * 16 + l.cshape, NONE)
-        j.out_if(CC_E)
-        j.blanks.push(ip)
+        if j.best && j.counter != 0 {
+            // From now on it is worth to make this anew, if it is in a loop that goes round often.
+            let known = j.s.jcc(CC_NE)
+            // mov dword [rip + counter], MANY_ROUNDS
+            j.s.b(0xc7)
+            j.s.b(5)
+            let at = j.s.at()
+            j.s.d(0)
+            j.s.d(MANY_ROUNDS.to_u32())
+            j.s.aim(at, j.counter + ROUNDS.to_u32() - j.org - 4)
+            j.out()
+            j.s.land(known)
+            j.blanks.push(ip)
+        } else { j.out_if(CC_E) }
     }
     j.call_of(p, ip, a, b, c, fun, if j.plain { NONE } else { j.callees[k] }, j.direct[k])
 }
@@ -5891,18 +5904,40 @@ fn Comper.call_native(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
         j.set_as(a, V_STR, RAX)
         return
     }
+    if what is .Object_hasOwn && c >= 2 || what is .Object_prototype_hasOwnProperty && c >= 1 {
+        let (o, k) = if what is .Object_hasOwn { (b + 2, b + 3) } else { (b + 1, b + 2) }
+        j.need(o, V_OBJ)
+        j.need(k, V_STR)
+        j.name_of(k)
+        j.object(RSI, o)
+        j.s.load32(RCX, RSI, l.shape)
+        j.stub(POLY)
+        j.out_if(CC_NE)
+        // What looks like this has it elsewhere, or not at all, whatever may have changed since.
+        j.s.rr(0, false, 0x33, RAX, RAX)
+        j.s.is32(R10, l.cholder, NONE)
+        // sete al
+        j.s.rr(0, false, 0x0f94, 0, RAX)
+        return j.set_as(a, V_BOOL, RAX)
+    }
     if what is .Array_isArray && c >= 1 {
-        j.need(b + 2, V_OBJ)
-        j.object(RSI, b + 2)
+        j.s.rr(0, false, 0x33, RCX, RCX)
+        let other = NONE
+        if j.tag(b + 2) != V_OBJ {
+            j.s.is8(REGS, at_reg(b + 2), V_OBJ)
+            other = j.s.jcc(CC_NE)
+        }
+        j.s.load32(RSI, REGS, at_val(b + 2))
+        j.s.object_of(RSI, RSI)
         j.s.is8(RSI, l.kind, K_PROXY)
         j.out_if(CC_E)
-        j.s.rr(0, false, 0x33, RCX, RCX)
         j.s.rr(0, false, 0x33, RDX, RDX)
         j.s.is8(RSI, l.kind, K_ARRAY)
         j.s.rr(0, false, 0x0f94, 0, RCX)
         j.s.is8(RSI, l.kind, K_SLOW)
         j.s.rr(0, false, 0x0f94, 0, RDX)
         j.s.rr(0, false, 0x0b, RCX, RDX)
+        if other != NONE { j.s.land(other) }
         j.set_as(a, V_BOOL, RCX)
         return
     }

@@ -2236,12 +2236,16 @@ fn Vm.jit_run(mut vm: Vm, mut p: Prog, to: u32) -> u64 needs { Host } fails { Th
     if ip == ASK { ip = vm.do_one(mut p, ip) }
     if vm.jit.luck == 0 || vm.jit.again != 0 { vm.jit_again(p) }
     if vm.jit.more != 0 {
-        let fun = (vm.jit.more - 1).to_u32()
+        let fun = (vm.jit.more & 0xffff_ffff).to_u32() - 1
+        let anew = vm.jit.more >> 32 != 0
         vm.jit.more = 0
         // It has no more tries than before.
         let n = vm.heat[fun.to_u64()]
         // If one object of it has its own code already, it was others that were called so often.
-        vm.jit_fun(p, fun, if vm.better(fun) { 2 } else { 1 })
+        let top = vm.frames.len() - 1
+        if anew && top != 0 && vm.frames[top].fun != fun { top -= 1 }
+        // Nor if what it was made for is the same, and only more is known than then.
+        vm.jit_fun(p, fun, if !vm.better(fun) || anew && vm.frames[top].fun == fun && Host.peek(vm.jit.land + COUNTS + WHOSE + fun.to_u64() * 4, 4) == vm.frames[top].me.to_u64() { 1 } else { 2 })
         vm.heat[fun.to_u64()] = n
     }
     if vm.jit.dry != 0 {
@@ -3287,7 +3291,8 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
         Host.poke(count, 4, OFTEN)
         Host.poke(count + ROUNDS, 4, MANY_ROUNDS)
     }
-    if best { Host.poke(count + ROUNDS, 4, MANY_ROUNDS) }
+    // Of the best code it only counts once something was called that was not before.
+    if best { Host.poke(count + ROUNDS, 4, 0) }
     let u = Unfolded { code: [], reals: [], ctx: [], within: [], begins: [], place: [], calls: [], regs: p.funs[f].regs, inner: best, arms: Map.new(), rare: [], part: (lo, hi) }
     // Around the only object of this function is always the same.
     let ups = if one || kind != 2 && mine && f < vm.only.len() && vm.only[f] == me { vm.around(p, me) } else { [] }

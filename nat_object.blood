@@ -668,7 +668,9 @@ fn n_Object_is(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails 
 fn has_own(mut vm: Vm, mut p: Prog, v: Value, k: Value) -> Value needs { Host } fails { Thrown } {
     let o = vm.to_object(mut p, v)?
     let key = vm.to_key(mut p, k)?
-    .Bool(!(vm.own(mut p, o, key)? is .None))
+    let yes = !(vm.own(mut p, o, key)? is .None)
+    vm.note_key(mut p, o, key)?
+    .Bool(yes)
 }
 
 fn n_Object_hasOwn(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { has_own(mut vm, mut p, vm.arg(a, 0), vm.arg(a, 1))? }
@@ -676,7 +678,9 @@ fn n_Object_hasOwn(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fai
 fn n_Object_prototype_hasOwnProperty(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } { 
     let key = vm.to_key(mut p, vm.arg(a, 0))?
     let o = vm.to_object(mut p, a.this)?
-    .Bool(!(vm.own(mut p, o, key)? is .None))
+    let yes = !(vm.own(mut p, o, key)? is .None)
+    vm.note_key(mut p, o, key)?
+    .Bool(yes)
 }
 
 fn n_Object_prototype_isPrototypeOf(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { Thrown } {
