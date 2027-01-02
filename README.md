@@ -83,24 +83,25 @@ These programs are short, and about 20 ms of each difference is start-up. The bu
 
 | | first run | best of six |
 | --- | --- | --- |
-| times as long as Node, in the middle | 1.32 | 1.17 |
-| programs faster than Node | 16 of 46 | 17 of 46 |
+| times as long as Node, in the middle | 1.31 | 1.12 |
+| programs faster than Node | 16 of 46 | 19 of 46 |
 
-The ones far ahead are copying with `...`, closures, going through the characters of a string, exceptions, small buffers, async functions, writing JSON, operations on maps and sets, sorting numbers, generators, `for…in`, methods of classes and counting words in a map; `split` with `join` and joining strings are ahead by a tenth or so. The first two take next to no time because their objects are never needed, so none are made; a program that keeps what it makes gains much less. The furthest behind are hashing (2.7 times), events and promises (2.4), paths (2.35), timers (2.1), tests of regular expressions (1.85), lists used as stacks and words in objects (1.8). The version before took 1.32 times as long as Node in its first run, too, and 1.20 at its best, measured in turns with this one, five times each. From one series to the next these numbers change by some hundredths; the version before once had 1.25 and 1.09. Sorting numbers went from 1.15 to 0.68 times Node's time. These programs spend their time in the library, in many small calls and short loops, where the second compiler has little to say.
+The ones far ahead are copying with `...`, closures, going through the characters of a string, exceptions, small buffers, async functions, writing JSON, operations on maps and sets, sorting numbers, generators, `for…in`, methods of classes and counting words in a map; `split` with `join` and joining strings are ahead by a tenth or so. The first two take next to no time because their objects are never needed, so none are made; a program that keeps what it makes gains much less. The furthest behind are promises (2.4 times), events (2.3), hashing and paths (2.2), timers (2.1), `splice` and templates (1.9) and words in objects (1.85). The version before took 1.31 times as long as Node in its first run, too, and 1.18 at its best, measured in turns with this one, five times each. From one series to the next these numbers change by some hundredths; the version before once had 1.25 and 1.09. Sorting numbers went from 1.15 to 0.68 times Node's time. These programs spend their time in the library, in many small calls and short loops, where the second compiler has little to say.
 
-`bench/small.sh` measures 249 single operations of the language and of Node's library. In the middle they take 1.86 times as long as in Node, the version before 1.95 times, measured in turns, the least of three runs; 37 are not slower than Node, 32 were. 46 got faster by more than a tenth. 16 got slower by as much, but of those looked at by themselves only `new Promise` and `queueMicrotask` stayed slower, by 7%. The worst are `new Map` of a list (8.6 times), `apply` (7.0), `util.isDeepStrictEqual` (6.5), `queueMicrotask` (6.2), reading through a `Proxy` (6.1), `URLSearchParams` (5.5) and `compare` of buffers (4.9). An empty call takes 5 to 9 ns here among others, and 3 in Node. In nanoseconds, first what this version changed, then what the one before did:
+`bench/small.sh` measures 249 single operations of the language and of Node's library. In the middle they take 1.78 times as long as in Node, the version before 1.86 times; 41 are not slower than Node, 37 were. 30 got faster by more than a tenth and 6 slower; of those, `map` of a list (1.6 times as long as before when everything runs in one process) and the others are as fast as before or nearly so by themselves. The worst are `new Map` of a list (7.0 times), `apply` (6.9), `queueMicrotask` (5.7), `compare` of buffers (5.5), reading through a `Proxy` (5.4) and `URLSearchParams` (5.0). These numbers come from `bench/steady.py`: the processor of this machine changes between speeds that lie a third apart, so each time is set off against a loop that depends on nothing else, and the middle of five rounds taken in turns is what counts. Numbers of earlier versions, the least of three runs, were at the mercy of that. An empty call takes 5 to 9 ns here among others, and 3 in Node. In nanoseconds, first what this version changed, then what the one before did:
 
 | | before | now | Node |
 | --- | --- | --- | --- |
-| `Object.hasOwn` | 31 | 8.0 | 8.7 |
-| `Object.getOwnPropertyNames` | 131 | 35 | 16 |
-| `Object.keys` | 54 | 26 | 16 |
-| `reverse` of a list | 102 | 46 | 44 |
-| `setMonth` of a date | 287 | 129 | 68 |
-| `new URL` | 933 | 285 | 143 |
-| `URLSearchParams` | 634 | 395 | 72 |
-| `querystring.stringify` | 414 | 231 | 90 |
-| `performance.now` | 112 | 89 | 53 |
+| `Object.hasOwn` | 27 | 7.0 | 7.5 |
+| `Object.getOwnPropertyNames` | 65 | 31 | 15 |
+| `Object.keys` | 49 | 25 | 14 |
+| `reverse` of a list | 90 | 40 | 38 |
+| `setMonth` of a date | 246 | 109 | 59 |
+| `new URL` | 784 | 263 | 125 |
+| `flat` of a list | 328 | 192 | 128 |
+| `URLSearchParams` | 500 | 315 | 63 |
+| `querystring.stringify` | 332 | 215 | 81 |
+| `performance.now` | 97 | 75 | 45 |
 | `toLocaleString` of a number | 1935 | 66 | 218 |
 | `toPrecision` | 328 | 153 | 66 |
 | `BigInt` to text | 174 | 123 | 38 |
