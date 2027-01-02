@@ -531,6 +531,8 @@ pub fn Heap.sweep(mut h: Heap, mut m: Marker, full: bool) {
     h.gift_to = 0
     h.runs.clear()
     h.look = FIRST_LOOK
+    // Now and then it is seen anew what is wanted.
+    if full || h.collections % 64 == 0 { h.wants = 0 }
     h.free_cells.clear()
     h.gaps_at = 0
     h.gaps_end = 0

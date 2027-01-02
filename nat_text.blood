@@ -366,6 +366,15 @@ fn n_X_split(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { T
     let s = vm.to_str(mut p, vm.arg(a, 0))?
     let t = vm.to_str(mut p, vm.arg(a, 1))?
     let limit = if vm.arg(a, 2) is .Num(x) { to_uint32(x) } else { 0xffff_ffffu32 }
+    // What stands in the source is often split again and again.
+    let known = limit == 0xffff_ffff && vm.h.texts[s.to_u64()].atom != NONE && vm.h.texts[t.to_u64()].atom != NONE
+    let place = ((s ^ t << 3) & 63).to_u64()
+    if known && place < vm.splits.len() && vm.splits[place].0 == s && vm.splits[place].1 == t {
+        let parts = std.mem.take(mut vm.splits[place].2)
+        let out = vm.copied(parts)
+        vm.splits[place].2 = move parts
+        return out
+    }
     vm.h.flat(s)
     vm.h.flat(t)
     let (n, m) = (vm.h.str_len(s), vm.h.str_len(t))
@@ -413,6 +422,10 @@ fn n_X_split(mut vm: Vm, mut p: Prog, a: Args) -> Value needs { Host } fails { T
     let k = vm.cuts.len() / 2
     let list = if k <= 8 { move out } else { vm.h.room(k) }
     for i in 0..k { list.push(.Str(vm.cuts[i * 2 + 1])) }
+    if known && k <= 1000 {
+        if vm.splits.len() == 0 { for _ in 0..64 { vm.splits.push((NONE, NONE, [])) } }
+        vm.splits[place] = (s, t, list.clone())
+    }
     vm.array(move list)
 }
 

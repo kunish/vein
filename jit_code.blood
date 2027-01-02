@@ -3277,6 +3277,17 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.give(a)
         }
         .GetGlobal => {
+            // One of the machine's own functions never changes, though another realm has others.
+            let look = j.looks[(ip - j.start).to_u64()]
+            let known = if look.shape == 0 { look.to } else { NONE }
+            let did = 0u32
+            if known != NONE {
+                j.s.set(RDX, known)
+                j.s.set(RAX, V_OBJ)
+                j.s.rm(0, true, 0x83, 7, RBX, l.home)
+                j.s.b(0)
+                did = j.s.jcc(CC_E)
+            }
             j.s.load32(RAX, RBX, l.global)
             j.object_of(RSI, RAX)
             j.s.load32(RCX, RSI, l.shape)
@@ -3292,7 +3303,10 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             }
             j.s.load32(RDI, ICS, ic + l.cslot)
             j.slot()
-            j.take(a, RDI, 0)
+            j.s.load(RDX, RDI, 8)
+            j.s.load(RAX, RDI, 0)
+            if known != NONE { j.s.land(did) }
+            j.give(a)
         }
         .CopyProps if j.looks[(ip - j.start).to_u64()].shape != NONE && j.looks[(ip - j.start).to_u64()].slot.to_u64() <= INNER => {
             // All of a plain object into one that has nothing yet.
@@ -4711,16 +4725,21 @@ fn Comper.call(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
     j.call_of(p, ip, a, b, c, fun, if j.plain { NONE } else { j.callees[k] }, j.direct[k])
 }
 
-/// Makes an array in rax with room for the r9 items it says it has; where they belong goes to rdi, and r9 is how many bytes that are.
-fn Comper.list_of(mut j: Comper) {
-    let l = j.l
+/// Makes an array in rax, whose address goes to rsi, with room for r9 items. How many it has is not written down yet.
+fn Comper.room_for(mut j: Comper) {
     j.next_free(0)
-    j.s.rx(0, true, 0x3b, R9, RSI, R15, 0, l.elems + 16)
+    j.s.rx(0, true, 0x3b, R9, RSI, R15, 0, j.l.elems + 16)
     let room = j.s.jcc(CC_BE)
     j.stub(GROW_FOR)
     j.out_if(CC_B)
     j.s.land(room)
     j.make(P_ARRAY.to_u32(), K_ARRAY)
+}
+
+/// Makes an array in rax with room for the r9 items it says it has; where they belong goes to rdi, and r9 is how many bytes that are.
+fn Comper.list_of(mut j: Comper) {
+    let l = j.l
+    j.room_for()
     j.s.rx(0, true, 0x89, R9, RSI, R15, 0, l.elems + 8)
     j.s.rx(0, true, 0x8b, RDI, RSI, R15, 0, l.elems)
     j.s.shift(true, 4, R9, 4)
@@ -5592,6 +5611,28 @@ fn Comper.call_native(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
         j.s.shift(true, 4, RCX, 4)
         j.s.rr(0, true, 0x03, R10, RCX)
         j.copy_down(R10, 0, RDI, 0, false)
+        return j.set_as(a, V_OBJ, RAX)
+    }
+    if c >= 1 && what is .X_newList && j.lists {
+        // An empty array with room for so many. As `n_X_newList` has it, only half of that is charged for now, or nothing if all of it is sure to be used.
+        j.need(b + 2, V_NUM)
+        if c > 1 {
+            j.need(b + 3, V_BOOL)
+            j.s.is8(REGS, at_val(b + 3), 1)
+            j.out_if(CC_NE)
+        }
+        j.near_by = NONE
+        j.s.rm(0xf2, true, 0x0f2c, R9, REGS, at_val(b + 2))
+        j.s.imm(true, 7, R9, 256)
+        j.out_if(CC_A)
+        j.room_for()
+        j.s.rx(0, true, 0xc7, 0, RSI, R15, 0, l.elems + 8)
+        j.s.d(0)
+        if c == 1 {
+            j.s.shift(true, 4, R9, 3)
+            j.s.rm(0, true, 0x01, R9, RBX, l.debt)
+        }
+        j.owe(SIZE.to_u32())
         return j.set_as(a, V_OBJ, RAX)
     }
     if c >= 1 && what is .Object_keys | .Object_getOwnPropertyNames {

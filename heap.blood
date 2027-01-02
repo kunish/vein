@@ -158,6 +158,16 @@ pub struct Rest {
     pub table: Option<Box<Table>>
 }
 
+/// Empties what an array left there, unless it has more room than an array in the same place is likely to want.
+@inline
+priv fn Rest.wipe(mut r: Rest, wants: u64) -> bool {
+    let room = r.elems.cap()
+    if room > 8 && (room & wants == 0 || room & (room - 1) != 0) { return false }
+    r.elems.clear()
+    r.num = 0.0
+    true
+}
+
 /// The properties `near` has no room for, as far as there are not too many. They need nothing of their own from the allocator, and where
 /// they are follows from the number of the object.
 @repr(C)
@@ -465,6 +475,9 @@ pub struct Heap {
     /// few places between old objects, which take longer to find than to fill. Those, from here to there, are looked at when nothing else
     /// is left, before there are more places.
     pub long_at: u64
+    /// How much room lists were lately asked to have that needed a block of their own, a bit for each size: a dead array keeps one like that in
+    /// its place, where the next can have it without any going back and forth.
+    pub wants: u64
     pub gaps_at: u64
     pub gaps_end: u64
 }
@@ -472,7 +485,7 @@ pub struct Heap {
 pub fn Heap.new(move atoms: Atoms) -> Heap {
     let h = Heap {
         texts: [], free_texts: [], objs: [], rest: [], mid: [], roots: [], dicts: [], obj_marks: [], text_marks: [], text_kinds: [], tally: 0, before: 0, odd: [], free_at: 0, free_end: 0, lists: NONE, gift: NONE, gift_to: 0, runs: [], obj_at: 0, families: (0, 0), heavy: [], heavier: [], heavy_old: [], obj_low: ALL, cell_low: ALL, named: [], grey_objs: [], aged: [], aged_size: 0, up: OLD, saw: false, spare: [], ready: [], loose: [], cells: [], cell_marks: [], free_cells: [], cell_at: 0, grey_cells: [], young_texts: [], young_bigs: [], bigs: [], big_marks: [], free_bigs: []
-        spare_tables: [], look: FIRST_LOOK, long_at: ALL, gaps_at: 0, gaps_end: 0, shapes: [], free_shapes: [], big_names: Map.new(), ways: Map.new(), kept_shapes: 12000, pinned: [], buffers: [], far: [], lost: [], watched: [], ended: [], atoms, atom_text: [], chars: [], debt: 0, limit: 24000000, epoch: 1, traps: 0, collections: 0, iters: [], free_buffers: [], live: 0, old_live: 0, settled: 0, churn: 0, wary: 0, burnt: 0, pace: 0, crowded: 0, unit_of: [], live_units: [], live_realms: [], sym_marks: [], base: 0, base_cells: 0, base_texts: 0, base_bigs: 0, known: [], known_cells: [], base_live: 0, passed: 0
+        spare_tables: [], look: FIRST_LOOK, long_at: ALL, wants: 0, gaps_at: 0, gaps_end: 0, shapes: [], free_shapes: [], big_names: Map.new(), ways: Map.new(), kept_shapes: 12000, pinned: [], buffers: [], far: [], lost: [], watched: [], ended: [], atoms, atom_text: [], chars: [], debt: 0, limit: 24000000, epoch: 1, traps: 0, collections: 0, iters: [], free_buffers: [], live: 0, old_live: 0, settled: 0, churn: 0, wary: 0, burnt: 0, pace: 0, crowded: 0, unit_of: [], live_units: [], live_realms: [], sym_marks: [], base: 0, base_cells: 0, base_texts: 0, base_bigs: 0, known: [], known_cells: [], base_live: 0, passed: 0
     }
     for i in 0..128 {
         let s = ""
@@ -932,6 +945,7 @@ pub fn Heap.refill(mut h: Heap, k: u64) {
             h.loosen(move other)
         }
         h.ready[k] = most.to_u32()
+        if k > 1 && k < 5 { h.wants |= 4u64 << k.to_u32() }
     }
 }
 
@@ -973,6 +987,7 @@ pub fn Heap.room(mut h: Heap, n: u64) -> Vec<Value> {
     if n == 0 || n > 4 << (SPARE_KINDS - 1).to_u32() { return Vec.with_capacity(n) }
     let k = 0u64
     while 4u64 << k.to_u32() < n { k += 1 }
+    if k > 1 && k < 5 { h.wants |= 4u64 << k.to_u32() }
     if k < h.loose.len() && h.loose[k].len() != 0 { return h.loose[k].pop() ?? [] }
     Vec.with_capacity(4u64 << k.to_u32())
 }
@@ -1013,6 +1028,8 @@ pub fn Heap.turn(mut h: Heap, i: u64, kind: Kind) {
 
 /// See `Heap.odd`.
 pub const LISTED: u8 = 2
+/// Eight of these.
+const LISTS: u64 = 0x0202_0202_0202_0202
 
 /// Clears a place away. A small object leaves its room for a few properties to the next.
 @inline
@@ -1105,6 +1122,15 @@ priv fn after_marked(marks: Vec<u8>, from: u64) -> u64 {
     i
 }
 
+/// Eight small arrays next to each other that are all gone, or no answer.
+@inline
+priv fn Heap.wipe_eight(mut h: Heap, i: u64) -> bool {
+    if i + 8 > h.rest.len() { return false }
+    for k in 0..8u64 { if !h.rest[i + k].wipe(h.wants) { return false } }
+    std.bytes.store_u64_le_slice(mut h.odd, i, 0)
+    true
+}
+
 @inline(never)
 priv fn Heap.find_runs(mut h: Heap) {
     let gaps = h.obj_at >= h.objs.len() && h.gaps_at < h.gaps_end
@@ -1121,17 +1147,27 @@ priv fn Heap.find_runs(mut h: Heap) {
         let (from, end) = (i, std.num.min(n, i + want - found))
         while i < end {
             // Mostly there is nothing to do for eight at once.
-            if i + 8 <= end && std.bytes.load_u64_le(h.obj_marks, i) | std.bytes.load_u64_le(h.odd, i) == 0 {
-                i += 8
-                continue
+            if i + 8 <= end {
+                let (marks, odd) = (std.bytes.load_u64_le(h.obj_marks, i), std.bytes.load_u64_le(h.odd, i))
+                if marks | odd == 0 {
+                    i += 8
+                    continue
+                }
+                // Or the same for all of them.
+                if marks == 0 && odd == LISTS && h.wipe_eight(i) {
+                    dirty += 8
+                    i += 8
+                    continue
+                }
             }
-            if h.obj_marks[i] != 0 || dirty == DIRTY { break }
+            if h.obj_marks[i] != 0 || dirty >= DIRTY { break }
             if h.odd[i] != 0 {
                 dirty += 1
                 if h.odd[i] == LISTED {
-                    let room = h.rest[i].elems.cap()
-                    if room <= 8 { h.rest[i].elems.clear() } else { h.free_list(i, room) }
-                    h.rest[i].num = 0.0
+                    if !h.rest[i].wipe(h.wants) {
+                        h.free_list(i, h.rest[i].elems.cap())
+                        h.rest[i].num = 0.0
+                    }
                     h.odd[i] = 0
                 } else { h.clear(i) }
             }
