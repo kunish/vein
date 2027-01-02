@@ -196,6 +196,8 @@ struct Comper {
     atoms: Vec<u32>
     /// By label.
     places: Vec<Spot>
+    /// Whether an instruction is in a loop.
+    round: Vec<bool>
     /// Whether the place reached is only come to by jumps.
     dead: bool
     /// Whether the interpreter does this instruction sometimes, and what was known before it: all that may be counted on after it.
@@ -218,6 +220,10 @@ struct Comper {
     count_in: u32
     /// Where a typed array is another than the last time: the jump, where to go on, the instruction, the place for it, its kind.
     views: Vec<(u32, u32, u32, u32, u32)>
+    /// Which variables around the function are in cells, as far as the one that runs tells.
+    in_cells: Vec<bool>
+    /// Variables around that are kept the other way than expected: the jump, where to go on, the variable, whether it is in a cell then.
+    asides: Vec<(u32, u32, u32, bool)>
     /// Where constants are used, and which.
     pool: Vec<(u32, u64)>
     /// By instruction, the function object it always calls, and where the code for all such functions begins (0 for not there).
@@ -1353,6 +1359,24 @@ fn Comper.look_up_views(mut j: Comper) {
         let on = j.s.jmp()
         j.s.aim(on, again)
     }
+    for (from, again, k, cell) in std.mem.take(mut j.asides) {
+        j.s.land(from)
+        if cell { j.in_cell(k) } else {
+            j.s.load(RAX, RSI, at_reg(k))
+            j.s.load(RDX, RSI, at_val(k))
+        }
+        let on = j.s.jmp()
+        j.s.aim(on, again)
+    }
+}
+
+/// Variable `k` around a function, whose variables are at rsi, is in a cell: what that holds to rax and rdx.
+fn Comper.in_cell(mut j: Comper, k: u32) {
+    j.s.load32(RSI, RSI, at_val(k))
+    j.s.shift(true, 4, RSI, 4)
+    j.s.rm(0, true, 0x03, RSI, RBX, j.l.cells)
+    j.s.load(RAX, RSI, 0)
+    j.s.load(RDX, RSI, 8)
 }
 
 @overflow(wrap)
@@ -1370,6 +1394,7 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
     j.mats = []
     j.bads = []
     j.views = []
+    j.asides = []
     j.hooks = []
     j.leaves = []
     j.tallies = []
@@ -1911,7 +1936,7 @@ fn Comper.leave(mut j: Comper, ip: u32) {
 }
 
 /// What a call from machine code runs first. The caller has written what it knows of the new frame: the function's object, how many
-/// arguments, where to go on. r11 is where the new frame's registers begin; r9, for the first entry, how many arguments there are.
+/// arguments, where to go on. r11 is where the new frame's registers begin, and r8 which one of all that is; r9, for the first entry, how many arguments there are.
 /// Gives that entry; the one behind it is for callers that bring enough.
 fn Comper.prologue(mut j: Comper, p: Prog, fun: u32) -> u32 {
     let f = fun.to_u64()
@@ -1959,10 +1984,6 @@ fn Comper.prologue(mut j: Comper, p: Prog, fun: u32) -> u32 {
         let full = j.s.jcc(CC_A)
         j.bads.push((full, NONE))
     }
-    // The number of the first register, and from that the register for the result.
-    j.s.mov(R8, R11)
-    j.s.rm(0, true, 0x2b, R8, RBX, l.regs)
-    j.s.shift(true, 5, R8, 4)
     j.s.lea(RBP, RBP, l.frame)
     j.s.put32(RBP, l.ffun, fun)
     j.s.save(RBP, l.fbase, R8)
@@ -2431,24 +2452,27 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
         }
         .GetUp | .SetUp | .InitUp => {
             let w = j.ctx[(ip - j.start).to_u64()].to_u64()
-            if w != 0 && j.within[w].me != NONE { j.s.set(RAX, j.within[w].me) } else if w != 0 { j.s.load32(RAX, REGS, at_val(j.within[w].off - 1)) } else { j.s.load32(RAX, RBP, l.fme) }
-            j.object_of(RSI, RAX)
+            if w != 0 && j.within[w].me != NONE { j.s.set(RSI, j.within[w].me) } else if w != 0 { j.s.load32(RSI, REGS, at_val(j.within[w].off - 1)) } else { j.s.load32(RSI, RBP, l.fme) }
+            j.object_of(RSI, RSI)
             j.s.rx(0, true, 0x8b, RSI, RSI, R15, 0, l.elems)
             let k = if i.op is .GetUp { b } else { a }
             if i.op is .GetUp {
-                j.s.load(RAX, RSI, at_reg(k))
-                j.s.load(RDX, RSI, at_val(k))
-                j.s.rr(0, false, 0x0fb6, RCX, RAX)
-                j.s.imm(false, 7, RCX, V_CELL)
-                let plain = j.s.jcc(CC_NE)
-                j.s.rr(0, false, 0x8b, RSI, RDX)
-                j.s.shift(true, 4, RSI, 4)
-                j.s.rm(0, true, 0x03, RSI, RBX, l.cells)
-                j.s.load(RAX, RSI, 0)
-                j.s.load(RDX, RSI, 8)
-                j.s.land(plain)
-                j.s.rr(0, false, 0x0fb6, RCX, RAX)
-                j.s.imm(false, 7, RCX, V_HOLE)
+                let cell = w == 0 && k.to_u64() < j.in_cells.len() && j.in_cells[k.to_u64()]
+                let other = 0u32
+                if cell {
+                    j.s.is8(RSI, at_reg(k), V_CELL)
+                    other = j.s.jcc(CC_NE)
+                    j.in_cell(k)
+                } else {
+                    j.s.load(RAX, RSI, at_reg(k))
+                    j.s.b(0x3c)
+                    j.s.b(V_CELL)
+                    other = j.s.jcc(CC_E)
+                    j.s.load(RDX, RSI, at_val(k))
+                }
+                j.asides.push((other, j.s.at(), k, !cell))
+                j.s.b(0x3c)
+                j.s.b(V_HOLE)
                 j.out_if(CC_AE)
                 j.give(a)
             } else {
@@ -2913,8 +2937,8 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             let here = j.ctx[(ip - j.start).to_u64()] != 0
             let far = 0u32
             if !here {
-                j.s.rm(0, true, 0x83, 7, RBP, l.fcode)
-                j.s.b(0)
+                j.s.load(RCX, RBP, l.fcode)
+                j.s.rm(0, true, 0x3b, RCX, RBX, OUTER_AT)
                 far = j.s.jcc(CC_E)
             }
             j.s.load32(RAX, REGS, at_val(a))
@@ -3300,7 +3324,7 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             let on = j.s.at() - 4
             j.s.load(RAX, REGS, at_reg(a))
             j.s.load(RDX, REGS, at_val(a))
-            j.s.rr(0, true, 0x85, RCX, RCX)
+            j.s.rm(0, true, 0x3b, RCX, RBX, OUTER_AT)
             let slow = j.s.jcc(CC_E)
             j.far(slow, BACK.to_u32())
             j.s.lea(RBP, RBP, 0 - l.frame)
@@ -3470,7 +3494,7 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.s.load(RAX, REGS, at_reg(a))
             j.s.load(RDX, REGS, at_val(a))
             j.s.land(both)
-            j.ret(true)
+            j.ret(ip)
             j.state = []
         }
         .IterInit if !j.plain && c == 0 && j.notes[(ip - j.start).to_u64()] == IC_TABLE && j.steps[(ip - j.start).to_u64()].1 != 0 => {
@@ -3571,7 +3595,7 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
         .Ret | .RetUndef if j.sync => {
             let r = if i.op is .Ret { a } else { 0u32 }
             j.s.load(RCX, RBP, l.fcode)
-            j.s.rr(0, true, 0x85, RCX, RCX)
+            j.s.rm(0, true, 0x3b, RCX, RBX, OUTER_AT)
             j.out_if(CC_E)
             j.s.is8(RBP, l.fkind, 2)
             let loops = j.s.jcc(CC_E)
@@ -3605,7 +3629,7 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.state = []
         }
         .Ret | .RetUndef if p.funs[fun_of(j, ip)].flags & (FN_ASYNC | FN_GEN) != 0 => {
-            if p.funs[fun_of(j, ip)].flags & FN_GEN != 0 || i.op is .Ret && j.tag(a) == V_OBJ { j.out() } else { j.ret_async(if i.op is .Ret { a } else { NONE }) }
+            if p.funs[fun_of(j, ip)].flags & FN_GEN != 0 || i.op is .Ret && j.tag(a) == V_OBJ { j.out() } else { j.ret_async(ip, if i.op is .Ret { a } else { NONE }) }
             j.state = []
         }
         .Ret | .RetUndef => {
@@ -3613,7 +3637,7 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
                 j.s.load(RAX, REGS, at_reg(a))
                 j.s.load(RDX, REGS, at_val(a))
             } else { j.s.rr(0, false, 0x33, RAX, RAX) }
-            j.ret(i.op is .Ret)
+            j.ret(ip)
             j.state = []
         }
         // Functions called have their registers there.
@@ -3622,8 +3646,8 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             j.guess_call(a, b)
         }
         .GenStart if j.sync && b <= 60 && j.mine.0 != NONE && !j.plain => {
-            j.s.rm(0, true, 0x83, 7, RBP, l.fcode)
-            j.s.b(0)
+            j.s.load(RCX, RBP, l.fcode)
+            j.s.rm(0, true, 0x3b, RCX, RBX, OUTER_AT)
             let fine = j.s.jcc(CC_NE)
             j.s.is8(RBP, l.fkind, 0)
             j.out_if(CC_NE)
@@ -3672,7 +3696,7 @@ fn Comper.one(mut j: Comper, p: Prog, ip: u32, i: Ins) {
             let on = j.s.at() - 4
             j.s.mov(RDX, RAX)
             j.s.set(RAX, V_OBJ)
-            j.ret(true)
+            j.ret(ip)
             // Here it begins when it is asked for the first time.
             let here = j.org + j.s.at()
             j.s.out.put_u32_le(on.to_u64(), here)
@@ -3741,7 +3765,7 @@ fn Comper.quiet(mut j: Comper) {
 
 /// The end of an async function that has not waited, with the value in register `a`, if there is one: its promise is kept with that, and
 /// goes back to the caller.
-fn Comper.ret_async(mut j: Comper, a: u32) {
+fn Comper.ret_async(mut j: Comper, ip: u32, a: u32) {
     let l = j.l
     j.quiet()
     j.s.load32(RAX, RBP, l.fgen)
@@ -3754,7 +3778,7 @@ fn Comper.ret_async(mut j: Comper, a: u32) {
     }
     // From here on there is no other way.
     j.s.load(RCX, RBP, l.fcode)
-    j.s.rr(0, true, 0x85, RCX, RCX)
+    j.s.rm(0, true, 0x3b, RCX, RBX, OUTER_AT)
     let fine = j.s.jcc(CC_NE)
     j.s.is8(RBP, l.fkind, 0)
     j.out_if(CC_NE)
@@ -3770,41 +3794,17 @@ fn Comper.ret_async(mut j: Comper, a: u32) {
     j.s.put32(RBP, l.fgen, NONE)
     j.s.mov(RDX, RAX)
     j.s.set(RAX, V_OBJ)
-    j.ret(true)
+    j.ret(ip)
 }
 
 /// Goes back to the caller with the result in rax and, if there is one, rdx.
 @overflow(wrap)
-fn Comper.ret(mut j: Comper, value: bool) {
+fn Comper.ret(mut j: Comper, ip: u32) {
     let l = j.l
-    // A caller that is machine code sees to the rest.
-    j.s.load(RCX, RBP, l.fcode)
-    j.s.rr(0, true, 0x85, RCX, RCX)
-    let slow = j.s.jcc(CC_E)
+    // The caller sees to the rest; for one that is not machine code that is `outer_stub`, which wants to know where this is.
+    j.s.set(RCX, j.real(ip))
     j.s.lea(RBP, RBP, 0 - l.frame)
-    j.s.rr(0, false, 0xff, 4, RCX)
-    j.s.land(slow)
-    j.s.is8(RBP, l.fkind, 0)
-    j.out_if(CC_NE)
-    j.s.is32(RBP, l.fgen, NONE)
-    j.out_if(CC_NE)
-    j.s.load(RSI, RBX, l.regs)
-    j.s.load(RDI, RBP, l.fdst)
-    j.s.shift(true, 4, RDI, 4)
-    j.s.rr(0, true, 0x03, RDI, RSI)
-    j.s.save(RDI, 0, RAX)
-    if value { j.s.save(RDI, 8, RDX) }
-    j.s.load(RAX, RBP, l.fret)
-    j.s.lea(RBP, RBP, 0 - l.frame)
-    j.s.load(REGS, RBP, l.fbase)
-    j.s.shift(true, 4, REGS, 4)
-    j.s.rr(0, true, 0x03, REGS, RSI)
-    j.s.load(RCX, RBX, j.l.jat)
-    j.s.rx(0, false, 0x8b, RCX, RCX, RAX, 2, 0)
-    j.s.rr(0, false, 0x85, RCX, RCX)
-    let out = j.s.jcc(CC_E)
-    j.far(out, LEAVE.to_u32())
-    j.jump_to(RCX)
+    j.s.rm(0, false, 0xff, 4, RBP, l.frame + l.fcode)
 }
 
 /// Which kind of typed array the interpreter always found at an instruction, or NONE.
@@ -4697,19 +4697,23 @@ fn Comper.call_of(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, fun: 
         j.s.b(0)
         j.out_if(CC_NE)
     } else {
-        j.object(RSI, b)
+        j.s.load32(RSI, REGS, at_val(b))
+        j.object_of(RSI, RSI)
         j.s.is8(RSI, l.kind, K_FUNC)
         native = j.s.jcc(CC_NE)
         j.s.rx(0, true, 0x8b, RDX, RSI, R15, 0, l.num)
         j.s.rm(0, true, 0x3b, RDX, RBX, l.home)
         j.out_if(CC_NE)
     }
-    j.s.load(RAX, RBX, l.debt)
-    j.s.rm(0, true, 0x3b, RAX, RBX, l.limit)
-    let fine = j.s.jcc(CC_BE)
-    j.stub(POLL)
-    j.out_if(CC_B)
-    j.s.land(fine)
+    // A loop asks each time round.
+    if !j.round[(ip - j.start).to_u64()] {
+        j.s.load(RAX, RBX, l.debt)
+        j.s.rm(0, true, 0x3b, RAX, RBX, l.limit)
+        let fine = j.s.jcc(CC_BE)
+        j.stub(POLL)
+        j.out_if(CC_B)
+        j.s.land(fine)
+    }
     let known = one != NONE && direct != 0
     if !known {
         if one != NONE { j.s.set(RDX, fun) } else { j.s.load32(RDX, RSI, l.oa) }
@@ -4724,11 +4728,10 @@ fn Comper.call_of(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, fun: 
         j.s.save32(RBP, next + l.fme, RAX)
     }
     j.s.lea(R11, REGS, at_reg(b + 1))
-    j.s.mov(R8, R11)
-    j.s.rm(0, true, 0x2b, R8, RBX, l.regs)
-    j.s.shift(true, 5, R8, 4)
-    j.s.lea(RDI, R8, a - (b + 1))
+    j.s.load(R8, RBP, l.fbase - j.deep(ip) * l.frame)
+    j.s.lea(RDI, R8, a)
     j.s.save(RBP, next + l.fdst, RDI)
+    j.s.imm(true, 0, R8, b + 1)
     if c == NONE { j.s.save32(RBP, next + l.fargs, R9) } else { j.s.put32(RBP, next + l.fargs, c) }
     j.s.put(RBP, next + l.fret, j.real(ip) + 1)
     // lea r10, [rip + back]
@@ -6064,11 +6067,10 @@ fn Comper.construct(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, u: 
     j.s.put(RBP, next + l.fnt + 8, u.nt)
     j.s.put32(RBP, next + l.fgen, NONE)
     j.s.lea(R11, REGS, at_reg(b + 1))
-    j.s.mov(R8, R11)
-    j.s.rm(0, true, 0x2b, R8, RBX, l.regs)
-    j.s.shift(true, 5, R8, 4)
-    j.s.lea(RDI, R8, a - (b + 1))
+    j.s.load(R8, RBP, l.fbase - j.deep(ip) * l.frame)
+    j.s.lea(RDI, R8, a)
     j.s.save(RBP, next + l.fdst, RDI)
+    j.s.imm(true, 0, R8, b + 1)
     j.s.put32(RBP, next + l.fargs, c)
     j.s.put(RBP, next + l.fret, j.real(ip) + 1)
     // lea r10, [rip + back]

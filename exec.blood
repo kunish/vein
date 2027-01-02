@@ -256,7 +256,7 @@ pub fn Vm.enter(mut vm: Vm, mut p: Prog, at: u64, n: u32, dst: u64, kind: Fk, nt
                 }
             }
             if vm.clean { for k in base + 1 + std.num.max(n, params).to_u64()..base + regs + 1 { vm.regs[k] = .Undef } }
-            vm.frames.push(Frame { fun, me: o, base, ret: vm.ip, dst, args: n, kind, nt, gen: NONE, code: 0 })
+            vm.frames.push(Frame { fun, me: o, base, ret: vm.ip, dst, args: n, kind, nt, gen: NONE, code: vm.jit.outer })
             vm.ip = p.funs[fun.to_u64()].start.to_u64()
             vm.jit_call(mut p, fun)
             true
@@ -730,7 +730,7 @@ fn Vm.resume(mut vm: Vm, mut p: Prog, g: u32, mode: u32, v: Value, dst: u64, kin
     if vm.clean { for k in n..regs { vm.regs[base + k] = .Undef } }
     let fresh = vm.h.rest[i].num == 1.0
     vm.h.rest[i].num = 2.0
-    vm.frames.push(Frame { fun, me, base, ret: vm.ip, dst, args: 0, kind, nt: .Undef, gen: g, code: 0 })
+    vm.frames.push(Frame { fun, me, base, ret: vm.ip, dst, args: 0, kind, nt: .Undef, gen: g, code: vm.jit.outer })
     vm.ip = vm.h.objs[i].a.to_u64()
     if fresh { return }
     let at = p.code[vm.ip - 1]

@@ -65,9 +65,11 @@ pub struct Jit {
     /// Layouts of generators (four places), of the machine's own iterators (of lists, maps, sets, all else) and of maps and sets that nobody
     /// has changed, with the epoch this was found out in, and the number of their `next`.
     pub plain: [u64; 20]
+    /// Where a function goes on that returns to the interpreter: what frames made there have as `code`.
+    pub outer: u64
 }
 
-pub fn Jit.new() -> Jit { Jit { end: 0, fuel: 1000, land: 0, used: 0, on: 1, spin: 0, luck: LUCK, seen: 0, views: [0; 54], fend: 0, dry: 0, prog: 0, thrown: 0, step: 0, more: 0, again: 0, spill: [0; 136], sights: [0; 108], quiet: 1, pump: NONE.to_u64(), own_at: 0, own_ctor: 0, own_shape: NONE.to_u64(), own_epoch: NONE.to_u64(), apart: 0, glance: [0; 6], around: 0, plain: [NONE.to_u64(); 20] } }
+pub fn Jit.new() -> Jit { Jit { end: 0, fuel: 1000, land: 0, used: 0, on: 1, spin: 0, luck: LUCK, seen: 0, views: [0; 54], fend: 0, dry: 0, prog: 0, thrown: 0, step: 0, more: 0, again: 0, spill: [0; 136], sights: [0; 108], quiet: 1, pump: NONE.to_u64(), own_at: 0, own_ctor: 0, own_shape: NONE.to_u64(), own_epoch: NONE.to_u64(), apart: 0, glance: [0; 6], around: 0, plain: [NONE.to_u64(); 20], outer: 0 } }
 
 /// Only what is used of it takes memory. The compiler of TypeScript fills 90 MB.
 const REGION: u64 = 0x2000_0000
@@ -107,7 +109,10 @@ const CUTS: u64 = 16512
 /// See `seek_stub`.
 const SEEK: u64 = 17024
 
-const STUBS: u64 = 17536
+/// See `outer_stub`.
+const OUTER: u64 = 17536
+
+const STUBS: u64 = 17664
 /// Where a `Jit` has its views.
 const VIEWS: u32 = 64
 const FEND: u32 = 496
@@ -127,6 +132,7 @@ const APART: u32 = 2552
 const GLANCE: u32 = 2560
 const AROUND: u32 = 2608
 const PLAIN: u32 = 2616
+const OUTER_AT: u32 = 2776
 const AGAIN: u32 = 544
 /// After how many calls a function is compiled for the object it mostly is, and where the counters for that are: at the end of the region.
 const OFTEN: u64 = 1500
@@ -1074,6 +1080,10 @@ fn Vm.jit_stubs(mut vm: Vm) needs { Host } {
     vm.settle_stub(GROW, RESUME, grow_stub(l))
     vm.settle_stub(RESUME, BACK, resume_stub(l))
     vm.settle_stub(BACK, WHO, back_stub(l))
+    vm.settle_stub(OUTER, STUBS, outer_stub(l))
+    vm.jit.outer = vm.jit.land + OUTER
+    // Those running were made before anybody knew.
+    for k in 0..vm.frames.len() { vm.frames[k].code = vm.jit.outer }
     vm.settle_stub(WHO, SLOW, [0x48, 0x89, 0xe8, 0xc3])
     Host.poke(vm.jit.land + ASK_AT, 8, ASK)
     vm.settle_stub(SLOW, JOIN, slow_stub(l, pops))
@@ -1846,6 +1856,24 @@ fn kept_stub(l: Lay) -> Vec<u8> {
     s.out
 }
 
+/// Where machine code returns to when its caller was the interpreter: the value in rax and rdx, and in ecx the instruction that returns.
+/// An ordinary call ends here, anything else is for the interpreter. The frame counts as gone already.
+@overflow(wrap)
+fn outer_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    s.lea(RBP, RBP, l.frame)
+    s.is8(RBP, l.fkind, 0)
+    let other = s.jcc(CC_NE)
+    s.is32(RBP, l.fgen, NONE)
+    let on = s.jcc(CC_E)
+    s.aim(on, (BACK - OUTER).to_u32())
+    s.land(other)
+    s.mov(RAX, RCX)
+    let out = s.jmp()
+    s.aim(out, (LEAVE - OUTER).to_u32())
+    s.out
+}
+
 /// Ends the running frame, whose caller was not machine code when it made it, with the value in rax and rdx.
 @overflow(wrap)
 fn back_stub(l: Lay) -> Vec<u8> {
@@ -2264,7 +2292,7 @@ fn Vm.jit_loops(mut vm: Vm, p: Prog) needs { Host } {
     vm.jit_fun(p, fun, if Host.peek(vm.jit.land + COUNTS + WHOSE + fun.to_u64() * 4, 4) == me.to_u64() { 1 } else { 2 })
     vm.heat[fun.to_u64()] = n
     // Whoever is above it was most likely put in, and would go on in the code that there was: now it is looked up.
-    for k in at + 1..vm.frames.len() { vm.frames[k].code = 0 }
+    for k in at + 1..vm.frames.len() { vm.frames[k].code = vm.jit.outer }
 }
 
 /// Compiles the running function anew, with what the interpreter has seen since; the last time without guessing.
@@ -3275,6 +3303,22 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     let supers: Vec<Super> = []
     let places: Vec<Spot> = []
     let size = u.code.len()
+    // How many loops begin with an instruction, less those that ended with the one before.
+    let turns: Vec<i64> = []
+    for k in 0..size + 1 { turns.push(0) }
+    for k in 0..size {
+        if !jumps(u.code[k].op) || u.code[k].c == NONE || u.code[k].c < start_of(u, p) { continue }
+        let to = (u.code[k].c - start_of(u, p)).to_u64()
+        if to > k { continue }
+        turns[to] += 1
+        turns[k + 1] -= 1
+    }
+    let round: Vec<bool> = []
+    let inside: i64 = 0
+    for k in 0..size {
+        inside += turns[k]
+        round.push(inside > 0)
+    }
     let maker: (u32, u32) = (NONE, NONE)
     for k in 0..size {
         // The same object for good, once it was asked for.
@@ -3430,7 +3474,10 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     if vm.paper.cap() == 0 { vm.paper = Vec.with_capacity_u8(0x20_0000) }
     vm.name_tags()
     if vm.iter_shape.1 != NONE { vm.h.pinned.push(vm.iter_shape.1) }
-    let j = Comper { code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, posing: vm.posing, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, mine: maker, supers, said, kinds, result: if vm.iter_shape.1 != NONE { (vm.iter_shape.0, vm.iter_shape.1, vm.h.shapes[vm.iter_shape.1.to_u64()].family) } else { (NONE, NONE, 0) } }
+    let in_cells: Vec<bool> = []
+    let top = vm.running(fun)
+    if vm.frames[top].fun == fun && vm.frames[top].me != NONE { for x in vm.h.rest[vm.frames[top].me.to_u64()].elems { in_cells.push(x is .Cell(_)) } }
+    let j = Comper { round, in_cells, asides: [], code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, posing: vm.posing, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, mine: maker, supers, said, kinds, result: if vm.iter_shape.1 != NONE { (vm.iter_shape.0, vm.iter_shape.1, vm.h.shapes[vm.iter_shape.1.to_u64()].family) } else { (NONE, NONE, 0) } }
     for k in 0..size {
         // Where the code of functions called begins, once their arguments are all there.
         let n = notes_fun(j.notes[k])

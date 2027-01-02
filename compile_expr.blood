@@ -809,6 +809,19 @@ fn Comp.place(mut c: Comp, id: u32) -> Place fails { SyntaxFault } {
     }
 }
 
+/// The whole number the name `atom` is written as, if it is a short one.
+fn Comp.place_named(c: Comp, atom: u32) -> Option<u32> {
+    if !(c.atoms.kinds[atom.to_u64()] is .Text) { return .None }
+    let b = std.bytes.of_str(c.atoms.names[atom.to_u64()])
+    if b.len() == 0 || b.len() > 8 || b[0] == '0' && b.len() > 1 { return .None }
+    let n = 0u32
+    for x in b {
+        if x < '0' || x > '9' { return .None }
+        n = n * 10 + (x - '0').to_u32()
+    }
+    .Some(n)
+}
+
 fn Comp.read(mut c: Comp, p: Place, dst: u32) {
     if !(p.kind is .Ident) { c.at(p.pos) }
     match p.kind {
@@ -836,6 +849,22 @@ fn Comp.write_at(mut c: Comp, place: Place, src: u32, sign: u32) {
     c.write(p, src)
 }
 
+/// Runs an expression whose value nobody wants.
+fn Comp.effect(mut c: Comp, id: u32) fails { SyntaxFault } {
+    let n = c.t.node(id)
+    if n.k is .Update { return c.update(n, NO_INDEX)? }
+    if n.k is .Assign | .AndAssign | .OrAssign | .QQAssign {
+        let keep = c.mark()
+        c.fresh = NO_INDEX
+        c.at(n.pos)
+        c.assignment(n, NO_INDEX)?
+        c.free(keep)
+        return
+    }
+    let _ = c.rv(id)?
+}
+
+/// With no `dst` the value is not wanted.
 fn Comp.assignment(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
     let target = c.t.node(n.b)
     let sign = c.sign_after(target.end)
@@ -852,7 +881,7 @@ fn Comp.assignment(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
         c.ex(n.c, r)?
         c.write_at(p, r, sign)
         c.patch(j)
-        c.op(.Mov, dst, r, 0)
+        if dst != NO_INDEX { c.op(.Mov, dst, r, 0) }
         return
     }
     if n.a != 0 {
@@ -870,7 +899,7 @@ fn Comp.assignment(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
                 c.at(c.t.node(n.c).pos)
                 c.op(bin_op(op), v, l, r)
             }
-            if dst != v { c.op(.Mov, dst, v, 0) }
+            if dst != v && dst != NO_INDEX { c.op(.Mov, dst, v, 0) }
             return
         }
         let p = c.place(n.b)?
@@ -881,7 +910,7 @@ fn Comp.assignment(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
         c.at(c.t.node(n.c).pos)
         c.op(bin_op(op), r, r, v)
         c.write_at(p, r, sign)
-        c.op(.Mov, dst, r, 0)
+        if dst != NO_INDEX { c.op(.Mov, dst, r, 0) }
         return
     }
     if c.nameless(n.c) && target.k is .Ident | .Member | .Index | .Private {
@@ -892,21 +921,21 @@ fn Comp.assignment(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
         .Ident => {
             if c.local(target.a) is .Some(v) && v.home is .Reg && !v.late && !v.lent && v.fixed == 0 && target.pos >= v.ready && atomic(c.t.node(n.c).k) {
                 c.ex(n.c, v.reg)?
-                if v.reg != dst { c.op(.Mov, dst, v.reg, 0) }
+                if v.reg != dst && dst != NO_INDEX { c.op(.Mov, dst, v.reg, 0) }
                 return
             }
             let b = c.base(target.a)
             let r = c.rv(n.c)?
             c.at(sign)
             c.store_at(target.a, b, r, target.pos, false)
-            if r != dst { c.op(.Mov, dst, r, 0) }
+            if r != dst && dst != NO_INDEX { c.op(.Mov, dst, r, 0) }
         }
         .Array | .Object => {
             let r = c.rv(n.c)?
             let u = c.top()
             c.us[u].from = (c.t.node(n.c).pos, c.t.node(n.c).end)
             c.assign_to(n.b, r, false)?
-            c.op(.Mov, dst, r, 0)
+            if dst != NO_INDEX { c.op(.Mov, dst, r, 0) }
         }
         _ => {
             // The object and key can stay where they are unless the value changes them.
@@ -922,7 +951,7 @@ fn Comp.assignment(mut c: Comp, n: Node, dst: u32) fails { SyntaxFault } {
             } else { c.place(n.b)? }
             let r = c.rv(n.c)?
             c.write_at(p, r, sign)
-            if r != dst { c.op(.Mov, dst, r, 0) }
+            if r != dst && dst != NO_INDEX { c.op(.Mov, dst, r, 0) }
         }
     }
 }
@@ -1066,7 +1095,12 @@ fn Comp.assign_to(mut c: Comp, id: u32, src: u32, first: bool) fails { SyntaxFau
                         c.op(.Str, v, p.a, 0)
                         c.op(.Push, used, v, 0)
                     }
-                    if p.a == A_LENGTH { c.op(.GetLen, v, o, 0) } else { c.op(.Get, v, o, p.a) }
+                    if p.a == A_LENGTH { c.op(.GetLen, v, o, 0) } else if c.place_named(p.a) is .Some(n) {
+                        // `{ 0: first }`: the key is a place in a list.
+                        let k = c.reg()
+                        c.op(.Int, k, n, 0)
+                        c.op(.GetIdx, v, o, k)
+                    } else { c.op(.Get, v, o, p.a) }
                     c.assign_to(p.b, v, first)?
                 }
                 c.free(mark)

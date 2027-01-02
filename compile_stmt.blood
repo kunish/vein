@@ -184,8 +184,7 @@ fn Comp.statement(mut c: Comp, id: u32) fails { SyntaxFault } {
         .Expr => {
             c.stop(n.pos)
             let e = c.t.node(n.a)
-            // `i++` alone needs no copy of the old value.
-            if c.value != 0 && c.top() == 0 { c.ex(n.a, c.value)? } else if e.k is .Update { c.update(e, NO_INDEX)? } else { let _ = c.rv(n.a)? }
+            if c.value != 0 && c.top() == 0 { c.ex(n.a, c.value)? } else { c.effect(n.a)? }
             if c.look && e.k is .Num | .Str { c.soft = c.top() + 1 }
         }
         .Var => for i in 0..c.t.len(n.b) {
@@ -486,8 +485,7 @@ fn Comp.for_(mut c: Comp, n: Node) fails { SyntaxFault } {
         let keep = c.mark()
         c.at(c.t.node(n.c).pos)
         c.stop(c.t.node(n.c).pos)
-        let e = c.t.node(n.c)
-        if e.k is .Update { c.update(e, NO_INDEX)? } else { let _ = c.rv(n.c)? }
+        c.effect(n.c)?
         c.free(keep)
     }
     if n.b != 0 {
