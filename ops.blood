@@ -729,6 +729,7 @@ fn Vm.count_one(mut vm: Vm, p: Prog, fun: u32, o: u32) {
 fn Vm.second(mut vm: Vm, p: Prog, f: u64) {
     if f >= vm.heat.len() || vm.heat[f] <= HOT_CALLS || f >= vm.fent.len() { return }
     vm.heat[f] = 0
+    vm.stale = true
     vm.fent[f] = 0
     vm.fent2[f] = 0
     let from = p.funs[f].start.to_u64()

@@ -96,6 +96,10 @@ struct Super { n: u32, fun: u32, obj: u32, nt: u32, shape: u32, look: Found }
 
 /// The long way of such an instruction, behind the rest of the code: the jumps to it, one more when it was no object, and where to go on.
 @derive(Copy)
+/// A call of something else than the last time, for behind the code: the jump there, the place, and where it goes on with the address of the
+/// code in rcx, or with the result.
+struct Stranger { ip: u32, b: u32, c: u32, site: u32, other: u32, ready: u32, over: u32 }
+
 struct Later { ip: u32, i: Ins, other: u32, moved: u32, text: u32, back: u32 }
 
 /// A function called from the one being compiled, or from another such, whose instructions stand right there instead of the call. The first
@@ -120,13 +124,16 @@ struct Within {
 }
 
 struct Comper {
+    /// How many places that call have something to remember.
+    sites: u32
+    strangers: Vec<Stranger>
     /// Registers whose whole numbers stand in `Frame.own` while the ordinary code does one instruction of a loop.
     own: Vec<u32>
     /// While several values are written: the step whose whole number is a double in xmm0 already.
     same: u32
     writing: bool
     /// What is seldom done in a loop, to be written behind it: jumps there, the instruction, and where it goes on.
-    aside: Vec<(Vec<u32>, u32, u32)>
+    aside: Vec<(Vec<u32>, u32, u32, Vec<Stranger>)>
     /// What is compiled: the instructions of the function, and of those that were put in; which instruction of the program each stands
     /// for, and what it belongs to. Places are counted in these: only `real` tells the program's.
     code: Vec<Ins>
@@ -1429,6 +1436,7 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
     j.counts = []
     j.pool = []
     j.later = []
+    j.strangers = []
     j.state = []
     j.fresh = (NONE, NONE, 0)
     j.filling = (NONE, 0, 0)
@@ -1525,6 +1533,11 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
     // Never reached.
     j.s.b(0xcc)
     j.state = []
+    for x in std.mem.take(mut j.strangers) {
+        let ip = x.ip
+        j.stranger(x)
+        for at in std.mem.take(mut j.slow) { j.outs.push((at, ip)) }
+    }
     for x in std.mem.take(mut j.later) {
         j.long_way(x)
         for at in std.mem.take(mut j.slow) { j.outs.push((at, x.ip)) }
@@ -2000,6 +2013,7 @@ fn Comper.prologue(mut j: Comper, p: Prog, fun: u32) -> u32 {
     }
     j.entry = j.s.at()
     called(mut j.s, RBP, l.frame, l)
+    j.inner = j.s.at()
     if j.best {
         // Everyone else goes on at the same place of the code that is for all.
         if j.within[0].me == NONE {
@@ -4783,6 +4797,43 @@ fn Comper.is_int(mut j: Comper, a: u32, r: u32, safe: bool) {
     j.decide(a, [yes], no, false)
 }
 
+/// How far it is from behind the four bytes that come next to what place `n` remembers.
+@overflow(wrap)
+fn Comper.site_at(j: Comper, n: u32) -> u32 { (COUNTS + SITES).to_u32() + n * 16 - (j.org + j.s.at() + 4) }
+
+/// Finds out what is called, and remembers it if that is a function of the program; its number is in rax.
+@overflow(wrap)
+fn Comper.stranger(mut j: Comper, x: Stranger) {
+    let l = j.l
+    j.s.land(x.other)
+    j.object_of(RSI, RAX)
+    j.s.set(R9, x.c)
+    j.s.load32(RDX, RSI, l.oa)
+    j.s.rx(0, true, 0x8b, RCX, RSI, R15, 0, l.num)
+    j.s.rm(0, true, 0x3b, RCX, RBX, l.home)
+    j.out_if(CC_NE)
+    j.s.is8(RSI, l.kind, K_FUNC)
+    let native = j.s.jcc(CC_NE)
+    j.s.load(RCX, RBX, l.fent)
+    j.s.rx(0, true, 0x8b, RCX, RCX, RDX, 3, 0)
+    j.s.rr(0, true, 0x85, RCX, RCX)
+    j.out_if(CC_E)
+    // lea rdi, [rip + site]
+    for y in [0x48u32, 0x8d, 0x3d] { j.s.b(y) }
+    j.s.d(j.site_at(x.site))
+    j.stub(LEARN)
+    let on = j.s.jmp()
+    j.s.aim(on, x.ready)
+    j.s.land(native)
+    j.s.is8(RSI, l.kind, l.native)
+    j.out_if(CC_NE)
+    j.s.lea(RDI, REGS, at_reg(x.b))
+    j.stub(PICK)
+    j.out_if(CC_B)
+    let on = j.s.jmp()
+    j.s.aim(on, x.over)
+}
+
 /// The call of function `fun`, always as the object `one` and with its code at `direct`, as far as any of that is known. With `c` NONE
 /// the number of arguments is in r9.
 @overflow(wrap)
@@ -4811,7 +4862,21 @@ fn Comper.call_of(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, fun: 
         j.out_if(CC_B)
         j.s.land(fine)
     }
-    if one == NONE {
+    let site = NONE
+    let (other, ready) = (NONE, 0u32)
+    if one == NONE && c != NONE && j.sites < MOST_SITES {
+        site = j.sites
+        j.sites += 1
+        j.s.load32(RAX, REGS, at_val(b))
+        // cmp eax, [rip + site]; mov rcx, [rip + site + 8]
+        j.s.b(0x3b)
+        j.s.b(0x05)
+        j.s.d(j.site_at(site))
+        for x in [0x48u32, 0x8b, 0x0d] { j.s.b(x) }
+        j.s.d(j.site_at(site) + 8)
+        other = j.s.jcc(CC_NE)
+        ready = j.s.at()
+    } else if one == NONE {
         j.s.load32(RAX, REGS, at_val(b))
         j.object_of(RSI, RAX)
         j.s.is8(RSI, l.kind, K_FUNC)
@@ -4821,7 +4886,7 @@ fn Comper.call_of(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, fun: 
         j.out_if(CC_NE)
     }
     let known = one != NONE && direct != 0
-    if !known {
+    if !known && site == NONE {
         if one != NONE { j.s.set(RDX, fun) } else { j.s.load32(RDX, RSI, l.oa) }
         j.s.load(RCX, RBX, l.fent)
         j.s.rx(0, true, 0x8b, RCX, RCX, RDX, 3, 0)
@@ -4856,6 +4921,7 @@ fn Comper.call_of(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, fun: 
         if same { j.s.aim(to, j.inner) } else if direct == 1 { j.s.aim(to, j.entry) } else { j.far(to, direct) }
     } else {
         if c != NONE { j.s.set(R9, c) }
+        if site != NONE { called(mut j.s, RBP, next, l) }
         j.s.rr(0, false, 0xff, 4, RCX)
     }
     let over = NONE
@@ -4878,6 +4944,7 @@ fn Comper.call_of(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32, fun: 
     j.s.lea(REGS, REGS, 0 - at_reg(b + 1))
     j.unmat(ip)
     if over != NONE { j.s.land(over) }
+    if site != NONE { j.strangers.push(Stranger { ip, b, c, site, other, ready, over: j.s.at() }) }
     // What was in the registers below the call still is.
     let left: Vec<Known> = []
     for s in j.state { if s.reg < b && s.reg != a { left.push(Known { reg: s.reg, tag: s.tag, x: NONE, whole: s.whole, id: s.id, family: 0 }) } }

@@ -169,6 +169,10 @@ pub struct Vm {
     pub jit: Jit
     pub lay: Lay
     pub jat: Vec<u32>
+    /// What places that call learned about functions may not be so any more, see `Vm.forget_sites`.
+    pub stale: bool
+    /// How many such places there are.
+    pub sites_used: u32
     pub fent: Vec<u64>
     /// The same for calls that bring all arguments.
     pub fent2: Vec<u32>
@@ -511,7 +515,7 @@ pub const MAX_DEPTH: u32 = 500
 
 pub fn Vm.new(move atoms: Atoms) -> Vm {
     let vm = Vm {
-        jit: Jit.new(), lay: Lay.new(), jat: [], fent: [], fent2: [], flaws: Map.new(), sites: Map.new(), redone: Map.new(), parts: Map.new(), costs: Map.new(), heat: [], posing: false, only: [], kept: [], kept_since: 0, eager: Set.new(), poly: [], walks: [], lists: [], made_by: [(NONE, NONE); 8], bound_name: (NONE, NONE), bound_from: (NONE, 0, 0), bound_as: (NONE, NONE), viewer: Viewer { of: NONE, epoch: 0, what: 0, shape: 0 }
+        jit: Jit.new(), lay: Lay.new(), stale: false, sites_used: 0, jat: [], fent: [], fent2: [], flaws: Map.new(), sites: Map.new(), redone: Map.new(), parts: Map.new(), costs: Map.new(), heat: [], posing: false, only: [], kept: [], kept_since: 0, eager: Set.new(), poly: [], walks: [], lists: [], made_by: [(NONE, NONE); 8], bound_name: (NONE, NONE), bound_from: (NONE, 0, 0), bound_as: (NONE, NONE), viewer: Viewer { of: NONE, epoch: 0, what: 0, shape: 0 }
         h: Heap.new(move atoms), regs: Vec.filled<Value>(8192, .Undef), frames: [], ip: 0, exc: .Undef, depth: 0, ic: [], varied: [], paper: [], protos: Vec.filled(PROTOS, NONE)
         global: 0, hidden: 0, lex: 0, realm: 0, worker: 0, hub: 0, held: false, len_fun: NONE, resolver_funs: [NONE; 3], promise_funs: [NONE; 3], promise_at: [NONE; 3], promise_seen: (NONE, NONE), one_of: NONE, args_like: [(0, NONE, .Undef, .Undef); 2], strict: false, last_gc: (0, 0), asked: 0, trace_gc: 0, cap: 0, most: MAX_FRAMES, home: 0.0, trap: .Undef, safe: 0, queues: [], spare: [], iter_shape: (NONE, NONE), found_shape: (NONE, NONE), thenless: (NONE, NONE), queue: 0, tidy: false, clean: false, bell: 0, redefines: false, realms: [], symbols: Map.new(), int_atoms: Vec.filled(1024, NONE), jobs: [], job_at: 0, out: [], err: [], exit: .None, seed: 0x9e3779b97f4a7c15
         start: 0, pins: [], joining: [], tpls: [], metas: [], modules: [], wanted: [], timers: [], timer_ids: 0, doing: NONE, going: NOT_GOING, going_pin: 0, orphans: [], twins: Map.new(), twinned: 0, regexes: [], regex_index: Map.new(), args: [], res: .Undef, floor: 0, joins: [], slides: 0, iter_epoch: 0, make_epoch: 0, join_epoch: 0, steps_epoch: [0; 2], likes_epoch: [0; 2], iters_plain: [(NONE, 0); 4], regex_like: [(NONE, NONE); 2], trapless: [(NONE, NONE, 0); 4], vague: (NONE, 0), gens_plain: [(NONE, 0); 4], regex_easy: (NONE, 0), regex_direct: (NONE, 0), regex_parts: (NONE, 0), writer: .None, paste: std.bytes.Bytes.new(), zones: [], day: [0; 8], day_of: std.f64.NAN, day_local: false, day_seen: std.f64.NAN, weights: [], tags: [], kin: NONE, kin_of: NONE, kin_type: 0, kin_epoch: 0
@@ -548,6 +552,7 @@ pub fn Vm.enter_realm(mut vm: Vm, r: u32) {
     vm.realms[vm.realm.to_u64()] = move old
     vm.realm = r
     vm.home = r.to_f64()
+    vm.stale = true
     let i = r.to_u64()
     vm.protos = std.mem.take(mut vm.realms[i].protos)
     vm.global = vm.realms[i].global
@@ -1945,6 +1950,8 @@ pub fn Vm.use_queue(mut vm: Vm, r: u32) {
 /// Frees what nothing refers to: of everything, or only of what came to be since the last time. That is most of what there is to
 /// free, and takes no look at the rest.
 pub fn Vm.collect(mut vm: Vm, mut p: Prog, full: bool) {
+    // Another object may get the number of one that is gone.
+    vm.stale = true
     vm.spare.clear()
     vm.iter_shape = (NONE, NONE)
     vm.found_shape = (NONE, NONE)

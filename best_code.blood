@@ -1770,11 +1770,16 @@ fn Comper.apart(mut j: Comper, p: Prog, k: u32) {
     j.odd = false
     let slow = std.mem.take(mut j.slow)
     if j.later.len() == 0 && j.views.len() == 0 && j.asides.len() == 0 {
-        if slow.len() != 0 { j.aside.push((slow, k, j.s.at())) }
+        let far = std.mem.take(mut j.strangers)
+        if slow.len() != 0 || far.len() != 0 { j.aside.push((slow, k, j.s.at(), far)) }
         j.state = []
         return
     }
     let ends: Vec<u32> = [j.s.jmp()]
+    for x in std.mem.take(mut j.strangers) {
+        j.stranger(x)
+        slow.append_move(move std.mem.take(mut j.slow))
+    }
     for x in std.mem.take(mut j.later) {
         j.long_way(x)
         slow.append_move(move std.mem.take(mut j.slow))
@@ -1862,8 +1867,11 @@ fn Comper.put_loop(mut j: Comper, p: Prog, b: Best, mut w: Scribe) {
             for at in list { if to & OUT != 0 { w.outs[out.to_u64()].push(at) } else { w.ways.push((at, b.through(to))) } }
         }
     }
-    for (slow, k, on) in std.mem.take(mut j.aside) {
-        if j.by_hand(slow, k) {
+    for (slow, k, on, far) in std.mem.take(mut j.aside) {
+        for x in far { j.stranger(x) }
+        let all = std.mem.take(mut j.slow)
+        for at in slow { all.push(at) }
+        if j.by_hand(all, k) {
             let back = j.s.jmp()
             j.s.aim(back, on)
         }

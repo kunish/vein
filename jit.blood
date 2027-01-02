@@ -112,7 +112,10 @@ const SEEK: u64 = 17024
 /// See `outer_stub`.
 const OUTER: u64 = 17536
 
-const STUBS: u64 = 17664
+/// See `learn_stub`.
+const LEARN: u64 = 17664
+
+const STUBS: u64 = 17920
 /// Where a `Jit` has its views.
 const VIEWS: u32 = 64
 const FEND: u32 = 496
@@ -136,13 +139,22 @@ const OUTER_AT: u32 = 2776
 const AGAIN: u32 = 544
 /// After how many calls a function is compiled for the object it mostly is, and where the counters for that are: at the end of the region.
 const OFTEN: u64 = 1500
-const COUNTS: u64 = REGION - 0x30_0000
+const COUNTS: u64 = REGION - 0x58_0000
 /// Of functions compiled for one object: where the code for all others enters (1 if there is none), and the object.
 const PLAINER: u64 = 0xc_0000
 const WHOSE: u64 = 0x18_0000
 /// And how often its loops may go round before that.
 const ROUNDS: u64 = 0x24_0000
 const MANY_ROUNDS: u64 = 20000
+/// Of every function: where its code goes on for a caller that brings all arguments, has written what `called` writes, and knows that it is
+/// the right object, or that any is; and how many arguments that are, plus one. 0: there is no such place.
+const FAST: u64 = 0x30_0000
+const PARAMS: u64 = 0x3c_0000
+/// What places that call found there the last time: a function object, its number or 0, and 8 behind it where its code begins. Nothing of that
+/// is asked again as long as the object is the same. Behind them how many have something, and which, for `forget_sites`.
+const SITES: u64 = 0x48_0000
+const MOST_SITES: u32 = 0xc000
+const FILLED: u64 = 0x54_0000
 /// Asks `do_one` where it is. That stands in the region at `ASK_AT`, for the compiler not to know it.
 pub const ASK: u64 = 0x7fff_ffff_ffff_ffff
 /// Added to the number of an instruction for `do_one`: only the object around what it gave is missing.
@@ -1084,7 +1096,8 @@ fn Vm.jit_stubs(mut vm: Vm) needs { Host } {
     vm.settle_stub(GROW, RESUME, grow_stub(l))
     vm.settle_stub(RESUME, BACK, resume_stub(l))
     vm.settle_stub(BACK, WHO, back_stub(l))
-    vm.settle_stub(OUTER, STUBS, outer_stub(l))
+    vm.settle_stub(OUTER, LEARN, outer_stub(l))
+    vm.settle_stub(LEARN, STUBS, learn_stub(l))
     vm.jit.outer = vm.jit.land + OUTER
     // Those running were made before anybody knew.
     for k in 0..vm.frames.len() { vm.frames[k].code = vm.jit.outer }
@@ -2233,6 +2246,7 @@ fn Vm.jit_run(mut vm: Vm, mut p: Prog, to: u32) -> u64 needs { Host } fails { Th
         let at = vm.do_one(mut p, Host.peek(vm.jit.land + ASK_AT, 8))
         if at != 0 { vm.jit.step = at }
     }
+    if vm.stale { vm.forget_sites() }
     let ip = Host.go(vm.jit.land + ENTER, mut vm.jit, vm.jit.land + to.to_u64(), mut p.mark)
     // Never so. But the program can have changed: machine code has its address.
     if ip == ASK { ip = vm.do_one(mut p, ip) }
@@ -2442,6 +2456,7 @@ pub fn Vm.at_rest(mut vm: Vm) {
     vm.iters_plain = [(NONE, 0); 4]
     vm.gens_plain = [(NONE, 0); 4]
     vm.lay = Lay.new()
+    vm.sites_used = 0
     vm.jat = []
     vm.fent = []
     vm.fent2 = []
@@ -2486,6 +2501,7 @@ fn n_X_jit(mut vm: Vm, mut _p: Prog, a: Args) -> Value needs { Host } fails { Th
 /// Forgets all machine code, for good: a debugger wants to stop at every statement.
 pub fn Vm.jit_off(mut vm: Vm) {
     vm.jit.on = 0
+    vm.stale = true
     for i in 0..vm.jat.len() { vm.jat[i] = 0 }
     for i in 0..vm.fent.len() { vm.fent[i] = 0 }
     for i in 0..vm.fent2.len() { vm.fent2[i] = 0 }
@@ -3497,7 +3513,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     let in_cells: Vec<bool> = []
     let top = vm.running(fun)
     if vm.frames[top].fun == fun && vm.frames[top].me != NONE { for x in vm.h.rest[vm.frames[top].me.to_u64()].elems { in_cells.push(x is .Cell(_)) } }
-    let j = Comper { own: [], same: NONE, writing: false, aside: [], round, in_cells, asides: [], code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], rounds: [], blanks: [], counter: if calm { (count - vm.jit.land).to_u32() } else { 0 }, outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, posing: vm.posing, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, mine: maker, supers, said, kinds, result: if vm.iter_shape.1 != NONE { (vm.iter_shape.0, vm.iter_shape.1, vm.h.shapes[vm.iter_shape.1.to_u64()].family) } else { (NONE, NONE, 0) } }
+    let j = Comper { sites: vm.sites_used, strangers: [], own: [], same: NONE, writing: false, aside: [], round, in_cells, asides: [], code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], rounds: [], blanks: [], counter: if calm { (count - vm.jit.land).to_u32() } else { 0 }, outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, posing: vm.posing, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, mine: maker, supers, said, kinds, result: if vm.iter_shape.1 != NONE { (vm.iter_shape.0, vm.iter_shape.1, vm.h.shapes[vm.iter_shape.1.to_u64()].family) } else { (NONE, NONE, 0) } }
     for k in 0..size {
         // Where the code of functions called begins, once their arguments are all there.
         let n = notes_fun(j.notes[k])
@@ -3508,6 +3524,8 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
         j.direct.push(if n != NONE && j.code[k].op is .Call && n.to_u64() < vm.fent2.len() && p.funs[n.to_u64()].flags & FN_CLASS == 0 { if n == fun { 1 } else { vm.fent2[n.to_u64()] } } else { 0 })
     }
     let entry = j.compile(p, fun)
+    vm.sites_used = j.sites
+    vm.stale = true
     // How long it becomes is known only now, with all that was put into it: past the end are the counters. From then on there is no more.
     if vm.jit.used + j.s.out.len() + 64 > COUNTS {
         vm.jit.used = COUNTS
@@ -3544,6 +3562,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
         let there = if !best { 0 } else if one && plainer > 1 { plainer } else if one && vm.fent2[f] != 0 { vm.fent2[f] } else { 1 }
         Host.poke(count + PLAINER, 4, there.to_u64())
         Host.poke(count + WHOSE, 4, if one { me.to_u64() } else { NONE.to_u64() })
+        Host.poke(count + PARAMS, 4, 0)
     }
     for k in 0..len.to_u64() { vm.jat[start.to_u64() + k] = 0 }
     if best { for (k, to) in j.doors { vm.jat[j.reals[k.to_u64()].to_u64()] = j.org + to } } else {
@@ -3557,6 +3576,69 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     }
     if p.funs[f].flags & FN_CLASS == 0 { vm.fent[f] = vm.jit.land + (j.org + entry).to_u64() }
     vm.fent2[f] = j.org + j.entry
+    if fun < 0x3_0000 && p.funs[f].flags & FN_CLASS == 0 {
+        Host.poke(count + FAST, 4, (j.org + j.inner).to_u64())
+        Host.poke(count + PARAMS, 4, (p.funs[f].params + 1).to_u64())
+    }
+}
+
+/// Lets all places that call ask again what they call. Machine code must not run before that when a function object may be gone, when
+/// another realm is in force, or when there is new code.
+@inline(never)
+fn Vm.forget_sites(mut vm: Vm) needs { Host } {
+    vm.stale = false
+    if vm.jit.land < 2 { return }
+    let all = vm.jit.land + COUNTS
+    let n = Host.peek(all + FILLED, 4)
+    for i in 0..n { Host.poke(all + Host.peek(all + FILLED + 4 + i * 4, 4), 4, 0) }
+    Host.poke(all + FILLED, 4, 0)
+}
+
+/// A place that calls, its address in rdi, was given function object number rax, whose function is number rdx and has its code at rcx; r9 is
+/// the number of arguments. Writes that down, with a better place to begin in rcx if there is one. Only for the first realm.
+@overflow(wrap)
+fn learn_stub(l: Lay) -> Vec<u8> {
+    let s = Asm { out: [], hit: 0 }
+    let as_is: Vec<u32> = []
+    s.rm(0, true, 0x83, 7, RBX, l.home)
+    s.b(0)
+    let other = s.jcc(CC_NE)
+    // lea r8, [rip + all]
+    for x in [0x4cu32, 0x8d, 0x05] { s.b(x) }
+    let here = s.at() + 4
+    s.d(COUNTS.to_u32() - (LEARN.to_u32() + here))
+    s.imm(false, 7, RDX, 0x3_0000)
+    as_is.push(s.jcc(CC_AE))
+    s.rx(0, false, 0x8b, RSI, R8, RDX, 2, PARAMS.to_u32())
+    s.rr(0, false, 0x85, RSI, RSI)
+    as_is.push(s.jcc(CC_E))
+    s.lea(R10, R9, 1)
+    s.rr(0, false, 0x3b, R10, RSI)
+    as_is.push(s.jcc(CC_B))
+    s.rx(0, false, 0x8b, RSI, R8, RDX, 2, WHOSE.to_u32())
+    s.imm(false, 7, RSI, NONE)
+    let any = s.jcc(CC_E)
+    s.rr(0, false, 0x3b, RSI, RAX)
+    as_is.push(s.jcc(CC_NE))
+    s.land(any)
+    s.rx(0, false, 0x8b, RCX, R8, RDX, 2, FAST.to_u32())
+    s.rr(0, true, 0x03, RCX, R8)
+    s.imm(true, 5, RCX, COUNTS.to_u32())
+    for p in as_is { s.land(p) }
+    s.rm(0, false, 0x83, 7, RDI, 0)
+    s.b(0)
+    let there = s.jcc(CC_NE)
+    s.load32(RSI, R8, FILLED.to_u32())
+    s.mov(R10, RDI)
+    s.rr(0, true, 0x2b, R10, R8)
+    s.rx(0, false, 0x89, R10, R8, RSI, 2, FILLED.to_u32() + 4)
+    s.rm(0, false, 0xff, 0, R8, FILLED.to_u32())
+    s.land(there)
+    s.save32(RDI, 0, RAX)
+    s.save(RDI, 8, RCX)
+    s.land(other)
+    s.b(0xc3)
+    s.out
 }
 
 /// Notes that an instruction got something else than what machine code is good at.
