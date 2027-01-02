@@ -111,7 +111,9 @@ fn nf_listing(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } 
             let at = l.to_u64()
             out = vm.h.room(vm.lists[at].keys.len())
             for (_, a) in vm.lists[at].keys { out.push(.Str(vm.h.atom_str(a))) }
-            return vm.array(move out)
+            let all = vm.array(move out)
+            vm.keep_names(o, all, POLY_NAMES)
+            return all
         }
     }
     if names || vm.h.objs[o.to_u64()].kind is .Proxy {
@@ -151,6 +153,7 @@ fn nf_listing(mut vm: Vm, mut p: Prog, a: Args, n: Nat) -> Value needs { Host } 
                 let s = vm.h.atom_str(a)
                 vm.h.rest[i].elems.push(.Str(s))
             }
+            vm.keep_names(o, .Obj(q), POLY_OWN)
             return .Obj(q)
         }
         out = vm.h.room(vm.lists[at].keys.len())

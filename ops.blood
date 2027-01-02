@@ -189,6 +189,9 @@ const POLY_MAKER: u32 = 0x2000_0001
 const POLY_COPY: u32 = 0x2000_0002
 /// The list of names that `for..in` visits in objects of a layout.
 const POLY_KEYS: u32 = 0x2000_0003
+/// The list that `Object.keys` makes of objects of a layout, and the one of all their names.
+const POLY_OWN: u32 = 0x2000_0004
+const POLY_NAMES: u32 = 0x2000_0005
 const POLY_SIZE: u64 = 4096
 const POLY_A: u32 = 0x9e37_79b1
 const POLY_B: u32 = 0x85eb_ca6b
@@ -1143,6 +1146,32 @@ fn Vm.delegate(mut vm: Vm, mut p: Prog, r: u64, wait: bool) -> Value needs { Hos
     vm.call(mut p, next, o, [v])?
 }
 
+/// Whether one more list may be kept for as long as nothing changes that it depends on.
+fn Vm.may_keep(mut vm: Vm) -> bool {
+    if vm.kept_since != vm.h.epoch {
+        vm.kept.clear()
+        vm.kept_since = vm.h.epoch
+    }
+    vm.kept.len() < 1000
+}
+
+/// Keeps a list like `v`, just made of the names of the plain object `o`, for machine code to copy for others that look the same.
+@inline(never)
+fn Vm.keep_names(mut vm: Vm, o: u32, v: Value, key: u32) {
+    let from = if v is .Obj(q) { q.to_u64() } else { return }
+    let shape = vm.h.objs[o.to_u64()].shape
+    if vm.poly.len() != 0 {
+        let i = poly_at(shape, key)
+        if vm.poly[i].shape == shape && vm.poly[i + 1].shape == key && vm.poly[i].epoch == vm.h.epoch { return }
+    }
+    if vm.realm != 0 || vm.home != 0.0 || vm.h.rest[from].elems.len() > 64 || !vm.may_keep() { return }
+    let all = vm.h.rest[from].elems.clone()
+    let keys = vm.array(move all)
+    let q = if keys is .Obj(q) { q } else { return }
+    vm.kept.push(keys)
+    vm.learn_for_all(key, Cache { shape, slot: q, holder: NONE, epoch: vm.h.epoch })
+}
+
 /// The names a for..in loop visits: enumerable, inherited ones included, each once.
 fn Vm.for_in(mut vm: Vm, mut p: Prog, v: Value) -> Value needs { Host } fails { Thrown } {
     if v is .Undef | .Null { return vm.array([]) }
@@ -1174,11 +1203,7 @@ fn Vm.for_in(mut vm: Vm, mut p: Prog, v: Value) -> Value needs { Host } fails { 
         // The loop only reads its list, and no program sees it: the next loop over such an object may have the same one.
         while vm.walks.len() < 64 { vm.walks.push(Walk { shape: NONE, epoch: 0, keys: .Undef, kept: false }) }
         let keys = vm.array(move out)
-        if vm.kept_since != vm.h.epoch {
-            vm.kept.clear()
-            vm.kept_since = vm.h.epoch
-        }
-        let kept = vm.kept.len() < 1000
+        let kept = vm.may_keep()
         if keys is .Obj(q) {
             // For whoever goes through them to see that the object still has its layout, so all of them.
             vm.h.rest[q.to_u64()].num = std.f64.from_bits(shape.to_u64() + 1)
