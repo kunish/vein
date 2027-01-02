@@ -635,13 +635,6 @@ fn exec(mut vm: Vm, mut p: Prog) -> Value needs { Host } fails { Thrown } {
 @inline(never)
 pub fn Vm.do_one(mut vm: Vm, mut p: Prog, ip: u64) -> u64 needs { Host } {
     if ip == ASK { return vm.who() }
-    let r = vm.do_that(mut p, ip)
-    if vm.stale { vm.forget_sites() }
-    r
-}
-
-@inline
-fn Vm.do_that(mut vm: Vm, mut p: Prog, ip: u64) -> u64 needs { Host } {
     if ip & WRAP != 0 {
         // Machine code has what a generator gave, but no object to put it in.
         let at = vm.frames[vm.frames.len() - 1].base + p.code[ip ^ WRAP].a.to_u64()
@@ -659,6 +652,7 @@ fn Vm.do_that(mut vm: Vm, mut p: Prog, ip: u64) -> u64 needs { Host } {
             AWAY
         }
     }
+    if vm.stale { vm.forget_sites() }
     // Machine code does not ask whether the tables have a new function, nor for room for a frame.
     if vm.fent.len() < p.funs.len() || vm.jat.len() <= p.code.len() { vm.jit_room(p) }
     if vm.frames.len() + 40 > vm.frames.cap() { vm.frames.reserve(200) }
