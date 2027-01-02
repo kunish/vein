@@ -1906,6 +1906,14 @@ fn Vm.room(mut vm: Vm, mut p: Prog) needs { Host } fails { Thrown } {
     }
 }
 
+@inline
+priv fn Vm.mark_job(mut vm: Vm, mut m: Marker, j: Job) {
+    if j.who != NONE { vm.h.mark(mut m, .Obj(j.who)) }
+    vm.h.mark(mut m, j.x)
+    vm.h.mark(mut m, j.y)
+    vm.h.mark(mut m, j.z)
+}
+
 priv fn Vm.mark_module(mut vm: Vm, mut m: Marker, f: u64) {
     for x in vm.modules[f].cells { vm.h.mark(mut m, .Cell(x)) }
     for o in [vm.modules[f].ns, vm.modules[f].promise, vm.modules[f].parked] { if o != NONE { vm.h.mark(mut m, .Obj(o)) } }
@@ -2023,13 +2031,8 @@ pub fn Vm.collect(mut vm: Vm, mut p: Prog, full: bool) {
     for v in vm.pins { vm.h.mark(mut m, v) }
     for v in vm.tpls { vm.h.mark(mut m, v) }
     for v in vm.ticks { vm.h.mark(mut m, v) }
-    let waiting: Vec<Job> = []
-    for i in vm.job_at..vm.jobs.len() { waiting.push(vm.jobs[i]) }
-    for q in vm.queues { for j in q.jobs { waiting.push(j) } }
-    for j in waiting {
-        if j.who != NONE { vm.h.mark(mut m, .Obj(j.who)) }
-        for v in [j.x, j.y, j.z] { vm.h.mark(mut m, v) }
-    }
+    for i in vm.job_at..vm.jobs.len() { vm.mark_job(mut m, vm.jobs[i]) }
+    for q in 0..vm.queues.len() { for i in 0..vm.queues[q].jobs.len() { vm.mark_job(mut m, vm.queues[q].jobs[i]) } }
     for v in vm.wasm.refs { vm.h.mark(mut m, v) }
     for v in vm.wasm.fns.values() { vm.h.mark(mut m, v) }
     for o in vm.wasm.bufs.values() { vm.h.mark(mut m, .Obj(o)) }
