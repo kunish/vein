@@ -1785,7 +1785,8 @@ fn Vm.tidy(mut vm: Vm, mut p: Prog, need: bool) needs { Host } {
     vm.last_gc = (at, Host.clock() - at)
     // Something may take long that is not in what was looked through, as many waiting jobs do. Making ten bytes takes about a nanosecond, and
     // what comes until the next time should take ten times as long as this did.
-    if !full && vm.h.limit < vm.h.pace { vm.h.limit = std.num.min(vm.h.pace, std.num.max(vm.h.limit, vm.last_gc.1 * 100)) }
+    // Not while the image is made: two runs have to do the same then.
+    if !full && vm.h.base != 0 && vm.h.limit < vm.h.pace { vm.h.limit = std.num.min(vm.h.pace, std.num.max(vm.h.limit, vm.last_gc.1 * 100)) }
     if vm.trace_gc != 0 {
         let took = vm.last_gc.1 / 10000
         let line = "[${vm.trace_gc}:0x${hex(vm.worker, 1)}] ${padded("${(at - vm.start) / 1000000}", 8, " ")} ms: ${if full { "Mark-Compact" } else { "Scavenge" }} ${tenths(used)} (${tenths(used + room)}) -> ${tenths(vm.h.live)} (${tenths(vm.h.live + vm.h.limit)}) MB, ${took / 100}.${padded("${took % 100}", 2, "0")} ms  ${if vm.asked != 0 { "testing; GC in old space requested" } else { "allocation limit; GC in old space requested" }}\n"
