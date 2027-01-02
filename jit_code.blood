@@ -4670,9 +4670,10 @@ fn Comper.list_of(mut j: Comper) {
 /// Copies values, 16 bytes each and r9 bytes in all, the last first. Uses rcx, r9 and the first two vector registers. Out at a hole, if
 /// there may be some.
 fn Comper.copy_down(mut j: Comper, from: u32, off: u32, to: u32, there: u32, holes: bool) {
-    // Two at a time. No other value has a tag as large as that of a hole, and the tag is the first byte.
-    j.s.imm(true, 5, R9, 32)
+    // Many go two at a time. No other value has a tag as large as that of a hole, and the tag is the first byte.
+    j.s.imm(true, 7, R9, 128)
     let few = j.s.jcc(CC_B)
+    j.s.imm(true, 5, R9, 32)
     let again = j.s.at()
     for (x, at) in [(0u32, 16u32), (1, 0)] { j.s.rx(0, false, 0x0f10, x, from, R9, 0, off + at) }
     for (x, at) in [(0u32, 16u32), (1, 0)] { j.s.rx(0, false, 0x0f11, x, to, R9, 0, there + at) }
@@ -4680,13 +4681,19 @@ fn Comper.copy_down(mut j: Comper, from: u32, off: u32, to: u32, there: u32, hol
     j.s.imm(true, 5, R9, 32)
     let on = j.s.jcc(CC_AE)
     j.s.aim(on, again)
+    j.s.imm(true, 0, R9, 32)
     j.s.land(few)
-    // One may be left.
-    j.s.imm(true, 0, R9, 16)
-    let over = j.s.jcc(CC_NE)
-    j.s.rx(0, false, 0x0f10, 0, from, R9, 0, off)
+    // Few were often written just now, in halves: the processor waits long if it has to read both halves at once.
+    j.s.imm(true, 5, R9, 16)
+    let over = j.s.jcc(CC_B)
+    let next = j.s.at()
+    j.s.rx(0xf2, false, 0x0f10, 0, from, R9, 0, off)
+    j.s.rx(0, false, 0x0f16, 0, from, R9, 0, off + 8)
     j.s.rx(0, false, 0x0f11, 0, to, R9, 0, there)
     if holes { j.no_hole(false) }
+    j.s.imm(true, 5, R9, 16)
+    let more = j.s.jcc(CC_AE)
+    j.s.aim(more, next)
     j.s.land(over)
 }
 
