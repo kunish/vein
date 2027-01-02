@@ -231,8 +231,9 @@ Object.defineProperty(Date.UTC, "length", { value: 7, configurable: true })
   if (k === 7) return
   const most = k < 3 ? 3 - k : 7 - k
   const setter = (local: boolean) => ({ set(this: any, a: any, b: any, c: any, d: any) {
-    const quick = %%dateWith(this, k, local, arguments.length, a, b, c, d); if (quick !== U) return quick
-    const args = [...arguments]; let t = time(this, (local ? "set" : "setUTC") + name); const given = args.slice(0, most).map(Number)
+    const n = arguments.length, quick = %%dateWith(this, k, local, n, a, b, c, d); if (quick !== U) return quick
+    // No field has more than three behind it.
+    const args = [a, b, c, d].slice(0, n); let t = time(this, (local ? "set" : "setUTC") + name); const given = args.slice(0, most).map(Number)
     if (args.length === 0) return %%dateSet(this, NaN)
     if (t !== t) { if (k !== 0) return NaN; t = 0 } else if (local) t = toLocal(t)
     const f = fields(t); for (let i = 0; i < given.length; i++) f[k + i] = given[i]

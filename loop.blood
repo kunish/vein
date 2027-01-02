@@ -856,7 +856,11 @@ fn Vm.do_it(mut vm: Vm, mut p: Prog, i: Ins, ip: u64) -> u64 needs { Host } fail
                 b += 1
                 n -= 1
             }
-            if quick(id) { vm.news(ip) }
+            if quick(id) {
+                vm.news(ip)
+                // Machine code will not learn to do this one any more: from now on with as little ado as the others.
+                if vm.ic[ip].epoch == MOST_NEWS && vm.ic[ip].shape == IC_NATIVE && vm.ic[ip].holder == NONE { vm.ic[ip].holder = vm.short_id(vm.ic[ip].slot, true) }
+            }
             if id is .Function_prototype_apply { vm.note_most(ip, vm.regs[b + 1]) }
             // These call something in turn.
             if id is .Function_prototype_call | .Function_prototype_apply | .Reflect_apply | .Generator_prototype_next | .Generator_prototype_throw | .Generator_prototype_return { return vm.go_on(mut p, i, a, base + i.b.to_u64(), ip)? }

@@ -324,6 +324,11 @@ fn Vm.get_op(mut vm: Vm, mut p: Prog, a: u64, v: Value, key: u32) -> bool needs 
         .None => {
             vm.regs[a] = .Undef
             if v is .Obj(o) && vm.always_absent(o, key) { vm.learn(key, Cache { shape: vm.h.objs[o.to_u64()].shape, slot: 0, holder: vm.protos[P_NOTHING], epoch: vm.h.epoch }) }
+            if v is .Str(_) && vm.home == 0.0 && vm.h.atoms.index[key.to_u64()] == NO_INDEX && vm.h.atoms.kinds[key.to_u64()] is .Text | .Symbol {
+                // Neither has any string, as long as no prototype changes.
+                let _ = vm.h.root_shape(vm.protos[P_STRING])
+                vm.learn(key, Cache { shape: IC_STRING, slot: 0, holder: vm.protos[P_NOTHING], epoch: vm.h.epoch })
+            }
         }
         .Data(x, _) => {
             vm.regs[a] = x

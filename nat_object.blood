@@ -957,18 +957,8 @@ fn mutate(mut vm: Vm, mut p: Prog, a: Args, n: Nat, o: u32) -> Value needs { Hos
             vm.array(move removed)
         }
         .Array_prototype_reverse => {
-            if len != 0 {
-                let (x, y) = (0u64, len - 1)
-                while x < y {
-                    let t = vm.h.rest[i].elems[x]
-                    vm.h.touch(i)
-                    vm.h.rest[i].elems[x] = vm.h.rest[i].elems[y]
-                    vm.h.touch(i)
-                    vm.h.rest[i].elems[y] = t
-                    x += 1
-                    y -= 1
-                }
-            }
+            vm.h.touch(i)
+            turn_list(mut vm.h.rest[i].elems)
             .Obj(o)
         }
         _ => {
@@ -977,9 +967,27 @@ fn mutate(mut vm: Vm, mut p: Prog, a: Args, n: Nat, o: u32) -> Value needs { Hos
             if len != vm.h.rest[i].elems.len() || !vm.fast(o) { return vm.by_steps(mut p, a, "fill")? }
             let x = vm.arg(a, 0)
             vm.h.touch(i)
-            for k in from..std.num.max(from, to) { vm.h.rest[i].elems[k] = x }
+            fill_list(mut vm.h.rest[i].elems, from, std.num.max(from, to), x)
             .Obj(o)
         }
+    }
+}
+
+@inline(never)
+fn fill_list(mut v: Vec<Value>, from: u64, to: u64, x: Value) {
+    if to > v.len() { return }
+    for k in from..to { v[k] = x }
+}
+
+/// The other way around.
+@inline(never)
+fn turn_list(mut v: Vec<Value>) {
+    let n = v.len()
+    for x in 0..n / 2 {
+        let y = n - 1 - x
+        let t = v[x]
+        v[x] = v[y]
+        v[y] = t
     }
 }
 

@@ -1076,12 +1076,29 @@ pub fn Heap.stock(mut h: Heap) {
     h.free_end = r >> 32
 }
 
+/// The first place after `from` whose mark is 0, or the end.
+@inline(never)
+@overflow(wrap)
+priv fn after_marked(marks: Vec<u8>, from: u64) -> u64 {
+    let (i, n) = (from + 1, marks.len())
+    while i + 8 <= n {
+        let x = std.bytes.load_u64_le(marks, i)
+        // The lowest byte that is zero has its highest bit set here, and none below it has.
+        let none = (x - 0x0101_0101_0101_0101) & ~x & 0x8080_8080_8080_8080
+        if none != 0 { return i + none.trailing_zeros() / 8 }
+        i += 8
+    }
+    while i < n && marks[i] != 0 { i += 1 }
+    i
+}
+
 @inline(never)
 priv fn Heap.find_runs(mut h: Heap) {
     let (i, n, found, dirty) = (h.obj_at, h.objs.len(), 0u64, 0u64)
     while i < n && found < READY && dirty < DIRTY {
         if h.obj_marks[i] != 0 {
-            i += 1
+            // Most of what is old lies together: eight at once.
+            i = after_marked(h.obj_marks, i)
             continue
         }
         let (from, end) = (i, std.num.min(n, i + READY - found))

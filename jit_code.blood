@@ -185,6 +185,8 @@ struct Comper {
     outs: Vec<(u32, u32)>
     /// Jumps back that found a collection due: where from, the instruction, where to go on if it is not.
     polls: Vec<(u32, u32, u32)>
+    /// The same for loops that went round often in code that was not made as well as it may be: the jump, the instruction.
+    rounds: Vec<(u32, u32)>
     /// Entries that have to check first what the code there takes for granted.
     backs: Vec<(u32, u32)>
     state: Vec<Known>
@@ -599,6 +601,16 @@ fn Comper.go(mut j: Comper, ip: u32, to: u32) {
         j.s.rm(0, true, 0x3b, RAX, RBX, j.l.limit)
         let p = j.s.jcc(CC_A)
         j.polls.push((p, ip, j.s.at()))
+        if j.count != 0 && !j.best {
+            // sub dword [rip + counter], 1
+            j.s.b(0x83)
+            j.s.b(0x2d)
+            let at = j.s.at()
+            j.s.d(0)
+            j.s.b(1)
+            j.s.aim(at, j.count + ROUNDS.to_u32() - j.org - 1)
+            j.rounds.push((j.s.jcc(CC_E), ip))
+        }
     }
     j.edge(ip, to)
     let p = j.s.jmp()
@@ -1388,6 +1400,7 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
     j.s.out.clear()
     j.jumps = []
     j.polls = []
+    j.rounds = []
     j.outs = []
     j.backs = []
     j.doors = []
@@ -1511,6 +1524,12 @@ fn Comper.pass(mut j: Comper, p: Prog, fun: u32) -> u32 {
         j.stub(POLL)
         let on = j.s.jcc(CC_AE)
         j.s.aim(on, on_with)
+        j.leave(ip)
+    }
+    for (from, ip) in std.mem.take(mut j.rounds) {
+        // It may be compiled better.
+        j.s.land(from)
+        j.s.put(RBX, MORE, fun + 1)
         j.leave(ip)
     }
     j.look_up_views()
@@ -4609,24 +4628,37 @@ fn Comper.call(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
     j.call_of(p, ip, a, b, c, fun, if j.plain { NONE } else { j.callees[k] }, j.direct[k])
 }
 
-/// Copies values, 16 bytes each and r9 bytes in all, the last first. Uses rcx, rdx, r9. Out at a hole, if there may be some.
+/// Copies values, 16 bytes each and r9 bytes in all, the last first. Uses rcx, r9 and the first two vector registers. Out at a hole, if
+/// there may be some.
 fn Comper.copy_down(mut j: Comper, from: u32, off: u32, to: u32, there: u32, holes: bool) {
+    // Two at a time. No other value has a tag as large as that of a hole, and the tag is the first byte.
+    j.s.imm(true, 5, R9, 32)
+    let few = j.s.jcc(CC_B)
     let again = j.s.at()
-    j.s.imm(true, 5, R9, 16)
-    let over = j.s.jcc(CC_B)
-    j.s.rx(0, true, 0x8b, RCX, from, R9, 0, off)
-    j.s.rx(0, true, 0x8b, RDX, from, R9, 0, off + 8)
-    if holes {
-        j.s.b(0x80)
-        j.s.b(0xf9)
-        j.s.b(V_HOLE)
-        j.out_if(CC_E)
-    }
-    j.s.rx(0, true, 0x89, RCX, to, R9, 0, there)
-    j.s.rx(0, true, 0x89, RDX, to, R9, 0, there + 8)
-    let on = j.s.jmp()
+    for (x, at) in [(0u32, 16u32), (1, 0)] { j.s.rx(0, false, 0x0f10, x, from, R9, 0, off + at) }
+    for (x, at) in [(0u32, 16u32), (1, 0)] { j.s.rx(0, false, 0x0f11, x, to, R9, 0, there + at) }
+    if holes { j.no_hole(true) }
+    j.s.imm(true, 5, R9, 32)
+    let on = j.s.jcc(CC_AE)
     j.s.aim(on, again)
+    j.s.land(few)
+    // One may be left.
+    j.s.imm(true, 0, R9, 16)
+    let over = j.s.jcc(CC_NE)
+    j.s.rx(0, false, 0x0f10, 0, from, R9, 0, off)
+    j.s.rx(0, false, 0x0f11, 0, to, R9, 0, there)
+    if holes { j.no_hole(false) }
     j.s.land(over)
+}
+
+/// Out if the value in the first vector register is a hole, or one of the first two.
+fn Comper.no_hole(mut j: Comper, two: bool) {
+    if two { j.s.rr(0x66, false, 0x0fde, 0, 1) }
+    j.s.rr(0x66, false, 0x0f7e, 0, RCX)
+    j.s.b(0x80)
+    j.s.b(0xf9)
+    j.s.b(V_HOLE)
+    j.out_if(CC_AE)
 }
 
 /// Lays out a call from register `to` on, behind everything in use: the function, `this`, and what the array in register `list` holds.
@@ -5412,14 +5444,7 @@ fn Comper.call_native(mut j: Comper, p: Prog, ip: u32, a: u32, b: u32, c: u32) {
         j.s.rm(0xf2, true, 0x0f2c, RCX, REGS, at_val(b + 3))
         j.s.shift(true, 4, RCX, 4)
         j.s.rr(0, true, 0x03, R10, RCX)
-        let again = j.s.at()
-        j.s.imm(true, 5, R9, 16)
-        let over = j.s.jcc(CC_B)
-        j.s.rx(0, false, 0x0f10, 0, R10, R9, 0, 0)
-        j.s.rx(0, false, 0x0f11, 0, RDI, R9, 0, 0)
-        let on = j.s.jmp()
-        j.s.aim(on, again)
-        j.s.land(over)
+        j.copy_down(R10, 0, RDI, 0, false)
         return j.set_as(a, V_OBJ, RAX)
     }
     if c >= 1 && what is .X_fast && j.lists {

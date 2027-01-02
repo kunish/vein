@@ -136,10 +136,13 @@ const OUTER_AT: u32 = 2776
 const AGAIN: u32 = 544
 /// After how many calls a function is compiled for the object it mostly is, and where the counters for that are: at the end of the region.
 const OFTEN: u64 = 1500
-const COUNTS: u64 = REGION - 0x24_0000
+const COUNTS: u64 = REGION - 0x30_0000
 /// Of functions compiled for one object: where the code for all others enters (1 if there is none), and the object.
 const PLAINER: u64 = 0xc_0000
 const WHOSE: u64 = 0x18_0000
+/// And how often its loops may go round before that.
+const ROUNDS: u64 = 0x24_0000
+const MANY_ROUNDS: u64 = 20000
 /// Asks `do_one` where it is. That stands in the region at `ASK_AT`, for the compiler not to know it.
 pub const ASK: u64 = 0x7fff_ffff_ffff_ffff
 /// Added to the number of an instruction for `do_one`: only the object around what it gave is missing.
@@ -1114,6 +1117,7 @@ const MISS: u64 = 224
 const LUCK: u64 = 32
 /// How often an instruction asks until it says that it has learned something.
 const NEWS: u64 = 60
+const MOST_NEWS: u32 = 1000
 /// How many bytes of machine code are made in the time it takes to ask the interpreter once.
 const ASKS_WORTH: u64 = 64
 const POLY: u64 = 256
@@ -3279,7 +3283,10 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     if one {
         vm.keep_number(me)
         Host.poke(count, 4, OFTEN * 2)
-    } else if calm && first { Host.poke(count, 4, OFTEN) }
+    } else if calm && first {
+        Host.poke(count, 4, OFTEN)
+        Host.poke(count + ROUNDS, 4, MANY_ROUNDS)
+    }
     let u = Unfolded { code: [], reals: [], ctx: [], within: [], begins: [], place: [], calls: [], regs: p.funs[f].regs, inner: best, arms: Map.new(), rare: [], part: (lo, hi) }
     // Around the only object of this function is always the same.
     let ups = if one || kind != 2 && mine && f < vm.only.len() && vm.only[f] == me { vm.around(p, me) } else { [] }
@@ -3477,7 +3484,7 @@ fn Vm.jit_fun(mut vm: Vm, p: Prog, fun: u32, kind: u32) needs { Host } {
     let in_cells: Vec<bool> = []
     let top = vm.running(fun)
     if vm.frames[top].fun == fun && vm.frames[top].me != NONE { for x in vm.h.rest[vm.frames[top].me.to_u64()].elems { in_cells.push(x is .Cell(_)) } }
-    let j = Comper { round, in_cells, asides: [], code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, posing: vm.posing, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, mine: maker, supers, said, kinds, result: if vm.iter_shape.1 != NONE { (vm.iter_shape.0, vm.iter_shape.1, vm.h.shapes[vm.iter_shape.1.to_u64()].family) } else { (NONE, NONE, 0) } }
+    let j = Comper { round, in_cells, asides: [], code, reals, ctx, within, begins, place, mats: [], mat_at: [], loops: [], hooks: [], leaves: [], keep: [], lives: Lives { words: 0, bits: [] }, tallies: [], counts: [], flaws, peeks, tags: Host.address(vm.tags), best, old, olds, doors: [], count: if best || !calm { 0 } else { (count - vm.jit.land).to_u32() }, often: 0, many, makes, texts, s: Asm { out: std.mem.take(mut vm.paper), hit: 0 }, l: vm.lay, org: vm.jit.used.to_u32(), start, regs, sync: p.funs[f].flags & (FN_ASYNC | FN_GEN) == FN_GEN, at: Vec.filled<u32>(size + 1, 0), label: Vec.filled<bool>(size + 1, false), want: Vec.filled<bool>(size + 1, false), jumps: [], slow: [], polls: [], rounds: [], outs: [], backs: [], state: [], fresh: (NONE, NONE, 0), filling: (NONE, 0, 0), atoms: [], places, dead: false, odd: false, before: [], broke: false, plain, posing: vm.posing, bads: [], held: (NONE, NONE), near_by: NONE, beyond: NONE, got: NONE, count_in: NONE, notes, grew, views: [], pool: [], callees, few: [], looks, later: [], epoch: vm.h.epoch, traps: vm.h.traps, entry: 0, inner: 0, direct: [], nats, bounds, steps, lists: vm.make_epoch == vm.h.epoch, mine: maker, supers, said, kinds, result: if vm.iter_shape.1 != NONE { (vm.iter_shape.0, vm.iter_shape.1, vm.h.shapes[vm.iter_shape.1.to_u64()].family) } else { (NONE, NONE, 0) } }
     for k in 0..size {
         // Where the code of functions called begins, once their arguments are all there.
         let n = notes_fun(j.notes[k])
@@ -3580,7 +3587,7 @@ fn Vm.note_name(mut vm: Vm, ip: u64, v: Value, k: Value) {
 @inline
 fn Vm.news(mut vm: Vm, ip: u64) {
     let n = vm.ic[ip].epoch
-    if n < 1000 {
+    if n < MOST_NEWS {
         vm.ic[ip].epoch = n + 1
         if n.to_u64() == NEWS { vm.jit.again = vm.frames[vm.frames.len() - 1].fun.to_u64() + 1 }
     }
@@ -3620,13 +3627,14 @@ fn Vm.own_native(mut vm: Vm, atom: u32) -> u32 {
 }
 
 /// What `do_native` is to know of a function that is no program's: its number, and whether everything stands one place further on.
-/// NONE if it calls something in turn, or is not of the first realm, or machine code can do most of what it is for.
-fn Vm.short_id(vm: Vm, o: u32) -> u32 {
+/// NONE if it calls something in turn, or is not of the first realm, or machine code can do most of what it is for and it is not about
+/// `all` of them.
+fn Vm.short_id(vm: Vm, o: u32, all: bool) -> u32 {
     if vm.home != 0.0 || o == NONE { return NONE }
     let (q, further) = if vm.h.objs[o.to_u64()].kind is .Bound { (vm.really(o).0, FURTHER) } else { (o, 0u32) }
     if q == NONE || !(vm.h.objs[q.to_u64()].kind is .Native) || vm.h.rest[q.to_u64()].num != 0.0 { return NONE }
     let id = nat_of(vm.h.objs[q.to_u64()].a)
-    if quick(id) || id is .Function_prototype_call | .Function_prototype_apply | .Reflect_apply | .Generator_prototype_next | .Generator_prototype_throw | .Generator_prototype_return { return NONE }
+    if quick(id) && !all || id is .Function_prototype_call | .Function_prototype_apply | .Reflect_apply | .Generator_prototype_next | .Generator_prototype_throw | .Generator_prototype_return { return NONE }
     vm.h.objs[q.to_u64()].a | further
 }
 
@@ -3636,7 +3644,7 @@ fn Vm.note_native(mut vm: Vm, ip: u64, v: Value) {
     if k.shape == IC_MIXED { return }
     let o = if v is .Obj(o) && vm.h.objs[o.to_u64()].kind is .Native | .Bound { o } else { NONE }
     if o == NONE || k.shape != NONE && k.shape != IC_NATIVE { vm.ic[ip].shape = IC_MIXED } else if k.shape == NONE {
-        vm.ic[ip] = Cache { shape: IC_NATIVE, slot: o, holder: vm.short_id(o), epoch: 0 }
+        vm.ic[ip] = Cache { shape: IC_NATIVE, slot: o, holder: vm.short_id(o, false), epoch: 0 }
     } else if k.slot != o { vm.ic[ip].slot = NONE }
 }
 
